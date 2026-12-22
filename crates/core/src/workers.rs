@@ -266,7 +266,7 @@ impl BlobTransport for BotWorkerPool {
         channel: &'a TelegramChannelInfo,
         filename: &'a str,
         total_cipher_size: u64,
-        part_source: Box<dyn CiphertextPartSource + 'a>,
+        part_source: Box<dyn CiphertextPartSource>,
         resume: Option<StreamUploadResume>,
         on_progress: Arc<dyn Fn(u64) + Send + Sync>,
         should_abort: Arc<dyn Fn() -> bool + Send + Sync>,

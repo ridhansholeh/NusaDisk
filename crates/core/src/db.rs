@@ -288,6 +288,14 @@ impl VaultDb {
         Self::init(conn, true)
     }
 
+    /// Membuka koneksi ke database SQLite yang sudah terinisialisasi tanpa
+    /// mengulang `PRAGMA journal_mode = WAL` dan `migrate()`.
+    pub fn open_existing(path: &Path) -> Result<Self, DbError> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        Ok(Self { conn })
+    }
+
     /// Membuka database SQLite in-memory (untuk unit test).
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
@@ -1511,5 +1519,49 @@ mod tests {
 
         db.delete_bot_worker("bot-1").unwrap();
         assert!(db.list_bot_workers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_existing_queries_and_updates_transfer_jobs_without_remigrating() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-db-existing-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+
+        {
+            let db = VaultDb::open(&db_path).expect("initial open");
+            let job = TransferJobRecord {
+                id: "job-existing".to_owned(),
+                direction: TransferDirection::Upload,
+                node_id: None,
+                local_path: "C:\\sample.bin".to_owned(),
+                target_parent: None,
+                status: TransferStatus::Queued,
+                bytes_total: 2048,
+                bytes_done: 0,
+                resume_state: None,
+                error_message: None,
+                updated_at: 10,
+            };
+            db.insert_transfer_job(&job).unwrap();
+        }
+
+        let db = VaultDb::open_existing(&db_path).expect("open existing");
+        db.update_transfer_job(
+            "job-existing",
+            TransferStatus::Running,
+            512,
+            2048,
+            None,
+            None,
+            11,
+        )
+        .unwrap();
+        let loaded = db.get_transfer_job("job-existing").unwrap().unwrap();
+        assert_eq!(loaded.status, TransferStatus::Running);
+        assert_eq!(loaded.bytes_done, 512);
+        assert_eq!(db.list_transfer_jobs(10).unwrap().len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

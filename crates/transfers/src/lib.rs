@@ -86,6 +86,12 @@ impl Render for TransferPanel {
                 )
             })
             .count();
+        let total_speed_bps: u64 = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == TransferStatus::Running)
+            .map(|j| j.speed_bps)
+            .sum();
         let has_finished = self.jobs.iter().any(|j| {
             matches!(
                 j.status,
@@ -160,122 +166,144 @@ impl Render for TransferPanel {
                     format_bytes(job.bytes_done),
                     format_bytes(job.bytes_total)
                 );
+                let speed_text = if job.status == TransferStatus::Running && job.speed_bps > 0 {
+                    format!("{}/s", format_bytes(job.speed_bps))
+                } else {
+                    "—".to_owned()
+                };
 
-                rows =
-                    rows.child(
-                        h_flex()
-                            .id(SharedString::from(format!("tx-row-{}", job.id)))
-                            .w_full()
-                            .px_4()
-                            .py_1p5()
-                            .gap_3()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(Icon::new(dir_icon).xsmall().text_color(cx.theme().primary))
-                            .child(
-                                div()
-                                    .w(px(190.0))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().foreground)
-                                    .truncate()
-                                    .child(job.name.clone()),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(100.0)).child(
-                                    Progress::new(SharedString::from(format!(
-                                        "tx-prog-{}",
-                                        job.id
-                                    )))
+                rows = rows.child(
+                    h_flex()
+                        .id(SharedString::from(format!("tx-row-{}", job.id)))
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(Icon::new(dir_icon).xsmall().text_color(cx.theme().primary))
+                        .child(
+                            div()
+                                .w(px(190.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(job.name.clone()),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(100.0)).child(
+                                Progress::new(SharedString::from(format!("tx-prog-{}", job.id)))
                                     .value(percent)
                                     .loading(
                                         job.status == TransferStatus::Running && percent == 0.0,
                                     ),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(130.0))
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(size_summary),
-                            )
-                            .child(
-                                div()
-                                    .w(px(110.0))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(badge_color)
-                                    .truncate()
-                                    .child(status_text),
-                            )
-                            .child(
-                                h_flex()
-                                    .w(px(76.0))
-                                    .gap_1()
-                                    .justify_end()
-                                    .when(can_pause, |this| {
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "tx-pause-{}",
-                                                job.id
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .icon(LucideIcon::Pause)
-                                            .tooltip(tr(cx, TextKey::ActionPause))
-                                            .on_click(cx.listener(move |this, _, _, _| {
+                            ),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.0))
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(size_summary),
+                        )
+                        .child(
+                            div()
+                                .w(px(88.0))
+                                .text_xs()
+                                .text_right()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(
+                                    if job.status == TransferStatus::Running && job.speed_bps > 0 {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                )
+                                .child(speed_text),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_color)
+                                .truncate()
+                                .child(status_text),
+                        )
+                        .child(
+                            h_flex()
+                                .w(px(76.0))
+                                .gap_1()
+                                .justify_end()
+                                .when(can_pause, |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!(
+                                            "tx-pause-{}",
+                                            job.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::Pause)
+                                        .tooltip(tr(cx, TextKey::ActionPause))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
                                                 (this.send_command)(EngineCommand::PauseTransfer {
                                                     job_id: id_pause.clone(),
                                                 });
-                                            })),
-                                        )
-                                    })
-                                    .when(can_resume, |this| {
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "tx-resume-{}",
-                                                job.id
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .icon(LucideIcon::Play)
-                                            .tooltip(tr(cx, TextKey::ActionResume))
-                                            .on_click(cx.listener(move |this, _, _, _| {
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(can_resume, |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!(
+                                            "tx-resume-{}",
+                                            job.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::Play)
+                                        .tooltip(tr(cx, TextKey::ActionResume))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
                                                 (this.send_command)(
                                                     EngineCommand::ResumeTransfer {
                                                         job_id: id_resume.clone(),
                                                     },
                                                 );
-                                            })),
-                                        )
-                                    })
-                                    .when(can_cancel, |this| {
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "tx-cancel-{}",
-                                                job.id
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .icon(LucideIcon::X)
-                                            .tooltip(tr(cx, TextKey::ActionCancelTransfer))
-                                            .on_click(cx.listener(move |this, _, _, _| {
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(can_cancel, |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!(
+                                            "tx-cancel-{}",
+                                            job.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::X)
+                                        .tooltip(tr(cx, TextKey::ActionCancelTransfer))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
                                                 (this.send_command)(
                                                     EngineCommand::CancelTransfer {
                                                         job_id: id_cancel.clone(),
                                                     },
                                                 );
-                                            })),
-                                        )
-                                    }),
-                            ),
-                    );
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                );
             }
 
             div()
@@ -315,12 +343,25 @@ impl Render for TransferPanel {
                                     .child(title),
                             )
                             .when(active_count > 0, |this| {
-                                this.child(div().text_xs().text_color(cx.theme().primary).child(
+                                let label = if total_speed_bps > 0 {
+                                    format!(
+                                        "({active_count} {} · {}/s)",
+                                        tr(cx, TextKey::TransferSummaryActive),
+                                        format_bytes(total_speed_bps)
+                                    )
+                                } else {
                                     format!(
                                         "({active_count} {})",
                                         tr(cx, TextKey::TransferSummaryActive)
-                                    ),
-                                ))
+                                    )
+                                };
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().primary)
+                                        .child(label),
+                                )
                             }),
                     )
                     .child(

@@ -21,9 +21,20 @@ pub const META_ROOT_KEY_COMMITMENT: &str = "root_key_commitment";
 pub const META_VFS_SETTINGS: &str = "vfs_settings";
 /// Batas ukuran cache disk LRU terenkripsi default (5 GiB).
 pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Jumlah koneksi MTProto paralel default untuk unggahan.
+pub const DEFAULT_UPLOAD_CONNECTIONS: usize = 4;
+/// Batas minimum koneksi upload paralel.
+pub const MIN_UPLOAD_CONNECTIONS: usize = 1;
+/// Batas maksimum koneksi upload paralel.
+pub const MAX_UPLOAD_CONNECTIONS: usize = 6;
+
+fn default_upload_connections() -> usize {
+    DEFAULT_UPLOAD_CONNECTIONS
+}
+
 const ROOT_COMMITMENT_CONTEXT: &str = "nusadisk-root-commitment-v1";
 
-/// Preferensi virtual drive Windows, cache LRU, dan perilaku System Tray.
+/// Preferensi virtual drive Windows, cache LRU, koneksi upload, dan perilaku System Tray.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VfsSettings {
     pub drive_letter: char,
@@ -32,6 +43,8 @@ pub struct VfsSettings {
     pub auto_mount: bool,
     pub minimize_to_tray: bool,
     pub launch_at_startup: bool,
+    #[serde(default = "default_upload_connections")]
+    pub upload_connections: usize,
 }
 
 impl Default for VfsSettings {
@@ -43,7 +56,16 @@ impl Default for VfsSettings {
             auto_mount: false,
             minimize_to_tray: true,
             launch_at_startup: false,
+            upload_connections: DEFAULT_UPLOAD_CONNECTIONS,
         }
+    }
+}
+
+impl VfsSettings {
+    /// Mengembalikan jumlah koneksi upload paralel yang sudah dibatasi ke rentang aman.
+    pub fn normalized_upload_connections(&self) -> usize {
+        self.upload_connections
+            .clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS)
     }
 }
 
@@ -241,8 +263,27 @@ mod tests {
             auto_mount: true,
             minimize_to_tray: false,
             launch_at_startup: true,
+            upload_connections: 6,
         };
         save_vfs_settings(&db, &custom).unwrap();
         assert_eq!(load_vfs_settings(&db), custom);
+    }
+
+    #[test]
+    fn vfs_settings_legacy_json_defaults_upload_connections() {
+        let db = VaultDb::open_in_memory().expect("in-memory db should open");
+        let legacy = br#"{
+            "drive_letter": "X",
+            "volume_label": "Legacy Vault",
+            "cache_limit_bytes": 2147483648,
+            "auto_mount": true,
+            "minimize_to_tray": false,
+            "launch_at_startup": false
+        }"#;
+        db.set_meta(META_VFS_SETTINGS, legacy).unwrap();
+        let loaded = load_vfs_settings(&db);
+        assert_eq!(loaded.drive_letter, 'X');
+        assert_eq!(loaded.upload_connections, DEFAULT_UPLOAD_CONNECTIONS);
+        assert_eq!(loaded.normalized_upload_connections(), 4);
     }
 }

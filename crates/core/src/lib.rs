@@ -34,7 +34,7 @@ use crate::crypto::{KdfParams, RootKey};
 use crate::db::{BotWorkerRecord, NodeRecord, TransferDirection, TransferStatus, VaultDb};
 use crate::packfile::{
     DEFAULT_PACKFILE_TARGET_BYTES, PACKFILE_FILE_THRESHOLD_BYTES, PackfileInput,
-    upload_packfile_batch,
+    upload_packfile_batch_streaming,
 };
 use crate::recovery::{
     INDEX_SNAPSHOT_CAPTION_PREFIX, backup_index_snapshot, load_last_snapshot_meta,
@@ -53,7 +53,10 @@ use crate::thumbnail::decrypt_thumbnail;
 use crate::transfer::{
     TransferControl, TransferJobView, expand_upload_paths, new_download_job, new_upload_job,
 };
-pub use crate::vault::{DEFAULT_CACHE_LIMIT_BYTES, VfsSettings};
+pub use crate::vault::{
+    DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS,
+    MIN_UPLOAD_CONNECTIONS, VfsSettings,
+};
 use crate::vault::{
     VaultState, default_data_dir, initialize_new_vault, load_channel_info, load_telegram_api_id,
     load_vfs_settings, load_wrapped_root_key, save_channel_info, save_telegram_api_id,
@@ -630,8 +633,11 @@ impl EngineHandle {
             .name("nusadisk-core-rt".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
+                let worker_threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(4, 8))
+                    .unwrap_or(4);
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(worker_threads)
                     .enable_all()
                     .build()
                 {
@@ -766,6 +772,7 @@ struct EngineContext {
     backup_in_progress: bool,
     backup_pending: bool,
     last_filter: (Option<String>, Option<String>, Option<String>),
+    vfs_settings: VfsSettings,
     status: EngineStatus,
 }
 
@@ -1111,6 +1118,7 @@ impl EngineContext {
     }
 
     async fn replace_transport(&mut self, next: Arc<GrammersTransport>) {
+        next.set_upload_connections(self.vfs_settings.normalized_upload_connections());
         self.worker_pool
             .set_fallback(Some(Arc::clone(&next) as Arc<dyn BlobTransport>));
         if let Some(prev) = self.transport.replace(next) {
@@ -1348,6 +1356,7 @@ async fn run_engine_loop(
         backup_in_progress: false,
         backup_pending: false,
         last_filter: (None, Some("all".to_owned()), None),
+        vfs_settings: vfs_settings.clone(),
         status: EngineStatus::default(),
     };
 
@@ -2637,7 +2646,12 @@ async fn run_engine_loop(
             EngineCommand::ListBotWorkers => {
                 ctx.emit_bot_workers(&event_tx).await;
             }
-            EngineCommand::SaveVfsSettings { settings } => {
+            EngineCommand::SaveVfsSettings { mut settings } => {
+                settings.upload_connections = settings.normalized_upload_connections();
+                ctx.vfs_settings = settings.clone();
+                if let Some(ref transport) = ctx.transport {
+                    transport.set_upload_connections(settings.upload_connections);
+                }
                 if let Some(db) = ctx.db.as_ref() {
                     let _ = save_vfs_settings(db, &settings);
                 }
@@ -2712,22 +2726,106 @@ async fn run_engine_loop(
     }
 }
 
-async fn emit_queue_snapshot_from_path(db_path: &std::path::Path, event_tx: &Sender<EngineEvent>) {
-    let event = VaultDb::open(db_path).ok().and_then(|db| {
-        db.list_transfer_jobs(100).ok().map(|records| {
-            let jobs = records.iter().map(TransferJobView::from).collect();
-            EngineEvent::TransferQueueUpdated { jobs }
+#[derive(Debug, Clone)]
+struct LiveJobMetrics {
+    bytes_done: u64,
+    speed_bps: u64,
+    last_sample_bytes: u64,
+    last_sample_at: Instant,
+}
+
+pub(crate) fn compute_ewma_speed_bps(prev_bps: u64, delta_bytes: u64, elapsed: Duration) -> u64 {
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return prev_bps;
+    }
+    let inst = (delta_bytes as f64 / secs) as u64;
+    if prev_bps == 0 {
+        inst
+    } else {
+        (prev_bps
+            .saturating_mul(7)
+            .saturating_add(inst.saturating_mul(3)))
+            / 10
+    }
+}
+
+fn open_transfer_db(db_path: &std::path::Path) -> Result<VaultDb, crate::db::DbError> {
+    VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))
+}
+
+fn build_transfer_views(
+    db: &VaultDb,
+    live_metrics: &Arc<std::sync::Mutex<HashMap<String, LiveJobMetrics>>>,
+) -> Option<Vec<TransferJobView>> {
+    let records = db.list_transfer_jobs(100).ok()?;
+    let metrics_guard = live_metrics.lock().ok();
+    let jobs = records
+        .iter()
+        .map(|rec| {
+            let mut view = TransferJobView::from(rec);
+            if rec.status == TransferStatus::Running
+                && let Some(ref map) = metrics_guard
+                && let Some(m) = map.get(&rec.id)
+            {
+                view.bytes_done = view.bytes_done.max(m.bytes_done).min(view.bytes_total);
+                view.speed_bps = m.speed_bps;
+            }
+            view
         })
+        .collect();
+    Some(jobs)
+}
+
+async fn emit_queue_snapshot_from_path_with_metrics(
+    db_path: &std::path::Path,
+    live_metrics: &Arc<std::sync::Mutex<HashMap<String, LiveJobMetrics>>>,
+    event_tx: &Sender<EngineEvent>,
+) {
+    let event = open_transfer_db(db_path).ok().and_then(|db| {
+        build_transfer_views(&db, live_metrics)
+            .map(|jobs| EngineEvent::TransferQueueUpdated { jobs })
     });
     if let Some(ev) = event {
         let _ = emit(event_tx, ev).await;
     }
 }
 
-async fn emit_queue_snapshot(db: &VaultDb, event_tx: &Sender<EngineEvent>) {
-    if let Ok(records) = db.list_transfer_jobs(100) {
-        let jobs = records.iter().map(TransferJobView::from).collect();
+async fn emit_queue_snapshot_with_metrics(
+    db: &VaultDb,
+    live_metrics: &Arc<std::sync::Mutex<HashMap<String, LiveJobMetrics>>>,
+    event_tx: &Sender<EngineEvent>,
+) {
+    if let Some(jobs) = build_transfer_views(db, live_metrics) {
         let _ = emit(event_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
+    }
+}
+
+fn update_live_metric(
+    live_metrics: &Arc<std::sync::Mutex<HashMap<String, LiveJobMetrics>>>,
+    job_id: &str,
+    bytes_done: u64,
+    total_bytes: u64,
+) {
+    let clamped = bytes_done.min(total_bytes);
+    if let Ok(mut map) = live_metrics.lock() {
+        let now = Instant::now();
+        let entry = map
+            .entry(job_id.to_owned())
+            .or_insert_with(|| LiveJobMetrics {
+                bytes_done: clamped,
+                speed_bps: 0,
+                last_sample_bytes: clamped,
+                last_sample_at: now,
+            });
+        entry.bytes_done = clamped;
+        let elapsed = entry.last_sample_at.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            let delta = clamped.saturating_sub(entry.last_sample_bytes);
+            entry.speed_bps = compute_ewma_speed_bps(entry.speed_bps, delta, elapsed);
+            entry.last_sample_bytes = clamped;
+            entry.last_sample_at = now;
+        }
     }
 }
 
@@ -2749,6 +2847,8 @@ async fn run_transfer_worker(
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSFERS));
     let mut tasks: tokio::task::JoinSet<(Vec<String>, bool)> = tokio::task::JoinSet::new();
     let mut active_ids = std::collections::HashSet::<String>::new();
+    let live_metrics: Arc<std::sync::Mutex<HashMap<String, LiveJobMetrics>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut uploaded_any = false;
 
     loop {
@@ -2764,7 +2864,7 @@ async fn run_transfer_worker(
         }
 
         let queued = {
-            let Ok(db) = VaultDb::open(&db_path) else {
+            let Ok(db) = open_transfer_db(&db_path) else {
                 break;
             };
             let Ok(records) = db.list_transfer_jobs(100) else {
@@ -2819,7 +2919,7 @@ async fn run_transfer_worker(
 
         let mut scheduled_any = false;
 
-        // Jika ada >= 2 file kecil, bungkus sebagai 1 batch packfile di salah satu slot paralel.
+        // Jika ada >= 2 file kecil, bungkus sebagai 1 batch packfile streaming di salah satu slot paralel.
         if small_uploads.len() >= 2
             && let Ok(permit) = semaphore.clone().try_acquire_owned()
         {
@@ -2829,7 +2929,7 @@ async fn run_transfer_worker(
             for id in &batch_ids {
                 active_ids.insert(id.clone());
             }
-            if let Ok(db) = VaultDb::open(&db_path) {
+            if let Ok(db) = open_transfer_db(&db_path) {
                 for job in &batch {
                     let _ = db.update_transfer_job(
                         &job.id,
@@ -2840,139 +2940,264 @@ async fn run_transfer_worker(
                         None,
                         unix_now(),
                     );
+                    update_live_metric(&live_metrics, &job.id, 0, job.bytes_total);
                 }
-                emit_queue_snapshot(&db, &event_tx).await;
+                emit_queue_snapshot_with_metrics(&db, &live_metrics, &event_tx).await;
             }
 
             let db_path_c = db_path.clone();
-            let rk_bytes = *root_key.as_bytes();
+            let rk_c = Arc::clone(&root_key);
             let ch_c = channel.clone();
             let tp_c = Arc::clone(&transport);
             let ctrl_c = control.clone();
             let ev_tx = event_tx.clone();
             let int_tx = internal_tx.clone();
-            let rt_handle = tokio::runtime::Handle::current();
+            let metrics_c = Arc::clone(&live_metrics);
 
             tasks.spawn(async move {
                 let _permit = permit;
-                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
-                std::thread::Builder::new()
-                    .name("nusadisk-packfile".to_owned())
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn(move || {
-                        let rk = RootKey::from_bytes(rk_bytes);
-                        let ok_upload = rt_handle.block_on(async move {
-                            let Ok(mut db) = VaultDb::open(&db_path_c) else {
-                                return false;
-                            };
-                            let mut inputs = Vec::with_capacity(batch.len());
+                let mut inputs = Vec::with_capacity(batch.len());
+                let mut batch_sizes: Vec<(String, u64)> = Vec::with_capacity(batch.len());
+                for job in &batch {
+                    let path = PathBuf::from(&job.local_path);
+                    let file_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file.bin")
+                        .to_owned();
+                    let mime = mime_guess::from_path(&path)
+                        .first_or_octet_stream()
+                        .essence_str()
+                        .to_owned();
+                    inputs.push(PackfileInput {
+                        local_path: path,
+                        parent_id: job.target_parent.clone(),
+                        file_name,
+                        mime_type: Some(mime),
+                    });
+                    batch_sizes.push((job.id.clone(), job.bytes_total));
+                }
+
+                let batch_total: u64 = batch_sizes
+                    .iter()
+                    .map(|(_, s)| *s)
+                    .fold(0u64, u64::saturating_add);
+                let batch_speed_state =
+                    Arc::new(std::sync::Mutex::new((0u64, 0u64, Instant::now())));
+                let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+                let metrics_prog = Arc::clone(&metrics_c);
+                let db_path_prog = db_path_c.clone();
+                let ev_tx_prog = ev_tx.clone();
+                let sizes_prog = batch_sizes.clone();
+                let on_batch_progress: Arc<dyn Fn(u64) + Send + Sync> =
+                    Arc::new(move |done_total| {
+                        let clamped_total = done_total.min(batch_total);
+                        let speed_bps = batch_speed_state
+                            .lock()
+                            .map(|mut st| {
+                                let elapsed = st.2.elapsed();
+                                if elapsed >= Duration::from_millis(250) {
+                                    let delta = clamped_total.saturating_sub(st.1);
+                                    st.0 = compute_ewma_speed_bps(st.0, delta, elapsed);
+                                    st.1 = clamped_total;
+                                    st.2 = Instant::now();
+                                }
+                                st.0
+                            })
+                            .unwrap_or(0);
+
+                        if let Ok(mut map) = metrics_prog.lock() {
+                            let mut rem = clamped_total;
+                            let now = Instant::now();
+                            for (id, sz) in &sizes_prog {
+                                let job_done = rem.min(*sz);
+                                rem = rem.saturating_sub(job_done);
+                                let active_speed = if job_done > 0 && job_done < *sz {
+                                    speed_bps
+                                } else {
+                                    0
+                                };
+                                map.insert(
+                                    id.clone(),
+                                    LiveJobMetrics {
+                                        bytes_done: job_done,
+                                        speed_bps: active_speed,
+                                        last_sample_bytes: job_done,
+                                        last_sample_at: now,
+                                    },
+                                );
+                            }
+                        }
+
+                        let should_emit = last_emit
+                            .lock()
+                            .map(|mut t| {
+                                if t.elapsed() >= Duration::from_millis(300)
+                                    || clamped_total >= batch_total
+                                {
+                                    *t = Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if should_emit
+                            && let Ok(db) = open_transfer_db(&db_path_prog)
+                            && let Some(jobs) = build_transfer_views(&db, &metrics_prog)
+                        {
+                            let _ = ev_tx_prog.try_send(EngineEvent::TransferQueueUpdated { jobs });
+                        }
+                    });
+
+                let ctrl_abort = ctrl_c.clone();
+                let ids_abort = batch_ids.clone();
+                let should_abort_batch: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    ids_abort
+                        .iter()
+                        .all(|id| ctrl_abort.is_cancelled(id) || ctrl_abort.is_paused(id))
+                });
+
+                let res = upload_packfile_batch_streaming(
+                    &db_path_c,
+                    tp_c.as_ref(),
+                    &rk_c,
+                    &ch_c,
+                    &inputs,
+                    DEFAULT_PACKFILE_TARGET_BYTES,
+                    unix_now(),
+                    on_batch_progress,
+                    should_abort_batch,
+                )
+                .await;
+
+                if let Ok(mut map) = metrics_c.lock() {
+                    for id in &batch_ids {
+                        map.remove(id);
+                    }
+                }
+
+                let mut uploaded = false;
+                let mut wait_flood: Option<u64> = None;
+                let pending_snapshot = if let Ok(db) = open_transfer_db(&db_path_c) {
+                    match res {
+                        Ok(outcome) => {
                             for job in &batch {
-                                let path = PathBuf::from(&job.local_path);
-                                let file_name = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("file.bin")
-                                    .to_owned();
-                                let mime = mime_guess::from_path(&path)
-                                    .first_or_octet_stream()
-                                    .essence_str()
-                                    .to_owned();
-                                inputs.push(PackfileInput {
-                                    local_path: path,
-                                    parent_id: job.target_parent.clone(),
-                                    file_name,
-                                    mime_type: Some(mime),
-                                });
+                                let _ = db.update_transfer_job(
+                                    &job.id,
+                                    TransferStatus::Completed,
+                                    job.bytes_total,
+                                    job.bytes_total,
+                                    None,
+                                    None,
+                                    unix_now(),
+                                );
+                                ctrl_c.clear(&job.id);
                             }
-                            let res = upload_packfile_batch(
-                                &mut db,
-                                tp_c.as_ref(),
-                                &rk,
-                                &ch_c,
-                                &inputs,
-                                DEFAULT_PACKFILE_TARGET_BYTES,
-                                unix_now(),
-                                |_| {},
-                            )
-                            .await;
-                            let mut uploaded = false;
-                            match res {
-                                Ok(outcome) => {
-                                    for job in &batch {
-                                        let _ = db.update_transfer_job(
-                                            &job.id,
-                                            TransferStatus::Completed,
-                                            job.bytes_total,
-                                            job.bytes_total,
-                                            None,
-                                            None,
-                                            unix_now(),
-                                        );
-                                        ctrl_c.clear(&job.id);
-                                    }
-                                    if outcome.packed_file_count > 0
-                                        || outcome.deduplicated_count > 0
-                                    {
-                                        uploaded = true;
-                                        let _ = int_tx.try_send(InternalEvent::TransferJobUploaded);
-                                    }
-                                }
-                                Err(StorageError::Telegram(TelegramError::FloodWait {
-                                    seconds,
-                                })) => {
-                                    let wait = seconds.clamp(1, 60);
-                                    for job in &batch {
-                                        let _ = db.update_transfer_job(
-                                            &job.id,
-                                            TransferStatus::WaitingFlood,
-                                            0,
-                                            job.bytes_total,
-                                            None,
-                                            Some(&format!("FLOOD_WAIT {wait}s")),
-                                            unix_now(),
-                                        );
-                                    }
-                                    emit_queue_snapshot(&db, &ev_tx).await;
-                                    tokio::time::sleep(Duration::from_secs(wait)).await;
-                                    for job in &batch {
-                                        if !ctrl_c.is_cancelled(&job.id)
-                                            && !ctrl_c.is_paused(&job.id)
-                                        {
-                                            let _ = db.update_transfer_job(
-                                                &job.id,
-                                                TransferStatus::Queued,
-                                                0,
-                                                job.bytes_total,
-                                                None,
-                                                None,
-                                                unix_now(),
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    let msg = err.to_string();
-                                    for job in &batch {
-                                        let _ = db.update_transfer_job(
-                                            &job.id,
-                                            TransferStatus::Failed,
-                                            0,
-                                            job.bytes_total,
-                                            None,
-                                            Some(&msg),
-                                            unix_now(),
-                                        );
-                                        ctrl_c.clear(&job.id);
-                                    }
+                            if outcome.packed_file_count > 0 || outcome.deduplicated_count > 0 {
+                                uploaded = true;
+                                let _ = int_tx.try_send(InternalEvent::TransferJobUploaded);
+                            }
+                        }
+                        Err(StorageError::Telegram(TelegramError::Cancelled)) => {
+                            for job in &batch {
+                                if ctrl_c.is_cancelled(&job.id) {
+                                    let _ = db.update_transfer_job(
+                                        &job.id,
+                                        TransferStatus::Cancelled,
+                                        0,
+                                        job.bytes_total,
+                                        None,
+                                        None,
+                                        unix_now(),
+                                    );
+                                    ctrl_c.clear(&job.id);
+                                } else if ctrl_c.is_paused(&job.id) {
+                                    let _ = db.update_transfer_job(
+                                        &job.id,
+                                        TransferStatus::Paused,
+                                        0,
+                                        job.bytes_total,
+                                        None,
+                                        None,
+                                        unix_now(),
+                                    );
+                                } else {
+                                    let _ = db.update_transfer_job(
+                                        &job.id,
+                                        TransferStatus::Queued,
+                                        0,
+                                        job.bytes_total,
+                                        None,
+                                        None,
+                                        unix_now(),
+                                    );
                                 }
                             }
-                            emit_queue_snapshot(&db, &ev_tx).await;
-                            uploaded
-                        });
-                        let _ = done_tx.send(ok_upload);
-                    })
-                    .ok();
-                (batch_ids, done_rx.await.unwrap_or(false))
+                        }
+                        Err(StorageError::Telegram(TelegramError::FloodWait { seconds })) => {
+                            let wait = seconds.clamp(1, 60);
+                            wait_flood = Some(wait);
+                            for job in &batch {
+                                let _ = db.update_transfer_job(
+                                    &job.id,
+                                    TransferStatus::WaitingFlood,
+                                    0,
+                                    job.bytes_total,
+                                    None,
+                                    Some(&format!("FLOOD_WAIT {wait}s")),
+                                    unix_now(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for job in &batch {
+                                let _ = db.update_transfer_job(
+                                    &job.id,
+                                    TransferStatus::Failed,
+                                    0,
+                                    job.bytes_total,
+                                    None,
+                                    Some(&msg),
+                                    unix_now(),
+                                );
+                                ctrl_c.clear(&job.id);
+                            }
+                        }
+                    }
+                    build_transfer_views(&db, &metrics_c)
+                } else {
+                    None
+                };
+                if let Some(jobs) = pending_snapshot {
+                    let _ = emit(&ev_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
+                }
+                if let Some(wait) = wait_flood {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    let requeued_snapshot = if let Ok(db) = open_transfer_db(&db_path_c) {
+                        for job in &batch {
+                            if !ctrl_c.is_cancelled(&job.id) && !ctrl_c.is_paused(&job.id) {
+                                let _ = db.update_transfer_job(
+                                    &job.id,
+                                    TransferStatus::Queued,
+                                    0,
+                                    job.bytes_total,
+                                    None,
+                                    None,
+                                    unix_now(),
+                                );
+                            }
+                        }
+                        build_transfer_views(&db, &metrics_c)
+                    } else {
+                        None
+                    };
+                    if let Some(jobs) = requeued_snapshot {
+                        let _ = emit(&ev_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
+                    }
+                }
+                (batch_ids, uploaded)
             });
         }
 
@@ -2985,7 +3210,7 @@ async fn run_transfer_worker(
             };
             scheduled_any = true;
             active_ids.insert(job.id.clone());
-            if let Ok(db) = VaultDb::open(&db_path) {
+            if let Ok(db) = open_transfer_db(&db_path) {
                 let _ = db.update_transfer_job(
                     &job.id,
                     TransferStatus::Running,
@@ -2995,7 +3220,8 @@ async fn run_transfer_worker(
                     None,
                     unix_now(),
                 );
-                emit_queue_snapshot(&db, &event_tx).await;
+                update_live_metric(&live_metrics, &job.id, job.bytes_done, job.bytes_total);
+                emit_queue_snapshot_with_metrics(&db, &live_metrics, &event_tx).await;
             }
 
             let db_path_c = db_path.clone();
@@ -3006,6 +3232,7 @@ async fn run_transfer_worker(
             let ctrl_c = control.clone();
             let ev_tx = event_tx.clone();
             let int_tx = internal_tx.clone();
+            let metrics_c = Arc::clone(&live_metrics);
 
             tasks.spawn(async move {
                 let _permit = permit;
@@ -3024,18 +3251,33 @@ async fn run_transfer_worker(
                     });
 
                 let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+                let last_db_write = Arc::new(std::sync::Mutex::new(Instant::now()));
                 let job_id_prog = job.id.clone();
                 let db_path_prog = db_path_c.clone();
                 let ev_tx_prog = ev_tx.clone();
                 let prog_bytes = Arc::clone(&latest_bytes_done);
                 let prog_resume = Arc::clone(&latest_resume_state);
                 let ctrl_prog = ctrl_c.clone();
+                let metrics_prog = Arc::clone(&metrics_c);
                 let on_progress: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |done| {
                     let clamped = done.min(total_bytes);
                     prog_bytes.store(clamped, std::sync::atomic::Ordering::Release);
+                    update_live_metric(&metrics_prog, &job_id_prog, clamped, total_bytes);
                     if ctrl_prog.is_paused(&job_id_prog) || ctrl_prog.is_cancelled(&job_id_prog) {
                         return;
                     }
+                    let should_write_db = last_db_write
+                        .lock()
+                        .map(|mut t| {
+                            if t.elapsed() >= Duration::from_millis(1500) || clamped >= total_bytes
+                            {
+                                *t = Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
                     let should_emit = last_emit
                         .lock()
                         .map(|mut t| {
@@ -3047,19 +3289,23 @@ async fn run_transfer_worker(
                             }
                         })
                         .unwrap_or(false);
-                    if should_emit && let Ok(db) = VaultDb::open(&db_path_prog) {
-                        let resume_snap = prog_resume.lock().ok().and_then(|g| g.clone());
-                        let _ = db.update_transfer_job(
-                            &job_id_prog,
-                            TransferStatus::Running,
-                            clamped,
-                            total_bytes,
-                            resume_snap.as_deref(),
-                            None,
-                            unix_now(),
-                        );
-                        if let Ok(records) = db.list_transfer_jobs(100) {
-                            let jobs = records.iter().map(TransferJobView::from).collect();
+                    if (should_write_db || should_emit)
+                        && let Ok(db) = open_transfer_db(&db_path_prog)
+                    {
+                        if should_write_db {
+                            let resume_snap = prog_resume.lock().ok().and_then(|g| g.clone());
+                            let _ = db.update_transfer_job(
+                                &job_id_prog,
+                                TransferStatus::Running,
+                                clamped,
+                                total_bytes,
+                                resume_snap.as_deref(),
+                                None,
+                                unix_now(),
+                            );
+                        }
+                        if should_emit && let Some(jobs) = build_transfer_views(&db, &metrics_prog)
+                        {
                             let _ = ev_tx_prog.try_send(EngineEvent::TransferQueueUpdated { jobs });
                         }
                     }
@@ -3113,7 +3359,10 @@ async fn run_transfer_worker(
                     }
                     TransferDirection::Download => {
                         let Some(ref node_id) = job.node_id else {
-                            if let Ok(db) = VaultDb::open(&db_path_c) {
+                            if let Ok(mut map) = metrics_c.lock() {
+                                map.remove(&job.id);
+                            }
+                            if let Ok(db) = open_transfer_db(&db_path_c) {
                                 let _ = db.update_transfer_job(
                                     &job.id,
                                     TransferStatus::Failed,
@@ -3124,7 +3373,10 @@ async fn run_transfer_worker(
                                     unix_now(),
                                 );
                             }
-                            emit_queue_snapshot_from_path(&db_path_c, &ev_tx).await;
+                            emit_queue_snapshot_from_path_with_metrics(
+                                &db_path_c, &metrics_c, &ev_tx,
+                            )
+                            .await;
                             return (vec![job.id], false);
                         };
                         let dest = PathBuf::from(&job.local_path);
@@ -3167,10 +3419,13 @@ async fn run_transfer_worker(
 
                 let latest_done = latest_bytes_done.load(std::sync::atomic::Ordering::Acquire);
                 let latest_resume = latest_resume_state.lock().ok().and_then(|g| g.clone());
+                if let Ok(mut map) = metrics_c.lock() {
+                    map.remove(&job.id);
+                }
 
                 let flood_wait_secs = match res {
                     Ok(()) => {
-                        if let Ok(db) = VaultDb::open(&db_path_c) {
+                        if let Ok(db) = open_transfer_db(&db_path_c) {
                             let _ = db.update_transfer_job(
                                 &job.id,
                                 TransferStatus::Completed,
@@ -3185,7 +3440,7 @@ async fn run_transfer_worker(
                         None
                     }
                     Err(StorageError::Telegram(TelegramError::Cancelled)) => {
-                        if let Ok(db) = VaultDb::open(&db_path_c) {
+                        if let Ok(db) = open_transfer_db(&db_path_c) {
                             if ctrl_c.is_cancelled(&job.id) {
                                 ctrl_c.clear(&job.id);
                                 let _ = db.update_transfer_job(
@@ -3223,7 +3478,7 @@ async fn run_transfer_worker(
                     }
                     Err(StorageError::Telegram(TelegramError::FloodWait { seconds })) => {
                         let wait = seconds.clamp(1, 60);
-                        if let Ok(db) = VaultDb::open(&db_path_c) {
+                        if let Ok(db) = open_transfer_db(&db_path_c) {
                             let _ = db.update_transfer_job(
                                 &job.id,
                                 TransferStatus::WaitingFlood,
@@ -3238,7 +3493,7 @@ async fn run_transfer_worker(
                     }
                     Err(err) => {
                         warn!(job_id = %job.id, ?err, "transfer job failed");
-                        if let Ok(db) = VaultDb::open(&db_path_c) {
+                        if let Ok(db) = open_transfer_db(&db_path_c) {
                             let _ = db.update_transfer_job(
                                 &job.id,
                                 TransferStatus::Failed,
@@ -3253,11 +3508,11 @@ async fn run_transfer_worker(
                         None
                     }
                 };
-                emit_queue_snapshot_from_path(&db_path_c, &ev_tx).await;
+                emit_queue_snapshot_from_path_with_metrics(&db_path_c, &metrics_c, &ev_tx).await;
                 if let Some(wait) = flood_wait_secs {
                     tokio::time::sleep(Duration::from_secs(wait)).await;
                     if !ctrl_c.is_cancelled(&job.id) && !ctrl_c.is_paused(&job.id) {
-                        if let Ok(db) = VaultDb::open(&db_path_c) {
+                        if let Ok(db) = open_transfer_db(&db_path_c) {
                             let _ = db.update_transfer_job(
                                 &job.id,
                                 TransferStatus::Queued,
@@ -3268,7 +3523,8 @@ async fn run_transfer_worker(
                                 unix_now(),
                             );
                         }
-                        emit_queue_snapshot_from_path(&db_path_c, &ev_tx).await;
+                        emit_queue_snapshot_from_path_with_metrics(&db_path_c, &metrics_c, &ev_tx)
+                            .await;
                     }
                 }
                 (vec![job.id], job_uploaded)
@@ -3525,5 +3781,19 @@ mod tests {
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ewma_speed_calculation_smooths_samples() {
+        // Sampel pertama langsung memakai kecepatan instan.
+        let first = compute_ewma_speed_bps(0, 10 * 1024 * 1024, Duration::from_secs(1));
+        assert_eq!(first, 10 * 1024 * 1024);
+
+        // Sampel kedua menghaluskan dengan bobot 70% lama + 30% baru.
+        let second = compute_ewma_speed_bps(first, 20 * 1024 * 1024, Duration::from_secs(1));
+        assert_eq!(second, 13 * 1024 * 1024);
+
+        // Durasi nol tidak membagi dengan nol.
+        assert_eq!(compute_ewma_speed_bps(second, 1024, Duration::ZERO), second);
     }
 }

@@ -3,16 +3,17 @@
 //! sehingga menghindari lonjakan pesan terpisah dan `FLOOD_WAIT` di Telegram.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::crypto::{
-    BLOB_ID_LEN, NONCE_PREFIX_LEN, PLAINTEXT_BLOCK_SIZE, POLY1305_TAG_SIZE, RootKey,
+    BLOB_ID_LEN, CIPHERTEXT_BLOCK_SIZE, NONCE_PREFIX_LEN, PLAINTEXT_BLOCK_SIZE, RootKey,
     block_count_for_plaintext, derive_blob_dek, encrypt_block,
 };
 use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, VaultDb};
-use crate::storage::StorageError;
-use crate::telegram::{BlobTransport, TelegramChannelInfo};
+use crate::storage::{StorageError, ciphertext_size_for_plaintext};
+use crate::telegram::{BlobTransport, CiphertextPartSource, TelegramChannelInfo, TelegramError};
 use crate::thumbnail::maybe_generate_and_store_thumbnail;
 
 /// File berukuran `≤ 32 MiB` digabungkan ke packfile; di atas itu memakai blob mandiri.
@@ -44,7 +45,366 @@ struct PreparedEntry {
     plain_size: u64,
 }
 
-/// Mengunggah sekumpulan file kecil secara berurutan ke dalam container
+/// Sumber ciphertext `NDKB` v1 streaming lintas banyak file kecil (packfile)
+/// berbasis seek `O(log N)` + cache 1 blok `1 MiB`, sehingga hemat RAM (< 4 MiB)
+/// dan langsung kompatibel dengan multi-koneksi `upload_encrypted_stream`.
+pub struct PackfilePartSource {
+    entries: Vec<(PathBuf, u64, u64)>,
+    total_plain: u64,
+    dek: [u8; 32],
+    blob_id: [u8; BLOB_ID_LEN],
+    nonce_prefix: [u8; NONCE_PREFIX_LEN],
+    total_blocks: u64,
+    cached_block: Option<(u64, Vec<u8>)>,
+}
+
+impl PackfilePartSource {
+    pub fn new(
+        entries: Vec<(PathBuf, u64, u64)>,
+        total_plain: u64,
+        dek: [u8; 32],
+        blob_id: [u8; BLOB_ID_LEN],
+        nonce_prefix: [u8; NONCE_PREFIX_LEN],
+    ) -> Self {
+        let total_blocks = block_count_for_plaintext(total_plain);
+        Self {
+            entries,
+            total_plain,
+            dek,
+            blob_id,
+            nonce_prefix,
+            total_blocks,
+            cached_block: None,
+        }
+    }
+
+    fn load_block(&mut self, block_index: u64) -> std::io::Result<&[u8]> {
+        if self
+            .cached_block
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == block_index)
+        {
+            return Ok(self
+                .cached_block
+                .as_ref()
+                .map(|(_, bytes)| bytes.as_slice())
+                .unwrap_or(&[]));
+        }
+        if block_index >= self.total_blocks {
+            return Ok(&[]);
+        }
+        let is_final = block_index + 1 == self.total_blocks;
+        let pt_buf = if self.total_plain == 0 {
+            Vec::new()
+        } else {
+            let block_pt_start = block_index.saturating_mul(PLAINTEXT_BLOCK_SIZE as u64);
+            let want = self
+                .total_plain
+                .saturating_sub(block_pt_start)
+                .min(PLAINTEXT_BLOCK_SIZE as u64) as usize;
+            let mut buf = vec![0u8; want];
+            let mut filled = 0usize;
+            let mut entry_idx = self
+                .entries
+                .partition_point(|(_, start, len)| start.saturating_add(*len) <= block_pt_start);
+
+            while filled < want && entry_idx < self.entries.len() {
+                let (ref path, start, len) = self.entries[entry_idx];
+                let cursor = block_pt_start.saturating_add(filled as u64);
+                let in_file_offset = cursor.saturating_sub(start);
+                let avail_in_file = len.saturating_sub(in_file_offset);
+                if avail_in_file == 0 {
+                    entry_idx += 1;
+                    continue;
+                }
+                let to_read = (want - filled).min(avail_in_file as usize);
+                let mut file = File::open(path)?;
+                if in_file_offset > 0 {
+                    file.seek(SeekFrom::Start(in_file_offset))?;
+                }
+                let mut read_this_file = 0usize;
+                while read_this_file < to_read {
+                    match file.read(&mut buf[filled + read_this_file..filled + to_read]) {
+                        Ok(0) => {
+                            return Err(std::io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                "packfile source file truncated",
+                            ));
+                        }
+                        Ok(n) => read_this_file += n,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                filled += read_this_file;
+                entry_idx += 1;
+            }
+            if filled < want {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "packfile source file truncated",
+                ));
+            }
+            buf
+        };
+
+        let ct = encrypt_block(
+            &self.dek,
+            &self.blob_id,
+            &self.nonce_prefix,
+            block_index,
+            is_final,
+            &pt_buf,
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        self.cached_block = Some((block_index, ct));
+        Ok(self
+            .cached_block
+            .as_ref()
+            .map(|(_, bytes)| bytes.as_slice())
+            .unwrap_or(&[]))
+    }
+}
+
+impl CiphertextPartSource for PackfilePartSource {
+    fn read_part(&mut self, part_index: i32, part_size: usize) -> std::io::Result<Vec<u8>> {
+        if part_index < 0 || part_size == 0 {
+            return Ok(Vec::new());
+        }
+        let parts_per_block = CIPHERTEXT_BLOCK_SIZE / part_size;
+        let block_index = if parts_per_block > 0 {
+            (part_index as u64) / (parts_per_block as u64)
+        } else {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid upload part size",
+            ));
+        };
+        let half_offset = ((part_index as usize) % parts_per_block) * part_size;
+        let ct = self.load_block(block_index)?;
+        if half_offset >= ct.len() {
+            return Ok(Vec::new());
+        }
+        let end = half_offset.saturating_add(part_size).min(ct.len());
+        Ok(ct[half_offset..end].to_vec())
+    }
+}
+
+struct PreparedBatch {
+    start_idx: usize,
+    end_idx: usize,
+    total_plain: u64,
+    entries: Vec<(PathBuf, u64, u64)>,
+    offsets: Vec<(u64, u64)>,
+}
+
+fn prepare_packfile_batches(
+    to_pack: &[PreparedEntry],
+    target_pack_bytes: u64,
+) -> Vec<PreparedBatch> {
+    let max_pack = target_pack_bytes.max(1);
+    let mut batches = Vec::new();
+    let mut idx = 0usize;
+    while idx < to_pack.len() {
+        let mut batch_end = idx;
+        let mut batch_bytes = 0u64;
+        while batch_end < to_pack.len() {
+            let entry_len = to_pack[batch_end].plain_size;
+            if batch_end > idx && batch_bytes.saturating_add(entry_len) > max_pack {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(entry_len);
+            batch_end += 1;
+        }
+        let mut entries = Vec::with_capacity(batch_end - idx);
+        let mut offsets = Vec::with_capacity(batch_end - idx);
+        let mut cursor = 0u64;
+        for entry in &to_pack[idx..batch_end] {
+            entries.push((entry.input.local_path.clone(), cursor, entry.plain_size));
+            offsets.push((cursor, entry.plain_size));
+            cursor = cursor.saturating_add(entry.plain_size);
+        }
+        batches.push(PreparedBatch {
+            start_idx: idx,
+            end_idx: batch_end,
+            total_plain: cursor,
+            entries,
+            offsets,
+        });
+        idx = batch_end;
+    }
+    batches
+}
+
+/// Mengunggah sekumpulan file kecil secara streaming hemat RAM (< 4 MiB) ke
+/// dalam container packfile terenkripsi `NDKB` v1 tanpa memegang koneksi SQLite
+/// melintasi `.await`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_packfile_batch_streaming(
+    db_path: &Path,
+    transport: &dyn BlobTransport,
+    root_key: &RootKey,
+    channel: &TelegramChannelInfo,
+    inputs: &[PackfileInput],
+    target_pack_bytes: u64,
+    now: i64,
+    on_progress: Arc<dyn Fn(u64) + Send + Sync>,
+    should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<PackfileUploadOutcome, StorageError> {
+    let inputs_owned = inputs.to_vec();
+    let abort_hash = Arc::clone(&should_abort);
+    let hashed = tokio::task::spawn_blocking(move || {
+        let mut prepared = Vec::with_capacity(inputs_owned.len());
+        for input in inputs_owned {
+            if abort_hash() {
+                return Err(StorageError::Telegram(TelegramError::Cancelled));
+            }
+            let (blake3_hash, plain_size) = hash_file_blake3(&input.local_path)?;
+            prepared.push(PreparedEntry {
+                input,
+                blake3_hash,
+                plain_size,
+            });
+        }
+        Ok::<_, StorageError>(prepared)
+    })
+    .await
+    .map_err(|err| StorageError::Io(std::io::Error::other(err.to_string())))??;
+
+    let mut nodes = Vec::new();
+    let mut deduplicated_count = 0usize;
+    let mut blobs_uploaded = 0usize;
+    let mut packed_file_count = 0usize;
+    let mut to_pack: Vec<PreparedEntry> = Vec::new();
+    let mut bytes_done = 0u64;
+
+    {
+        let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
+        for entry in hashed {
+            if let Some(existing) = db.find_active_file_by_hash(&entry.blake3_hash)? {
+                let node = db.deduplicate_file(
+                    entry.input.parent_id.as_deref(),
+                    &entry.input.file_name,
+                    &existing.id,
+                    now,
+                )?;
+                maybe_generate_and_store_thumbnail(
+                    &db,
+                    root_key,
+                    &node.id,
+                    &entry.input.local_path,
+                    entry.input.mime_type.as_deref(),
+                    now,
+                );
+                nodes.push(node);
+                deduplicated_count += 1;
+                bytes_done = bytes_done.saturating_add(entry.plain_size);
+                on_progress(bytes_done);
+            } else {
+                to_pack.push(entry);
+            }
+        }
+    }
+
+    let batches = prepare_packfile_batches(&to_pack, target_pack_bytes);
+    for PreparedBatch {
+        start_idx,
+        end_idx,
+        total_plain,
+        entries,
+        offsets,
+    } in batches
+    {
+        if should_abort() {
+            return Err(StorageError::Telegram(TelegramError::Cancelled));
+        }
+
+        let mut blob_id = [0u8; BLOB_ID_LEN];
+        let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
+        rand::fill(&mut blob_id);
+        rand::fill(&mut nonce_prefix);
+        let dek = derive_blob_dek(root_key, &blob_id);
+
+        let total_cipher_size = ciphertext_size_for_plaintext(total_plain);
+        let part_source =
+            PackfilePartSource::new(entries, total_plain, *dek, blob_id, nonce_prefix);
+        let filename = format!("{}.ndpk", blake3::hash(&blob_id).to_hex());
+
+        let base_done = bytes_done;
+        let outer_progress = Arc::clone(&on_progress);
+        let batch_progress: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |cipher_done| {
+            let est_plain = cipher_done.min(total_plain);
+            outer_progress(base_done.saturating_add(est_plain));
+        });
+
+        let uploaded = transport
+            .upload_encrypted_stream(
+                channel,
+                &filename,
+                total_cipher_size,
+                Box::new(part_source),
+                None,
+                batch_progress,
+                Arc::clone(&should_abort),
+            )
+            .await?;
+
+        let blob = BlobRecord {
+            id: blob_id,
+            channel_id: uploaded.channel_id,
+            message_id: uploaded.message_id,
+            nonce_prefix,
+            plain_size: total_plain,
+            cipher_size: uploaded.cipher_size,
+            is_packfile: true,
+            created_at: now,
+        };
+
+        let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
+        db.insert_blob(&blob)?;
+        blobs_uploaded += 1;
+
+        for (entry, (blob_offset, length)) in to_pack[start_idx..end_idx].iter().zip(offsets) {
+            let node = db.create_file_node(
+                entry.input.parent_id.as_deref(),
+                &entry.input.file_name,
+                length,
+                entry.input.mime_type.as_deref(),
+                &entry.blake3_hash,
+                now,
+            )?;
+            let extent = FileExtentRecord {
+                node_id: node.id.clone(),
+                extent_index: 0,
+                blob_id,
+                blob_offset,
+                length,
+            };
+            db.insert_file_extents(&node.id, &[extent])?;
+            maybe_generate_and_store_thumbnail(
+                &db,
+                root_key,
+                &node.id,
+                &entry.input.local_path,
+                entry.input.mime_type.as_deref(),
+                now,
+            );
+            nodes.push(node);
+            packed_file_count += 1;
+            bytes_done = bytes_done.saturating_add(length);
+            on_progress(bytes_done);
+        }
+    }
+
+    Ok(PackfileUploadOutcome {
+        nodes,
+        deduplicated_count,
+        blobs_uploaded,
+        packed_file_count,
+    })
+}
+
+/// Mengunggah sekumpulan file kecil secara streaming ke dalam container
 /// packfile terenkripsi `NDKB` v1 (ukuran tiap batch ≤ `target_pack_bytes`).
 ///
 /// File yang hash BLAKE3-nya sudah aktif di `db` otomatis dideduplikasi tanpa
@@ -100,60 +460,36 @@ where
         });
     }
 
-    let max_pack = target_pack_bytes.max(1);
-    let mut idx = 0usize;
-    while idx < to_pack.len() {
-        let mut batch_end = idx;
-        let mut batch_bytes = 0u64;
-        while batch_end < to_pack.len() {
-            let entry_len = to_pack[batch_end].plain_size;
-            if batch_end > idx && batch_bytes.saturating_add(entry_len) > max_pack {
-                break;
-            }
-            batch_bytes = batch_bytes.saturating_add(entry_len);
-            batch_end += 1;
-        }
-
-        let batch = &to_pack[idx..batch_end];
-        let mut combined = Vec::with_capacity(batch_bytes as usize);
-        let mut offsets: Vec<(u64, u64)> = Vec::with_capacity(batch.len());
-        let mut cursor = 0u64;
-        for entry in batch {
-            let mut file = File::open(&entry.input.local_path)?;
-            let start = combined.len();
-            file.read_to_end(&mut combined)?;
-            let actual_len = (combined.len() - start) as u64;
-            offsets.push((cursor, actual_len));
-            cursor = cursor.saturating_add(actual_len);
-        }
-
+    let batches = prepare_packfile_batches(&to_pack, target_pack_bytes);
+    for PreparedBatch {
+        start_idx,
+        end_idx,
+        total_plain,
+        entries,
+        offsets,
+    } in batches
+    {
         let mut blob_id = [0u8; BLOB_ID_LEN];
         let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
         rand::fill(&mut blob_id);
         rand::fill(&mut nonce_prefix);
 
         let dek = derive_blob_dek(root_key, &blob_id);
-        let total_plain = combined.len() as u64;
-        let total_blocks = block_count_for_plaintext(total_plain);
-        let mut ciphertext =
-            Vec::with_capacity(combined.len() + (total_blocks as usize) * POLY1305_TAG_SIZE);
-
-        if combined.is_empty() {
-            let block = encrypt_block(&dek, &blob_id, &nonce_prefix, 0, true, &[])?;
-            ciphertext.extend_from_slice(&block);
-        } else {
-            for (b_idx, chunk) in combined.chunks(PLAINTEXT_BLOCK_SIZE).enumerate() {
-                let block_index = b_idx as u64;
-                let is_final = block_index + 1 == total_blocks;
-                let block =
-                    encrypt_block(&dek, &blob_id, &nonce_prefix, block_index, is_final, chunk)?;
-                ciphertext.extend_from_slice(&block);
-            }
-        }
-
+        let total_cipher_size = ciphertext_size_for_plaintext(total_plain);
+        let part_source =
+            PackfilePartSource::new(entries, total_plain, *dek, blob_id, nonce_prefix);
         let filename = format!("{}.ndpk", blake3::hash(&blob_id).to_hex());
+
         let uploaded = transport
-            .upload_encrypted_blob(channel, &filename, &ciphertext)
+            .upload_encrypted_stream(
+                channel,
+                &filename,
+                total_cipher_size,
+                Box::new(part_source),
+                None,
+                Arc::new(|_| {}),
+                Arc::new(|| false),
+            )
             .await?;
 
         let blob = BlobRecord {
@@ -169,7 +505,7 @@ where
         db.insert_blob(&blob)?;
         blobs_uploaded += 1;
 
-        for (entry, (blob_offset, length)) in batch.iter().zip(offsets.iter().copied()) {
+        for (entry, (blob_offset, length)) in to_pack[start_idx..end_idx].iter().zip(offsets) {
             let node = db.create_file_node(
                 entry.input.parent_id.as_deref(),
                 &entry.input.file_name,
@@ -199,8 +535,6 @@ where
             bytes_done = bytes_done.saturating_add(length);
             on_progress(bytes_done);
         }
-
-        idx = batch_end;
     }
 
     Ok(PackfileUploadOutcome {
@@ -316,6 +650,108 @@ mod tests {
         .await
         .expect("range read cross-block ok");
         assert_eq!(slice.as_slice(), &expected_payloads[7][40_000..72_000]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn packfile_part_source_matches_manual_encryption_and_streams() {
+        use crate::telegram::TELEGRAM_UPLOAD_PART_SIZE;
+
+        let dir = std::env::temp_dir().join(format!("nusadisk-packfile-stream-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let _ = VaultDb::open(&db_path).unwrap();
+
+        let sizes = [300 * 1024usize, 900 * 1024, 500 * 1024];
+        let mut combined = Vec::new();
+        let mut entries = Vec::new();
+        let mut inputs = Vec::new();
+        let mut cursor = 0u64;
+        for (i, &sz) in sizes.iter().enumerate() {
+            let path = dir.join(format!("part-{i}.bin"));
+            let data: Vec<u8> = (0..sz).map(|j| ((j * 17 + i * 13) % 256) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            combined.extend_from_slice(&data);
+            entries.push((path.clone(), cursor, sz as u64));
+            cursor += sz as u64;
+            inputs.push(PackfileInput {
+                local_path: path,
+                parent_id: None,
+                file_name: format!("part-{i}.bin"),
+                mime_type: Some("application/octet-stream".to_owned()),
+            });
+        }
+
+        let root_key = RootKey::generate();
+        let blob_id = [0x5Au8; BLOB_ID_LEN];
+        let nonce_prefix = [0xA5u8; NONCE_PREFIX_LEN];
+        let dek = derive_blob_dek(&root_key, &blob_id);
+
+        let total_blocks = block_count_for_plaintext(cursor);
+        let mut expected_ct = Vec::new();
+        for (b_idx, chunk) in combined.chunks(PLAINTEXT_BLOCK_SIZE).enumerate() {
+            let is_final = b_idx as u64 + 1 == total_blocks;
+            let ct = encrypt_block(&dek, &blob_id, &nonce_prefix, b_idx as u64, is_final, chunk)
+                .unwrap();
+            expected_ct.extend_from_slice(&ct);
+        }
+
+        let mut source = PackfilePartSource::new(entries, cursor, *dek, blob_id, nonce_prefix);
+        let total_parts = expected_ct.len().div_ceil(TELEGRAM_UPLOAD_PART_SIZE) as i32;
+        let mut streamed_ct = Vec::new();
+        for p in 0..total_parts {
+            streamed_ct.extend_from_slice(&source.read_part(p, TELEGRAM_UPLOAD_PART_SIZE).unwrap());
+        }
+        assert_eq!(streamed_ct, expected_ct);
+
+        let transport = MockBlobTransport::new();
+        let channel = TelegramChannelInfo {
+            channel_id: 77,
+            access_hash: 2,
+            title: "Stream Pack".to_owned(),
+        };
+        let progress_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prog_cb = Arc::clone(&progress_calls);
+        let outcome = upload_packfile_batch_streaming(
+            &db_path,
+            &transport,
+            &root_key,
+            &channel,
+            &inputs,
+            DEFAULT_PACKFILE_TARGET_BYTES,
+            1_700_000_000,
+            Arc::new(move |done| {
+                prog_cb.fetch_max(done, std::sync::atomic::Ordering::AcqRel);
+            }),
+            Arc::new(|| false),
+        )
+        .await
+        .expect("streaming packfile ok");
+
+        assert_eq!(outcome.blobs_uploaded, 1);
+        assert_eq!(outcome.packed_file_count, 3);
+        assert_eq!(
+            progress_calls.load(std::sync::atomic::Ordering::Acquire),
+            cursor
+        );
+
+        let db = VaultDb::open_existing(&db_path).unwrap();
+        let restored = dir.join("restored-1.bin");
+        download_file_decrypted(
+            &db,
+            &transport,
+            &root_key,
+            &channel,
+            &outcome.nodes[1].id,
+            &restored,
+        )
+        .await
+        .expect("download middle file ok");
+        assert_eq!(
+            std::fs::read(&restored).unwrap(),
+            &combined[sizes[0]..sizes[0] + sizes[1]]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -359,7 +359,10 @@ pub async fn upload_file_encrypted_with_progress(
     let (blake3_hash, total_size) = if let Some(ref state) = resume_state {
         (state.blake3_hash, actual_size)
     } else {
-        let (hash, size) = hash_file_blake3(local_path)?;
+        let path_for_hash = local_path.to_path_buf();
+        let (hash, size) = tokio::task::spawn_blocking(move || hash_file_blake3(&path_for_hash))
+            .await
+            .map_err(|err| StorageError::Io(std::io::Error::other(err.to_string())))??;
         resume_state = Some(UploadResumeState {
             version: 1,
             file_size: size,
@@ -374,7 +377,7 @@ pub async fn upload_file_encrypted_with_progress(
     let shared_state = Arc::new(Mutex::new(resume_state.expect("resume state initialized")));
 
     {
-        let mut db = VaultDb::open(db_path)?;
+        let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
         if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
             let dedup_node = db.deduplicate_file(parent_id, &file_name, &existing.id, now)?;
             on_progress(total_size);
@@ -486,20 +489,40 @@ pub async fn upload_file_encrypted_with_progress(
                 let checkpoint_for_part = Arc::clone(&on_checkpoint);
                 let completed_parts: HashSet<i32> =
                     chunk_resume.uploaded_parts.iter().copied().collect();
+                let seen_parts = Arc::new(Mutex::new(completed_parts.clone()));
+                let last_cipher_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let last_cipher_for_part = Arc::clone(&last_cipher_done);
+                let pending_since_flush = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let serialize_every: usize = if chunk_resume.total_parts <= 64 { 1 } else { 8 };
                 let stream_resume = StreamUploadResume {
                     file_id: chunk_resume.telegram_file_id,
                     completed_parts,
                     on_part_uploaded: Arc::new(move |part_idx, cipher_done| {
-                        let serialized = {
+                        last_cipher_for_part
+                            .fetch_max(cipher_done, std::sync::atomic::Ordering::AcqRel);
+                        let is_new = seen_parts
+                            .lock()
+                            .map(|mut s| s.insert(part_idx))
+                            .unwrap_or(false);
+                        if !is_new {
+                            return;
+                        }
+                        let should_flush = {
                             let mut state = state_for_part.lock().unwrap();
-                            if let Some(ref mut ac) = state.active_chunk
-                                && !ac.uploaded_parts.contains(&part_idx)
-                            {
+                            if let Some(ref mut ac) = state.active_chunk {
                                 ac.uploaded_parts.push(part_idx);
                             }
-                            serde_json::to_vec(&*state).ok()
+                            let count = pending_since_flush
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                + 1;
+                            if count >= serialize_every {
+                                pending_since_flush.store(0, std::sync::atomic::Ordering::Release);
+                                serde_json::to_vec(&*state).ok()
+                            } else {
+                                None
+                            }
                         };
-                        if let Some(bytes) = serialized {
+                        if let Some(bytes) = should_flush {
                             let est_plain = cipher_done.min(take);
                             checkpoint_for_part(base_done.saturating_add(est_plain), bytes);
                         }
@@ -558,7 +581,19 @@ pub async fn upload_file_encrypted_with_progress(
                         }
                         continue;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        let serialized = {
+                            let state = shared_state.lock().unwrap();
+                            serde_json::to_vec(&*state).ok()
+                        };
+                        if let Some(bytes) = serialized {
+                            let cipher_done =
+                                last_cipher_done.load(std::sync::atomic::Ordering::Acquire);
+                            let est_plain = cipher_done.min(take);
+                            on_checkpoint(base_done.saturating_add(est_plain), bytes);
+                        }
+                        return Err(err);
+                    }
                 }
             }
         };
@@ -604,7 +639,7 @@ pub async fn upload_file_encrypted_with_progress(
         .essence_str()
         .to_owned();
 
-    let mut db = VaultDb::open(db_path)?;
+    let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
     let node = db.create_file_node(
         parent_id,
         &file_name,
@@ -701,7 +736,7 @@ pub async fn download_file_decrypted_with_progress(
     should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<[u8; 32], StorageError> {
     let (expected_hash, extent_blobs) = {
-        let db = VaultDb::open(db_path)?;
+        let db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
         let hash = find_node_hash(&db, node_id)?;
         let extents = db.get_file_extents(node_id)?;
         let mut pairs = Vec::with_capacity(extents.len());

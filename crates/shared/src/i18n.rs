@@ -281,6 +281,8 @@ pub enum TextKey {
     TrayQuit,
     SettingsEnabled,
     SettingsDisabled,
+    SettingsUploadConnectionsLabel,
+    SettingsUploadConnectionsHint,
 }
 
 impl TextKey {
@@ -506,6 +508,8 @@ impl TextKey {
         Self::TrayQuit,
         Self::SettingsEnabled,
         Self::SettingsDisabled,
+        Self::SettingsUploadConnectionsLabel,
+        Self::SettingsUploadConnectionsHint,
     ];
 }
 
@@ -797,6 +801,10 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::TrayQuit => "Keluar",
         TextKey::SettingsEnabled => "Aktif",
         TextKey::SettingsDisabled => "Mati",
+        TextKey::SettingsUploadConnectionsLabel => "Koneksi Upload Paralel",
+        TextKey::SettingsUploadConnectionsHint => {
+            "Jumlah koneksi MTProto paralel untuk unggahan (default 4; lebih tinggi lebih cepat tetapi lebih berisiko FLOOD_WAIT)."
+        }
     }
 }
 
@@ -1073,6 +1081,10 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::TrayQuit => "Quit",
         TextKey::SettingsEnabled => "On",
         TextKey::SettingsDisabled => "Off",
+        TextKey::SettingsUploadConnectionsLabel => "Parallel Upload Connections",
+        TextKey::SettingsUploadConnectionsHint => {
+            "Parallel MTProto connections for uploads (default 4; higher is faster but increases FLOOD_WAIT risk)."
+        }
     }
 }
 

@@ -35,6 +35,7 @@ use nusadisk_vfs::{available_drive_letters, is_winfsp_installed};
 
 const MAX_BOT_WORKERS: usize = 8;
 const CACHE_PRESETS_GIB: &[u64] = &[1, 2, 5, 10, 20];
+const UPLOAD_CONN_PRESETS: &[usize] = &[1, 2, 3, 4, 6];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -229,6 +230,23 @@ impl SettingsDialogView {
         let is_dark = cx.theme().is_dark();
         let tray_on = self.vfs_settings.minimize_to_tray;
         let startup_on = self.vfs_settings.launch_at_startup;
+        let current_upload_conns = self.vfs_settings.normalized_upload_connections();
+
+        let mut upload_conn_row = h_flex().gap_1().flex_wrap();
+        for &count in UPLOAD_CONN_PRESETS {
+            upload_conn_row = upload_conn_row.child(
+                Button::new(SharedString::from(format!("settings-upload-conn-{count}")))
+                    .xsmall()
+                    .outline()
+                    .cursor_pointer()
+                    .selected(current_upload_conns == count)
+                    .label(format!("{count}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.vfs_settings.upload_connections = count;
+                        this.save_vfs(cx);
+                    })),
+            );
+        }
 
         v_flex()
             .gap_3p5()
@@ -319,6 +337,21 @@ impl SettingsDialogView {
                     })),
                 cx,
             ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(settings_row(
+                        tr(cx, TextKey::SettingsUploadConnectionsLabel),
+                        upload_conn_row,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(cx, TextKey::SettingsUploadConnectionsHint)),
+                    ),
+            )
     }
 
     fn render_drive_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {

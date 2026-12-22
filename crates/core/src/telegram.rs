@@ -9,10 +9,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,7 +23,8 @@ use grammers_client::client::{LoginToken, PasswordToken, SignInError};
 use grammers_client::media::Media;
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
-use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool};
+use grammers_mtproto::{mtp, transport as mtp_transport};
+use grammers_mtsender::{ConnectionParams, InvocationError, Sender, SenderPool, ServerAddr};
 use grammers_session::types::{
     DcOption, PeerAuth, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState,
 };
@@ -35,6 +38,7 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::security::{SecurityError, protect_secret, unprotect_secret};
+use crate::vault::{DEFAULT_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS, MIN_UPLOAD_CONNECTIONS};
 
 const SESSION_DPAPI_ENTROPY: &[u8] = b"nusadisk-telegram-session-v1";
 /// Ukuran setiap part upload MTProto (`SaveBigFilePart`, 512 KiB).
@@ -294,7 +298,7 @@ pub trait BlobTransport: Send + Sync {
         channel: &'a TelegramChannelInfo,
         filename: &'a str,
         total_cipher_size: u64,
-        mut part_source: Box<dyn CiphertextPartSource + 'a>,
+        mut part_source: Box<dyn CiphertextPartSource>,
         _resume: Option<StreamUploadResume>,
         on_progress: Arc<dyn Fn(u64) + Send + Sync>,
         should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -516,6 +520,237 @@ impl Session for DpapiSession {
     }
 }
 
+struct SlicePartSource {
+    data: Vec<u8>,
+}
+
+impl CiphertextPartSource for SlicePartSource {
+    fn read_part(&mut self, part_index: i32, part_size: usize) -> std::io::Result<Vec<u8>> {
+        if part_index < 0 || part_size == 0 {
+            return Ok(Vec::new());
+        }
+        let start = (part_index as usize).saturating_mul(part_size);
+        if start >= self.data.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(part_size).min(self.data.len());
+        Ok(self.data[start..end].to_vec())
+    }
+}
+
+type RawUploadSender = Sender<mtp_transport::Abridged, mtp::Encrypted>;
+const RAW_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+struct UploadSlot {
+    sender: Option<RawUploadSender>,
+    last_used: Instant,
+}
+
+/// Pool koneksi TCP MTProto khusus upload (`SaveBigFilePart` / `SaveFilePart`)
+/// dengan `compression_threshold(None)` agar ciphertext entropi penuh tidak
+/// dibebani kompresi Gzip level 9 yang sia-sia.
+struct RawUploadPool {
+    api_id: i32,
+    session: Arc<DpapiSession>,
+    desired_connections: AtomicUsize,
+    slots: Vec<Arc<AsyncMutex<UploadSlot>>>,
+    next_slot: AtomicUsize,
+}
+
+impl RawUploadPool {
+    fn new(api_id: i32, session: Arc<DpapiSession>, initial_connections: usize) -> Self {
+        let clamped = initial_connections.clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS);
+        let slots = (0..MAX_UPLOAD_CONNECTIONS)
+            .map(|_| {
+                Arc::new(AsyncMutex::new(UploadSlot {
+                    sender: None,
+                    last_used: Instant::now(),
+                }))
+            })
+            .collect();
+        Self {
+            api_id,
+            session,
+            desired_connections: AtomicUsize::new(clamped),
+            slots,
+            next_slot: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_connections(&self, count: usize) {
+        let clamped = count.clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS);
+        self.desired_connections.store(clamped, Ordering::Release);
+    }
+
+    fn connection_count(&self) -> usize {
+        self.desired_connections
+            .load(Ordering::Acquire)
+            .clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS)
+    }
+
+    fn home_dc_endpoint(&self) -> Option<(SocketAddr, [u8; 256])> {
+        let state = self.session.lock_state().ok()?;
+        let dc = state.dc_options.get(&state.home_dc)?;
+        if dc.ipv4.port() == 0 {
+            return None;
+        }
+        let auth_key = dc.auth_key?;
+        Some((SocketAddr::V4(dc.ipv4), auth_key))
+    }
+
+    async fn connect_sender(&self) -> Result<RawUploadSender, InvocationError> {
+        let (address, auth_key) = self.home_dc_endpoint().ok_or(InvocationError::Dropped(
+            "missing home DC auth key for raw upload",
+        ))?;
+        let mtp = mtp::Encrypted::build()
+            .compression_threshold(None)
+            .finish(auth_key);
+        let mut sender = Sender::connect(
+            mtp_transport::Abridged::new(),
+            mtp,
+            ServerAddr::Tcp { address },
+        )
+        .await
+        .map_err(InvocationError::Io)?;
+        let params = nusadisk_connection_params();
+        let init = tl::functions::InvokeWithLayer {
+            layer: tl::LAYER,
+            query: tl::functions::InitConnection {
+                api_id: self.api_id,
+                device_model: params.device_model,
+                system_version: params.system_version,
+                app_version: params.app_version,
+                system_lang_code: params.system_lang_code,
+                lang_pack: String::new(),
+                lang_code: params.lang_code,
+                proxy: None,
+                params: None,
+                query: tl::functions::help::GetConfig {},
+            },
+        };
+        let _ = sender.invoke(&init).await?;
+        Ok(sender)
+    }
+
+    async fn acquire_slot(&self) -> tokio::sync::OwnedMutexGuard<UploadSlot> {
+        let active = self.connection_count();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % active;
+        for offset in 0..active {
+            let idx = (start + offset) % active;
+            if let Ok(guard) = Arc::clone(&self.slots[idx]).try_lock_owned() {
+                return guard;
+            }
+        }
+        Arc::clone(&self.slots[start]).lock_owned().await
+    }
+
+    async fn invoke_part<R: tl::RemoteCall>(&self, req: &R) -> Result<R::Return, InvocationError> {
+        let mut slot = self.acquire_slot().await;
+        if slot.sender.is_some()
+            && slot.last_used.elapsed() >= RAW_UPLOAD_IDLE_TIMEOUT
+            && let Some(mut old) = slot.sender.take()
+        {
+            let _ = old.disconnect().await;
+        }
+        if slot.sender.is_none() {
+            let fresh = self.connect_sender().await?;
+            slot.sender = Some(fresh);
+        }
+        let res = slot
+            .sender
+            .as_mut()
+            .expect("upload sender initialized")
+            .invoke(req)
+            .await;
+        match res {
+            Ok(val) => {
+                slot.last_used = Instant::now();
+                Ok(val)
+            }
+            Err(err) => {
+                if !matches!(err, InvocationError::Rpc(_))
+                    && let Some(mut dead) = slot.sender.take()
+                {
+                    let _ = dead.disconnect().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        for slot in &self.slots {
+            let mut guard = slot.lock().await;
+            if let Some(mut sender) = guard.sender.take() {
+                let _ = sender.disconnect().await;
+            }
+        }
+    }
+}
+
+async fn invoke_upload_part_with_retry<R, F>(
+    upload_pool: &RawUploadPool,
+    client: &Client,
+    make_req: F,
+    part_idx: i32,
+    abort_cb: &Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<(), TelegramError>
+where
+    R: tl::RemoteCall<Return = bool>,
+    F: Fn() -> R,
+{
+    const PART_RETRY_BACKOFF_MS: [u64; 3] = [500, 1500, 3000];
+    let mut last_err: Option<TelegramError> = None;
+
+    for attempt in 0..=PART_RETRY_BACKOFF_MS.len() {
+        if abort_cb() {
+            return Err(TelegramError::Cancelled);
+        }
+        let req = make_req();
+        let use_raw_pool =
+            upload_pool.home_dc_endpoint().is_some() && attempt < PART_RETRY_BACKOFF_MS.len();
+        let outcome = if use_raw_pool {
+            upload_pool.invoke_part(&req).await
+        } else {
+            client.invoke(&req).await
+        };
+        match outcome {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                last_err = Some(TelegramError::Transport(
+                    "server rejected uploaded file part".to_owned(),
+                ));
+            }
+            Err(InvocationError::Rpc(rpc)) if rpc.name == "FLOOD_WAIT" => {
+                let wait = u64::from(rpc.value.unwrap_or(1));
+                if wait > 30 {
+                    return Err(TelegramError::FloodWait { seconds: wait });
+                }
+                warn!(
+                    part = part_idx,
+                    wait, "upload part hit FLOOD_WAIT; sleeping"
+                );
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+            Err(err) => {
+                let mapped = map_invocation_error(err);
+                let retryable = is_transient_upload_error(&mapped.to_string());
+                last_err = Some(mapped);
+                if !retryable {
+                    break;
+                }
+            }
+        }
+        if let Some(&backoff_ms) = PART_RETRY_BACKOFF_MS.get(attempt) {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
+    Err(last_err
+        .unwrap_or_else(|| TelegramError::Transport(format!("upload part {part_idx} failed"))))
+}
+
 #[derive(Clone)]
 struct CachedDocumentLocation {
     dc_id: i32,
@@ -527,6 +762,7 @@ pub struct GrammersTransport {
     client: Client,
     session: Arc<DpapiSession>,
     session_path: PathBuf,
+    upload_pool: Arc<RawUploadPool>,
     runner_task: AsyncMutex<Option<JoinHandle<()>>>,
     login_token: AsyncMutex<Option<LoginToken>>,
     password_token: AsyncMutex<Option<PasswordToken>>,
@@ -561,6 +797,11 @@ impl GrammersTransport {
             nusadisk_connection_params(),
         );
         let client = Client::new(pool.handle);
+        let upload_pool = Arc::new(RawUploadPool::new(
+            api_id,
+            Arc::clone(&session),
+            DEFAULT_UPLOAD_CONNECTIONS,
+        ));
         let runner = pool.runner;
         let runner_task = tokio::spawn(async move {
             runner.run().await;
@@ -570,11 +811,17 @@ impl GrammersTransport {
             client,
             session,
             session_path,
+            upload_pool,
             runner_task: AsyncMutex::new(Some(runner_task)),
             login_token: AsyncMutex::new(None),
             password_token: AsyncMutex::new(None),
             location_cache: AsyncMutex::new(HashMap::new()),
         })
+    }
+
+    /// Mengatur jumlah koneksi TCP paralel pada pool upload zero-Gzip.
+    pub fn set_upload_connections(&self, count: usize) {
+        self.upload_pool.set_connections(count);
     }
 
     /// Menyimpan state sesi terbaru terenkripsi DPAPI ke disk.
@@ -1123,8 +1370,9 @@ impl GrammersTransport {
         Ok(cached)
     }
 
-    /// Menutup task background `SenderPoolRunner` secara rapi.
+    /// Menutup task background `SenderPoolRunner` dan seluruh koneksi upload secara rapi.
     pub async fn shutdown(&self) {
+        self.upload_pool.shutdown().await;
         if let Some(handle) = self.runner_task.lock().await.take() {
             handle.abort();
         }
@@ -1138,30 +1386,19 @@ impl BlobTransport for GrammersTransport {
         filename: &'a str,
         ciphertext: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>> {
-        Box::pin(async move {
-            let peer = self.resolve_channel_peer(channel, false).await?;
-            let mut cursor = Cursor::new(ciphertext);
-            let uploaded = self
-                .client
-                .upload_stream(&mut cursor, ciphertext.len(), filename.to_owned())
-                .await?;
-            let sent = self
-                .client
-                .send_message(peer, InputMessage::new().document(uploaded))
-                .await
-                .map_err(map_invocation_error)?;
-
-            debug!(
-                message_id = sent.id(),
-                cipher_size = ciphertext.len(),
-                "uploaded NDKB blob"
-            );
-            Ok(UploadedBlobRef {
-                channel_id: channel.channel_id,
-                message_id: i64::from(sent.id()),
-                cipher_size: ciphertext.len() as u64,
-            })
-        })
+        let total_cipher_size = ciphertext.len() as u64;
+        let source = SlicePartSource {
+            data: ciphertext.to_vec(),
+        };
+        self.upload_encrypted_stream(
+            channel,
+            filename,
+            total_cipher_size,
+            Box::new(source),
+            None,
+            Arc::new(|_| {}),
+            Arc::new(|| false),
+        )
     }
 
     fn upload_encrypted_stream<'a>(
@@ -1169,12 +1406,11 @@ impl BlobTransport for GrammersTransport {
         channel: &'a TelegramChannelInfo,
         filename: &'a str,
         total_cipher_size: u64,
-        mut part_source: Box<dyn CiphertextPartSource + 'a>,
+        mut part_source: Box<dyn CiphertextPartSource>,
         resume: Option<StreamUploadResume>,
         on_progress: Arc<dyn Fn(u64) + Send + Sync>,
         should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>> {
-        const MAX_PART_CONCURRENCY: usize = 4;
         const PART_RETRY_BACKOFF_MS: [u64; 3] = [500, 1500, 3000];
 
         let filename = filename.to_owned();
@@ -1191,112 +1427,69 @@ impl BlobTransport for GrammersTransport {
             .map_err(|_| TelegramError::Transport("too many upload parts".to_owned()))?;
 
             if total_cipher_size <= TELEGRAM_BIG_FILE_THRESHOLD {
-                let mut buf = Vec::with_capacity(usize::try_from(total_cipher_size).unwrap_or(0));
-                for part_idx in 0..total_parts {
-                    if should_abort() {
-                        return Err(TelegramError::Cancelled);
-                    }
-                    let chunk = part_source.read_part(part_idx, TELEGRAM_UPLOAD_PART_SIZE)?;
-                    buf.extend_from_slice(&chunk);
-                }
-                let len = buf.len();
-                let mut last_err: Option<TelegramError> = None;
-                for attempt in 0..=PART_RETRY_BACKOFF_MS.len() {
-                    if should_abort() {
-                        return Err(TelegramError::Cancelled);
-                    }
-                    let mut cursor = Cursor::new(buf.as_slice());
-                    let uploaded = match self
-                        .client
-                        .upload_stream(&mut cursor, len, filename.clone())
-                        .await
-                    {
-                        Ok(u) => u,
-                        Err(err) => {
-                            let msg = err.to_string();
-                            last_err = Some(TelegramError::Io(err));
-                            if let Some(&backoff_ms) = PART_RETRY_BACKOFF_MS.get(attempt)
-                                && is_transient_upload_error(&msg)
-                            {
-                                warn!(
-                                    attempt,
-                                    ?msg,
-                                    "small upload stream transient error; retrying"
-                                );
-                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                continue;
-                            }
-                            break;
+                let abort_read = Arc::clone(&should_abort);
+                let (parts, md5_hex) = tokio::task::spawn_blocking(move || {
+                    let mut collected = Vec::with_capacity(total_parts as usize);
+                    let mut md5 = md5::Context::new();
+                    for part_idx in 0..total_parts {
+                        if abort_read() {
+                            return Err(TelegramError::Cancelled);
                         }
-                    };
-                    match self
-                        .client
-                        .send_message(peer, InputMessage::new().document(uploaded))
-                        .await
-                    {
-                        Ok(sent) => {
-                            on_progress(len as u64);
-                            return Ok(UploadedBlobRef {
-                                channel_id: channel.channel_id,
-                                message_id: i64::from(sent.id()),
-                                cipher_size: len as u64,
-                            });
-                        }
-                        Err(err) => {
-                            let mapped = map_invocation_error(err);
-                            let retryable = is_transient_upload_error(&mapped.to_string());
-                            last_err = Some(mapped);
-                            if let Some(&backoff_ms) = PART_RETRY_BACKOFF_MS.get(attempt)
-                                && retryable
-                            {
-                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                continue;
-                            }
-                            break;
-                        }
+                        let chunk = part_source.read_part(part_idx, TELEGRAM_UPLOAD_PART_SIZE)?;
+                        md5.consume(&chunk);
+                        collected.push((part_idx, chunk));
                     }
+                    Ok::<_, TelegramError>((collected, format!("{:x}", md5.finalize())))
+                })
+                .await
+                .map_err(|err| TelegramError::Transport(err.to_string()))??;
+
+                let file_id = rand::random::<i64>();
+                let worker_count = self
+                    .upload_pool
+                    .connection_count()
+                    .min(total_parts as usize)
+                    .max(1);
+                let (part_tx, part_rx) =
+                    async_channel::bounded::<(i32, Vec<u8>)>(parts.len().max(1));
+                for item in parts {
+                    let _ = part_tx.send(item).await;
                 }
-                return Err(last_err.unwrap_or_else(|| {
-                    TelegramError::Transport("upload failed without details".to_owned())
-                }));
-            }
+                part_tx.close();
 
-            // Streaming upload untuk file besar (> 10 MiB) dengan SaveBigFilePart
-            // per part 512 KiB, resume O(1), maks 4 part konkuren, retry per part.
-            let (file_id, completed_parts, on_part_uploaded) = match resume {
-                Some(r) => (r.file_id, r.completed_parts, Some(r.on_part_uploaded)),
-                None => (rand::random::<i64>(), HashSet::new(), None),
-            };
-            let initial_uploaded_bytes: u64 = completed_parts
-                .iter()
-                .filter(|&&p| p >= 0 && p < total_parts)
-                .map(|&p| upload_part_byte_len(p, total_cipher_size))
-                .sum();
-            let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PART_CONCURRENCY));
-            let uploaded_bytes =
-                Arc::new(std::sync::atomic::AtomicU64::new(initial_uploaded_bytes));
-            if initial_uploaded_bytes > 0 {
-                on_progress(initial_uploaded_bytes);
-            }
-            let mut tasks = tokio::task::JoinSet::new();
-
-            for part_idx in 0..total_parts {
-                if should_abort() {
-                    tasks.abort_all();
-                    return Err(TelegramError::Cancelled);
+                let uploaded_bytes = Arc::new(AtomicU64::new(0));
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..worker_count {
+                    let rx = part_rx.clone();
+                    let pool = Arc::clone(&self.upload_pool);
+                    let client = self.client.clone();
+                    let done_bytes = Arc::clone(&uploaded_bytes);
+                    let progress_cb = Arc::clone(&on_progress);
+                    let abort_cb = Arc::clone(&should_abort);
+                    tasks.spawn(async move {
+                        while let Ok((part_idx, chunk)) = rx.recv().await {
+                            let part_len = chunk.len() as u64;
+                            invoke_upload_part_with_retry(
+                                &pool,
+                                &client,
+                                || tl::functions::upload::SaveFilePart {
+                                    file_id,
+                                    file_part: part_idx,
+                                    bytes: chunk.clone(),
+                                },
+                                part_idx,
+                                &abort_cb,
+                            )
+                            .await?;
+                            let total_now = done_bytes
+                                .fetch_add(part_len, Ordering::AcqRel)
+                                .saturating_add(part_len);
+                            progress_cb(total_now);
+                        }
+                        Ok::<(), TelegramError>(())
+                    });
                 }
-                if completed_parts.contains(&part_idx) {
-                    continue;
-                }
-
-                let permit = semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| TelegramError::Cancelled)?;
-
-                // Reap any failed background task early.
-                while let Some(joined) = tasks.try_join_next() {
+                while let Some(joined) = tasks.join_next().await {
                     match joined {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
@@ -1309,102 +1502,166 @@ impl BlobTransport for GrammersTransport {
                         }
                     }
                 }
-
                 if should_abort() {
-                    tasks.abort_all();
                     return Err(TelegramError::Cancelled);
                 }
 
-                let chunk = match part_source.read_part(part_idx, TELEGRAM_UPLOAD_PART_SIZE) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        tasks.abort_all();
-                        return Err(TelegramError::Io(err));
+                let uploaded = grammers_client::media::Uploaded {
+                    raw: tl::types::InputFile {
+                        id: file_id,
+                        parts: total_parts,
+                        name: filename,
+                        md5_checksum: md5_hex,
                     }
+                    .into(),
                 };
+                let mut last_send_err: Option<TelegramError> = None;
+                for attempt in 0..=PART_RETRY_BACKOFF_MS.len() {
+                    match self
+                        .client
+                        .send_message(peer, InputMessage::new().document(uploaded.clone()))
+                        .await
+                    {
+                        Ok(sent) => {
+                            on_progress(total_cipher_size);
+                            return Ok(UploadedBlobRef {
+                                channel_id: channel.channel_id,
+                                message_id: i64::from(sent.id()),
+                                cipher_size: total_cipher_size,
+                            });
+                        }
+                        Err(err) => {
+                            let mapped = map_invocation_error(err);
+                            let retryable = is_transient_upload_error(&mapped.to_string());
+                            last_send_err = Some(mapped);
+                            if let Some(&backoff_ms) = PART_RETRY_BACKOFF_MS.get(attempt)
+                                && retryable
+                            {
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                return Err(last_send_err.unwrap_or_else(|| {
+                    TelegramError::Transport("upload failed without details".to_owned())
+                }));
+            }
 
+            // Streaming upload untuk file besar (> 10 MiB) dengan SaveBigFilePart
+            // per part 512 KiB melalui RawUploadPool (zero-Gzip), prefetch spawn_blocking,
+            // resume O(1), dan retry per part.
+            let (file_id, completed_parts, on_part_uploaded) = match resume {
+                Some(r) => (r.file_id, r.completed_parts, Some(r.on_part_uploaded)),
+                None => (rand::random::<i64>(), HashSet::new(), None),
+            };
+            let initial_uploaded_bytes: u64 = completed_parts
+                .iter()
+                .filter(|&&p| p >= 0 && p < total_parts)
+                .map(|&p| upload_part_byte_len(p, total_cipher_size))
+                .sum();
+            let uploaded_bytes = Arc::new(AtomicU64::new(initial_uploaded_bytes));
+            if initial_uploaded_bytes > 0 {
+                on_progress(initial_uploaded_bytes);
+            }
+
+            let worker_count = self
+                .upload_pool
+                .connection_count()
+                .min(total_parts as usize)
+                .max(1);
+            let (part_tx, part_rx) =
+                async_channel::bounded::<Result<(i32, Vec<u8>), std::io::Error>>(worker_count * 2);
+
+            let abort_producer = Arc::clone(&should_abort);
+            let producer = tokio::task::spawn_blocking(move || {
+                for part_idx in 0..total_parts {
+                    if abort_producer() {
+                        break;
+                    }
+                    if completed_parts.contains(&part_idx) {
+                        continue;
+                    }
+                    let item = part_source
+                        .read_part(part_idx, TELEGRAM_UPLOAD_PART_SIZE)
+                        .map(|chunk| (part_idx, chunk));
+                    let is_err = item.is_err();
+                    if part_tx.send_blocking(item).is_err() || is_err {
+                        break;
+                    }
+                }
+                part_tx.close();
+            });
+
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..worker_count {
+                let rx = part_rx.clone();
+                let pool = Arc::clone(&self.upload_pool);
                 let client = self.client.clone();
                 let done_bytes = Arc::clone(&uploaded_bytes);
                 let progress_cb = Arc::clone(&on_progress);
                 let part_cb = on_part_uploaded.clone();
                 let abort_cb = Arc::clone(&should_abort);
-                let current_part = part_idx;
 
                 tasks.spawn(async move {
-                    let _permit = permit;
-                    let part_len = chunk.len() as u64;
-                    let mut last_err: Option<TelegramError> = None;
-                    for attempt in 0..=PART_RETRY_BACKOFF_MS.len() {
+                    while let Ok(item) = rx.recv().await {
                         if abort_cb() {
                             return Err(TelegramError::Cancelled);
                         }
-                        let req = tl::functions::upload::SaveBigFilePart {
-                            file_id,
-                            file_part: current_part,
-                            file_total_parts: total_parts,
-                            bytes: chunk.clone(),
-                        };
-                        match client.invoke(&req).await {
-                            Ok(true) => {
-                                let total_now = done_bytes
-                                    .fetch_add(part_len, std::sync::atomic::Ordering::AcqRel)
-                                    .saturating_add(part_len);
-                                if let Some(ref cb) = part_cb {
-                                    cb(current_part, total_now);
-                                }
-                                progress_cb(total_now);
-                                return Ok(());
-                            }
-                            Ok(false) => {
-                                last_err = Some(TelegramError::Transport(
-                                    "server rejected uploaded file part".to_owned(),
-                                ));
-                            }
-                            Err(InvocationError::Rpc(rpc)) if rpc.name == "FLOOD_WAIT" => {
-                                let wait = u64::from(rpc.value.unwrap_or(1));
-                                if wait > 30 {
-                                    return Err(TelegramError::FloodWait { seconds: wait });
-                                }
-                                warn!(
-                                    part = current_part,
-                                    wait, "upload part hit FLOOD_WAIT; sleeping"
-                                );
-                                tokio::time::sleep(Duration::from_secs(wait)).await;
-                                continue;
-                            }
-                            Err(err) => {
-                                let mapped = map_invocation_error(err);
-                                let retryable = is_transient_upload_error(&mapped.to_string());
-                                last_err = Some(mapped);
-                                if !retryable {
-                                    break;
-                                }
-                            }
+                        let (current_part, chunk) = item.map_err(TelegramError::Io)?;
+                        let part_len = chunk.len() as u64;
+                        invoke_upload_part_with_retry(
+                            &pool,
+                            &client,
+                            || tl::functions::upload::SaveBigFilePart {
+                                file_id,
+                                file_part: current_part,
+                                file_total_parts: total_parts,
+                                bytes: chunk.clone(),
+                            },
+                            current_part,
+                            &abort_cb,
+                        )
+                        .await?;
+                        let total_now = done_bytes
+                            .fetch_add(part_len, Ordering::AcqRel)
+                            .saturating_add(part_len);
+                        if let Some(ref cb) = part_cb {
+                            cb(current_part, total_now);
                         }
-                        if let Some(&backoff_ms) = PART_RETRY_BACKOFF_MS.get(attempt) {
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        }
+                        progress_cb(total_now);
                     }
-                    Err(last_err.unwrap_or_else(|| {
-                        TelegramError::Transport(format!("upload part {current_part} failed"))
-                    }))
+                    Ok::<(), TelegramError>(())
                 });
             }
+            drop(part_rx);
 
+            let mut first_err: Option<TelegramError> = None;
             while let Some(joined) = tasks.join_next().await {
                 match joined {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                         tasks.abort_all();
-                        return Err(err);
+                        break;
                     }
                     Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(TelegramError::Transport(err.to_string()));
+                        }
                         tasks.abort_all();
-                        return Err(TelegramError::Transport(err.to_string()));
+                        break;
                     }
                 }
             }
+            let _ = producer.await;
 
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             if should_abort() {
                 return Err(TelegramError::Cancelled);
             }
@@ -1430,6 +1687,7 @@ impl BlobTransport for GrammersTransport {
                             cipher_size = total_cipher_size,
                             parts = total_parts,
                             resumed_bytes = initial_uploaded_bytes,
+                            workers = worker_count,
                             "stream-uploaded big NDKB blob"
                         );
                         return Ok(UploadedBlobRef {
@@ -1645,11 +1903,16 @@ fn is_transient_upload_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("read 0 bytes")
         || lower.contains("connection reset")
+        || lower.contains("connection aborted")
         || lower.contains("broken pipe")
         || lower.contains("timed out")
         || lower.contains("dropped")
         || lower.contains("io failed")
+        || lower.contains("unexpected eof")
         || lower.contains("eof")
+        || lower.contains("bad status")
+        || lower.contains("429")
+        || lower.contains("missing home dc")
 }
 
 fn map_invocation_error(err: InvocationError) -> TelegramError {
@@ -1787,7 +2050,7 @@ impl BlobTransport for MockBlobTransport {
         channel: &'a TelegramChannelInfo,
         _filename: &'a str,
         total_cipher_size: u64,
-        mut part_source: Box<dyn CiphertextPartSource + 'a>,
+        mut part_source: Box<dyn CiphertextPartSource>,
         resume: Option<StreamUploadResume>,
         on_progress: Arc<dyn Fn(u64) + Send + Sync>,
         should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
