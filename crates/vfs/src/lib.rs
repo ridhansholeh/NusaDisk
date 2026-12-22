@@ -1,19 +1,35 @@
-//! NusaDisk virtual filesystem (`readonly`) untuk Windows berbasis WinFsp.
-//!
-//! Fase 0 menyediakan validasi konfigurasi mount, deteksi driver WinFsp, dan
-//! kontrak `VfsController`. Integrasi driver `winfsp`, LRU disk cache, dan
-//! sequential read-ahead prefetcher diimplementasikan pada Fase 3.
+//! NusaDisk virtual filesystem (`readonly`) untuk Windows berbasis WinFsp,
+//! lengkap dengan Encrypted LRU Disk Cache (default `5 GiB`) dan Sequential
+//! Read-Ahead Prefetcher.
 
-use std::path::Path;
+pub mod cache;
+pub mod path;
+#[cfg(target_os = "windows")]
+mod winfsp_fs;
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nusadisk_core::{DEFAULT_CACHE_LIMIT_BYTES, VaultReadHandle};
 use thiserror::Error;
 use tracing::info;
+
+pub use cache::{CacheStats, CachedBlockReader, DEFAULT_PREFETCH_BLOCKS};
+pub use path::{
+    ResolvedNode, VirtualEntry, build_virtual_path_for_node, resolve_directory_entries,
+    resolve_virtual_path, sanitize_windows_name,
+};
 
 /// Label volume default yang ditampilkan di Windows Explorer.
 pub const DEFAULT_VOLUME_LABEL: &str = "NusaDisk — Telegram Vault";
 
 /// Huruf drive default di Windows.
 pub const DEFAULT_DRIVE_LETTER: char = 'Z';
+
+/// Direktori default cache LRU terenkripsi (`%LOCALAPPDATA%\NusaDisk\cache`).
+pub fn default_cache_dir() -> PathBuf {
+    nusadisk_core::vault::default_data_dir().join("cache")
+}
 
 /// Status siklus hidup virtual drive.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -88,8 +104,14 @@ pub enum VfsError {
     EmptyVolumeLabel,
     #[error("WinFsp driver is not installed on this system")]
     DriverMissing,
-    #[error("WinFsp readonly mount is scheduled for Phase 3 and not yet implemented")]
-    NotYetImplemented,
+    #[error("vault must be unlocked with an active channel before mounting")]
+    VaultNotReady,
+    #[error("WinFsp mount failed: {0}")]
+    MountFailed(String),
+    #[error("VFS I/O error: {0}")]
+    Io(String),
+    #[error("WinFsp mount is only supported on Windows")]
+    UnsupportedPlatform,
 }
 
 /// Memeriksa apakah driver WinFsp terpasang pada lokasi standar Windows.
@@ -105,44 +127,136 @@ pub fn is_winfsp_installed() -> bool {
     }
 }
 
-/// Pengontrol mount virtual drive NusaDisk.
-#[derive(Debug, Default)]
+/// Mengembalikan daftar huruf drive `D..=Z` yang belum terpakai di Windows
+/// (mengutamakan `'Z'` di posisi paling awal bila tersedia).
+pub fn available_drive_letters() -> Vec<char> {
+    #[cfg(target_os = "windows")]
+    let used_mask: u32 = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    #[cfg(not(target_os = "windows"))]
+    let used_mask: u32 = 0;
+
+    let mut letters = Vec::new();
+    for ch in ('D'..='Z').rev() {
+        let bit = (ch as u8 - b'A') as u32;
+        if (used_mask & (1u32 << bit)) == 0 {
+            letters.push(ch);
+        }
+    }
+    letters
+}
+
+/// Pengontrol mount virtual drive NusaDisk beserta cache LRU terenkripsi.
 pub struct VfsController {
     state: MountState,
+    cache: Arc<CachedBlockReader>,
+    #[cfg(target_os = "windows")]
+    host: Option<winfsp_fs::MountedHost>,
+}
+
+impl Default for VfsController {
+    fn default() -> Self {
+        Self::new(default_cache_dir(), DEFAULT_CACHE_LIMIT_BYTES)
+    }
 }
 
 impl VfsController {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(cache_dir: PathBuf, cache_limit_bytes: u64) -> Self {
+        Self {
+            state: MountState::Unmounted,
+            cache: Arc::new(CachedBlockReader::new(cache_dir, cache_limit_bytes)),
+            #[cfg(target_os = "windows")]
+            host: None,
+        }
     }
 
     pub fn state(&self) -> &MountState {
         &self.state
     }
 
-    /// Meminta mount virtual drive `readonly`.
-    ///
-    /// Pada Fase 0, metode ini selalu memvalidasi keberadaan WinFsp lalu
-    /// mengembalikan [`VfsError::NotYetImplemented`] secara eksplisit agar UI
-    /// tidak pernah menampilkan status mount palsu.
-    pub fn mount(&mut self, config: &MountConfig) -> Result<(), VfsError> {
+    pub fn mounted_drive_letter(&self) -> Option<char> {
+        match &self.state {
+            MountState::Mounted { drive_letter, .. } => Some(*drive_letter),
+            _ => None,
+        }
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    pub fn set_cache_limit(&self, max_bytes: u64) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.clear_all();
+    }
+
+    /// Memasang virtual drive `readonly` melalui driver WinFsp.
+    pub fn mount(
+        &mut self,
+        config: &MountConfig,
+        read_handle: VaultReadHandle,
+    ) -> Result<(), VfsError> {
         if !is_winfsp_installed() {
             self.state = MountState::Error(VfsError::DriverMissing.to_string());
             return Err(VfsError::DriverMissing);
         }
+        let Some(session) = read_handle.session() else {
+            return Err(VfsError::VaultNotReady);
+        };
+        if session.channel.is_none() {
+            return Err(VfsError::VaultNotReady);
+        }
 
-        info!(
-            drive = %config.drive_letter(),
-            label = %config.volume_label(),
-            readonly = config.is_readonly(),
-            "WinFsp detected; mount engine arrives in Phase 3"
-        );
-        Err(VfsError::NotYetImplemented)
+        // Lepas mount lama bila masih terpasang.
+        self.unmount();
+        self.state = MountState::Mounting;
+
+        #[cfg(target_os = "windows")]
+        {
+            match winfsp_fs::MountedHost::mount(config, read_handle, Arc::clone(&self.cache)) {
+                Ok(host) => {
+                    self.host = Some(host);
+                    self.state = MountState::Mounted {
+                        drive_letter: config.drive_letter(),
+                        volume_label: config.volume_label().to_owned(),
+                    };
+                    info!(
+                        drive = %config.drive_letter(),
+                        label = %config.volume_label(),
+                        "virtual drive mounted"
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    self.state = MountState::Error(err.to_string());
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = config;
+            self.state = MountState::Error(VfsError::UnsupportedPlatform.to_string());
+            Err(VfsError::UnsupportedPlatform)
+        }
     }
 
-    /// Melepas virtual drive jika sedang terpasang.
+    /// Melepas virtual drive dan membersihkan hot plaintext cache di RAM.
     pub fn unmount(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(host) = self.host.take() {
+            host.unmount();
+        }
+        self.cache.clear_hot_memory();
         self.state = MountState::Unmounted;
+    }
+}
+
+impl Drop for VfsController {
+    fn drop(&mut self) {
+        self.unmount();
     }
 }
 

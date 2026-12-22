@@ -39,8 +39,12 @@ mime_guess = "2"
 qrcodegen = "1.8"
 rand = "0.9"
 rfd = "0.15"
+raw-window-handle = "0.6"
 rusqlite = { version = "0.44", features = ["bundled"] }
+tray-icon = "0.21"
 uuid = { version = "1", features = ["v7"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+winfsp = "0.13"
 zeroize = { version = "1.9", features = ["derive"] }
 zstd = "0.13"
 

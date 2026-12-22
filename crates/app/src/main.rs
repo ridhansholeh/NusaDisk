@@ -2,6 +2,7 @@
 
 mod assets;
 mod shell;
+mod tray;
 
 use gpui_kit::{
     AppContext as _, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions, component::ThemeMode,

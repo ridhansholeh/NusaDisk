@@ -130,6 +130,9 @@ impl Render for TransferPanel {
                 };
                 let status_text = match (job.status, job.error_message.as_deref()) {
                     (TransferStatus::WaitingFlood, Some(msg)) => msg.to_owned(),
+                    (TransferStatus::Failed, Some(msg)) => {
+                        format!("{}: {msg}", Self::status_label(TransferStatus::Failed, cx))
+                    }
                     (status, _) => Self::status_label(status, cx).to_owned(),
                 };
                 let dir_icon = match job.direction {

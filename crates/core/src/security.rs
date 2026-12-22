@@ -14,6 +14,8 @@ pub enum SecurityError {
     DpapiProtectFailed(u32),
     #[error("Windows DPAPI CryptUnprotectData failed (win32 error {0})")]
     DpapiUnprotectFailed(u32),
+    #[error("invalid secret encoding: {0}")]
+    InvalidInput(String),
     #[error("DPAPI is only supported on Windows")]
     UnsupportedPlatform,
 }

@@ -262,6 +262,19 @@ impl TransferStatus {
     }
 }
 
+/// Representasi baris tabel `bot_workers` (token terenkripsi Windows DPAPI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWorkerRecord {
+    pub id: String,
+    pub display_name: String,
+    pub bot_user_id: Option<i64>,
+    pub token_dpapi: Vec<u8>,
+    pub enabled: bool,
+    pub flood_until: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+}
+
 /// Handle koneksi database metadata SQLite vault NusaDisk.
 pub struct VaultDb {
     conn: Connection,
@@ -634,6 +647,16 @@ impl VaultDb {
         usize::try_from(count).map_err(|_| DbError::IntegerOverflow("nodes count"))
     }
 
+    /// Menghitung total ukuran seluruh file aktif (byte) di vault.
+    pub fn total_active_file_bytes(&self) -> Result<u64, DbError> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM nodes WHERE kind = 'file' AND deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        to_u64(total, "total_active_file_bytes")
+    }
+
     /// Mengambil satu node aktif berdasarkan `node_id`.
     pub fn get_node(&self, node_id: &str) -> Result<Option<NodeRecord>, DbError> {
         self.conn
@@ -941,6 +964,79 @@ impl VaultDb {
         Ok(count)
     }
 
+    /// Menyimpan baris bot worker baru ke `bot_workers`.
+    pub fn insert_bot_worker(&self, worker: &BotWorkerRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO bot_workers (id, display_name, bot_user_id, token_dpapi, enabled, flood_until, last_error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                worker.id,
+                worker.display_name,
+                worker.bot_user_id,
+                worker.token_dpapi.as_slice(),
+                i64::from(worker.enabled),
+                worker.flood_until,
+                worker.last_error.as_deref(),
+                worker.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Mengembalikan seluruh bot worker terdaftar (urut waktu pembuatan ascending).
+    pub fn list_bot_workers(&self) -> Result<Vec<BotWorkerRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, display_name, bot_user_id, token_dpapi, enabled, flood_until, last_error, created_at
+             FROM bot_workers
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_bot_worker)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Mengambil satu bot worker berdasarkan ID.
+    pub fn get_bot_worker(&self, id: &str) -> Result<Option<BotWorkerRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT id, display_name, bot_user_id, token_dpapi, enabled, flood_until, last_error, created_at
+                 FROM bot_workers WHERE id = ?1",
+                params![id],
+                row_to_bot_worker,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Mengaktifkan atau menonaktifkan bot worker.
+    pub fn set_bot_worker_enabled(&self, id: &str, enabled: bool) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE bot_workers SET enabled = ?1 WHERE id = ?2",
+            params![i64::from(enabled), id],
+        )?;
+        Ok(())
+    }
+
+    /// Memperbarui status cooldown `FLOOD_WAIT` dan pesan error terakhir bot worker.
+    pub fn update_bot_worker_status(
+        &self,
+        id: &str,
+        flood_until: Option<i64>,
+        last_error: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE bot_workers SET flood_until = ?1, last_error = ?2 WHERE id = ?3",
+            params![flood_until, last_error, id],
+        )?;
+        Ok(())
+    }
+
+    /// Menghapus bot worker dari tabel `bot_workers`.
+    pub fn delete_bot_worker(&self, id: &str) -> Result<(), DbError> {
+        self.conn
+            .execute("DELETE FROM bot_workers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Menghapus tabel lokal-only (`bot_workers`, `transfer_jobs`) lalu `VACUUM`
     /// pada salinan snapshot database sebelum diunggah.
     pub fn sanitize_for_snapshot(&self) -> Result<(), DbError> {
@@ -1160,6 +1256,20 @@ fn row_to_transfer_job(row: &Row<'_>) -> rusqlite::Result<TransferJobRecord> {
     })
 }
 
+fn row_to_bot_worker(row: &Row<'_>) -> rusqlite::Result<BotWorkerRecord> {
+    let enabled_i64: i64 = row.get(4)?;
+    Ok(BotWorkerRecord {
+        id: row.get(0)?,
+        display_name: row.get(1)?,
+        bot_user_id: row.get(2)?,
+        token_dpapi: row.get(3)?,
+        enabled: enabled_i64 != 0,
+        flood_until: row.get(5)?,
+        last_error: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,5 +1471,45 @@ mod tests {
         .unwrap();
         assert_eq!(db.clear_finished_transfer_jobs().unwrap(), 1);
         assert!(db.list_transfer_jobs(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bot_workers_crud_and_total_file_bytes() {
+        let db = VaultDb::open_in_memory().expect("open memory db");
+        assert_eq!(db.total_active_file_bytes().unwrap(), 0);
+        db.create_file_node(None, "a.bin", 1000, None, &[1u8; 32], 1)
+            .unwrap();
+        let b = db
+            .create_file_node(None, "b.bin", 2500, None, &[2u8; 32], 2)
+            .unwrap();
+        assert_eq!(db.total_active_file_bytes().unwrap(), 3500);
+        db.soft_delete_node(&b.id, 3).unwrap();
+        assert_eq!(db.total_active_file_bytes().unwrap(), 1000);
+
+        let w = BotWorkerRecord {
+            id: "bot-1".to_owned(),
+            display_name: "Worker Alpha".to_owned(),
+            bot_user_id: Some(777),
+            token_dpapi: vec![9, 8, 7],
+            enabled: true,
+            flood_until: None,
+            last_error: None,
+            created_at: 100,
+        };
+        db.insert_bot_worker(&w).unwrap();
+        assert_eq!(db.get_bot_worker("bot-1").unwrap(), Some(w));
+        assert_eq!(db.list_bot_workers().unwrap().len(), 1);
+
+        db.set_bot_worker_enabled("bot-1", false).unwrap();
+        assert!(!db.get_bot_worker("bot-1").unwrap().unwrap().enabled);
+
+        db.update_bot_worker_status("bot-1", Some(12345), Some("FLOOD_WAIT"))
+            .unwrap();
+        let updated = db.get_bot_worker("bot-1").unwrap().unwrap();
+        assert_eq!(updated.flood_until, Some(12345));
+        assert_eq!(updated.last_error.as_deref(), Some("FLOOD_WAIT"));
+
+        db.delete_bot_worker("bot-1").unwrap();
+        assert!(db.list_bot_workers().unwrap().is_empty());
     }
 }

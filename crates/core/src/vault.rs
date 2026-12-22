@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -17,7 +18,49 @@ pub const META_WRAPPED_ROOT_KEY: &str = "wrapped_root_key";
 pub const META_CHANNEL_INFO: &str = "channel_info";
 pub const META_TELEGRAM_API_ID: &str = "telegram_api_id";
 pub const META_ROOT_KEY_COMMITMENT: &str = "root_key_commitment";
+pub const META_VFS_SETTINGS: &str = "vfs_settings";
+/// Batas ukuran cache disk LRU terenkripsi default (5 GiB).
+pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const ROOT_COMMITMENT_CONTEXT: &str = "nusadisk-root-commitment-v1";
+
+/// Preferensi virtual drive Windows, cache LRU, dan perilaku System Tray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsSettings {
+    pub drive_letter: char,
+    pub volume_label: String,
+    pub cache_limit_bytes: u64,
+    pub auto_mount: bool,
+    pub minimize_to_tray: bool,
+    pub launch_at_startup: bool,
+}
+
+impl Default for VfsSettings {
+    fn default() -> Self {
+        Self {
+            drive_letter: 'Z',
+            volume_label: "NusaDisk — Telegram Vault".to_owned(),
+            cache_limit_bytes: DEFAULT_CACHE_LIMIT_BYTES,
+            auto_mount: false,
+            minimize_to_tray: true,
+            launch_at_startup: false,
+        }
+    }
+}
+
+/// Menyimpan pengaturan virtual drive & tray ke `vault_meta`.
+pub fn save_vfs_settings(db: &VaultDb, settings: &VfsSettings) -> Result<(), VaultError> {
+    let bytes = serde_json::to_vec(settings)?;
+    db.set_meta(META_VFS_SETTINGS, &bytes)?;
+    Ok(())
+}
+
+/// Memuat pengaturan virtual drive & tray dari `vault_meta` (fallback default bila belum ada).
+pub fn load_vfs_settings(db: &VaultDb) -> VfsSettings {
+    let Ok(Some(bytes)) = db.get_meta(META_VFS_SETTINGS) else {
+        return VfsSettings::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
 
 /// Status siklus hidup vault yang dipakai UI untuk memilih layar aktif.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,5 +227,22 @@ mod tests {
         // Non-positive values are ignored.
         save_telegram_api_id(&db, 0).unwrap();
         assert_eq!(load_telegram_api_id(&db).unwrap(), Some(123456));
+    }
+
+    #[test]
+    fn vfs_settings_round_trip_and_default() {
+        let db = VaultDb::open_in_memory().expect("in-memory db should open");
+        assert_eq!(load_vfs_settings(&db), VfsSettings::default());
+
+        let custom = VfsSettings {
+            drive_letter: 'Y',
+            volume_label: "Arsip Keluarga".to_owned(),
+            cache_limit_bytes: 10 * 1024 * 1024 * 1024,
+            auto_mount: true,
+            minimize_to_tray: false,
+            launch_at_startup: true,
+        };
+        save_vfs_settings(&db, &custom).unwrap();
+        assert_eq!(load_vfs_settings(&db), custom);
     }
 }

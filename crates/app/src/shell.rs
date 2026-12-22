@@ -2,8 +2,10 @@
 //! atau Workspace utama berdasarkan `VaultState` dan menjembatani event
 //! asinkron dari `nusadisk-core` (Tokio) ke GPUI.
 
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -23,29 +25,35 @@ use gpui_kit::{
     px,
 };
 use nusadisk_core::{
-    EngineCommand, EngineEvent, EngineHandle, EngineStatus, telegram::TelegramSessionState,
-    vault::VaultState,
+    EngineCommand, EngineEvent, EngineHandle, EngineStatus, VfsSettings, db::VaultDb,
+    telegram::TelegramSessionState, vault::VaultState,
 };
 use nusadisk_explorer::ExplorerPanel;
-use nusadisk_settings::{OnboardingView, UnlockView, open_settings_dialog};
+use nusadisk_settings::{OnboardingView, SettingsDialogView, UnlockView, open_settings_dialog};
 use nusadisk_shared::{
     ExplorerFilter, TextKey, apply_nusadisk_theme, current_locale, format_bytes, set_locale, tr,
 };
 use nusadisk_transfers::TransferPanel;
-use nusadisk_vfs::{DEFAULT_DRIVE_LETTER, is_winfsp_installed};
-use tracing::{error, info};
+use nusadisk_vfs::{
+    MountConfig, MountState, VfsController, build_virtual_path_for_node, is_winfsp_installed,
+};
+use tracing::{error, info, warn};
 
 use crate::assets::{BRAND_MARK_DARK_PATH, BRAND_MARK_LIGHT_PATH};
-
-/// Ukuran cache LRU default (5 GiB).
-const DEFAULT_CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+use crate::tray::{
+    TrayAction, TrayController, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
+    open_path_in_windows, show_window_hwnd,
+};
 
 /// Root view aplikasi desktop NusaDisk (dibungkus otomatis oleh `Root` lewat
 /// `gpui_kit::open_window`).
 pub struct NusaDiskShell {
     engine: Arc<EngineHandle>,
+    vfs: Arc<Mutex<VfsController>>,
+    vfs_settings: VfsSettings,
     explorer: Entity<ExplorerPanel>,
     transfers: Entity<TransferPanel>,
+    settings_view: Entity<SettingsDialogView>,
     vertical_split: Entity<ResizableState>,
     onboarding: Entity<OnboardingView>,
     unlock: Entity<UnlockView>,
@@ -56,10 +64,16 @@ pub struct NusaDiskShell {
     reconnecting_telegram: bool,
     last_snapshot_at: Option<i64>,
     backup_in_progress: bool,
+    transfers_paused: bool,
     engine_status: Option<EngineStatus>,
     ping_seq: u64,
     winfsp_available: bool,
+    window_hwnd: Option<isize>,
+    quitting_flag: Arc<AtomicBool>,
+    minimize_to_tray_flag: Arc<AtomicBool>,
+    tray: Option<TrayController>,
     _event_task: Task<()>,
+    _tray_task: Option<Task<()>>,
 }
 
 impl NusaDiskShell {
@@ -67,6 +81,8 @@ impl NusaDiskShell {
         let engine =
             Arc::new(EngineHandle::start().expect("nusadisk-core Tokio engine must start"));
         let events = engine.events();
+        let vfs = Arc::new(Mutex::new(VfsController::default()));
+        let vfs_settings = VfsSettings::default();
         let make_sender = |engine: &Arc<EngineHandle>, label: &'static str| {
             let engine = Arc::clone(engine);
             Rc::new(move |cmd: EngineCommand| {
@@ -82,8 +98,54 @@ impl NusaDiskShell {
 
         let send_for_explorer = make_sender(&engine, "explorer");
         let send_for_transfers = make_sender(&engine, "transfers");
-        let explorer = cx.new(|cx| ExplorerPanel::new(send_for_explorer, window, cx));
+        let send_for_settings = make_sender(&engine, "settings");
+        let explorer = cx.new(|cx| {
+            let mut panel = ExplorerPanel::new(send_for_explorer, window, cx);
+            let read_handle = engine.read_handle();
+            let vfs_ref = Arc::clone(&vfs);
+            panel.set_open_in_drive_handler(Rc::new(move |node_id| {
+                let drive = vfs_ref.lock().ok().and_then(|v| v.mounted_drive_letter());
+                let Some(letter) = drive else {
+                    return;
+                };
+                if let Ok(db) = VaultDb::open(read_handle.db_path())
+                    && let Ok(Some(rel)) = build_virtual_path_for_node(&db, &node_id)
+                {
+                    open_path_in_windows(&PathBuf::from(format!("{letter}:\\{rel}")));
+                }
+            }));
+            panel
+        });
         let transfers = cx.new(|cx| TransferPanel::new(send_for_transfers, cx));
+        let on_clear_cache = {
+            let vfs_ref = Arc::clone(&vfs);
+            Rc::new(move || {
+                if let Ok(v) = vfs_ref.lock() {
+                    v.clear_cache();
+                }
+            })
+        };
+        let on_save_vfs = {
+            let engine_ref = Arc::clone(&engine);
+            Rc::new(move |settings: VfsSettings| {
+                if let Err(err) = apply_launch_at_startup(settings.launch_at_startup) {
+                    warn!(?err, "failed to update Windows startup registry entry");
+                }
+                if let Err(err) = engine_ref.send(EngineCommand::SaveVfsSettings { settings }) {
+                    error!(?err, "failed to save VFS settings");
+                }
+            })
+        };
+        let settings_view = cx.new(|cx| {
+            SettingsDialogView::new(
+                vfs_settings.clone(),
+                send_for_settings,
+                on_clear_cache,
+                on_save_vfs,
+                window,
+                cx,
+            )
+        });
         let vertical_split = cx.new(|_| ResizableState::default());
         let winfsp_available = is_winfsp_installed();
 
@@ -107,6 +169,57 @@ impl NusaDiskShell {
         let send_for_unlock = make_sender(&engine, "unlock");
         let unlock = cx.new(|cx| UnlockView::new(send_for_unlock, window, cx));
 
+        let window_hwnd = extract_hwnd(window);
+        let quitting_flag = Arc::new(AtomicBool::new(false));
+        let minimize_to_tray_flag = Arc::new(AtomicBool::new(vfs_settings.minimize_to_tray));
+
+        {
+            let quitting = Arc::clone(&quitting_flag);
+            let min_tray = Arc::clone(&minimize_to_tray_flag);
+            let vfs_close = Arc::clone(&vfs);
+            let engine_close = Arc::clone(&engine);
+            window.on_window_should_close(cx, move |_, _| {
+                if !quitting.load(Ordering::Acquire)
+                    && min_tray.load(Ordering::Acquire)
+                    && let Some(hwnd) = window_hwnd
+                {
+                    hide_window_hwnd(hwnd);
+                    return false;
+                }
+                if let Ok(mut v) = vfs_close.lock() {
+                    v.unmount();
+                }
+                let _ = engine_close.send(EngineCommand::Shutdown);
+                true
+            });
+        }
+
+        let (tray, tray_task) = if let Some((controller, rx)) = TrayController::new(
+            tr(cx, TextKey::TrayOpenApp),
+            &format!(
+                "{} {}:",
+                tr(cx, TextKey::TrayMountDrive),
+                vfs_settings.drive_letter
+            ),
+            tr(cx, TextKey::TrayPauseTransfers),
+            tr(cx, TextKey::TrayQuit),
+        ) {
+            let win_handle = window.window_handle();
+            let task = cx.spawn(async move |this, cx| {
+                while let Ok(action) = rx.recv().await {
+                    let updated = this.update(cx, |shell, cx| {
+                        shell.handle_tray_action(action, win_handle, cx);
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(controller), Some(task))
+        } else {
+            (None, None)
+        };
+
         let event_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let updated = this.update(cx, |shell, cx| {
@@ -120,8 +233,11 @@ impl NusaDiskShell {
 
         Self {
             engine,
+            vfs,
+            vfs_settings,
             explorer,
             transfers,
+            settings_view,
             vertical_split,
             onboarding,
             unlock,
@@ -132,11 +248,134 @@ impl NusaDiskShell {
             reconnecting_telegram: false,
             last_snapshot_at: None,
             backup_in_progress: false,
+            transfers_paused: false,
             engine_status: None,
             ping_seq: 0,
             winfsp_available,
+            window_hwnd,
+            quitting_flag,
+            minimize_to_tray_flag,
+            tray,
             _event_task: event_task,
+            _tray_task: tray_task,
         }
+    }
+
+    fn sync_tray_labels(&self, cx: &gpui_kit::App) {
+        let Some(ref tray) = self.tray else {
+            return;
+        };
+        let mounted = self.vfs.lock().ok().and_then(|v| v.mounted_drive_letter());
+        let mount_label = if let Some(letter) = mounted {
+            format!("{} {letter}:", tr(cx, TextKey::TrayUnmountDrive))
+        } else {
+            format!(
+                "{} {}:",
+                tr(cx, TextKey::TrayMountDrive),
+                self.vfs_settings.drive_letter
+            )
+        };
+        let pause_label = if self.transfers_paused {
+            tr(cx, TextKey::TrayResumeTransfers)
+        } else {
+            tr(cx, TextKey::TrayPauseTransfers)
+        };
+        tray.update_labels(tr(cx, TextKey::TrayOpenApp), &mount_label, pause_label);
+    }
+
+    fn handle_tray_action(
+        &mut self,
+        action: TrayAction,
+        win_handle: gpui_kit::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TrayAction::ShowWindow => {
+                if let Some(hwnd) = self.window_hwnd {
+                    show_window_hwnd(hwnd);
+                }
+                let _ = win_handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+            }
+            TrayAction::ToggleMount => {
+                self.toggle_mount_drive(cx);
+            }
+            TrayAction::ToggleTransfers => {
+                self.transfers_paused = !self.transfers_paused;
+                let cmd = if self.transfers_paused {
+                    EngineCommand::PauseAllTransfers
+                } else {
+                    EngineCommand::ResumeAllTransfers
+                };
+                if let Err(err) = self.engine.send(cmd) {
+                    error!(?err, "failed to toggle transfer queue from tray");
+                }
+                self.sync_tray_labels(cx);
+                cx.notify();
+            }
+            TrayAction::Quit => {
+                self.quitting_flag.store(true, Ordering::Release);
+                if let Ok(mut v) = self.vfs.lock() {
+                    v.unmount();
+                }
+                let _ = self.engine.send(EngineCommand::Shutdown);
+                cx.quit();
+            }
+        }
+    }
+
+    fn toggle_mount_drive(&mut self, cx: &mut Context<Self>) {
+        let already_mounted = self
+            .vfs
+            .lock()
+            .ok()
+            .and_then(|v| v.mounted_drive_letter())
+            .is_some();
+        if already_mounted {
+            if let Ok(mut v) = self.vfs.lock() {
+                v.unmount();
+            }
+            self.explorer.update(cx, |panel, cx| {
+                panel.set_mounted_drive(None, cx);
+            });
+            self.sync_tray_labels(cx);
+            cx.notify();
+            return;
+        }
+
+        let cfg = match MountConfig::new(
+            self.vfs_settings.drive_letter,
+            self.vfs_settings.volume_label.clone(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                error!(?err, "invalid mount config");
+                return;
+            }
+        };
+        let read_handle = self.engine.read_handle();
+        let mount_res = self
+            .vfs
+            .lock()
+            .map_err(|_| "vfs mutex poisoned".to_owned())
+            .and_then(|mut v| {
+                v.set_cache_limit(self.vfs_settings.cache_limit_bytes);
+                v.mount(&cfg, read_handle).map_err(|e| e.to_string())
+            });
+        match mount_res {
+            Ok(()) => {
+                let letter = cfg.drive_letter();
+                self.explorer.update(cx, |panel, cx| {
+                    panel.set_mounted_drive(Some(letter), cx);
+                });
+            }
+            Err(err) => {
+                warn!(?err, "failed to mount virtual drive");
+            }
+        }
+        self.sync_tray_labels(cx);
+        cx.notify();
     }
 
     fn handle_engine_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
@@ -159,13 +398,26 @@ impl NusaDiskShell {
                             view.set_channel_title(title, cx);
                         });
                     }
-                    VaultState::Unlocked { .. } => {
+                    VaultState::Unlocked { channel, .. } => {
+                        let has_channel = channel.is_some();
                         self.unlock.update(cx, |view, cx| {
                             view.clear_loading(cx);
                         });
                         self.explorer.update(cx, |panel, cx| {
                             panel.refresh(cx);
                         });
+                        if has_channel
+                            && self.vfs_settings.auto_mount
+                            && self.winfsp_available
+                            && self
+                                .vfs
+                                .lock()
+                                .ok()
+                                .and_then(|v| v.mounted_drive_letter())
+                                .is_none()
+                        {
+                            self.toggle_mount_drive(cx);
+                        }
                     }
                     VaultState::NeedsOnboarding => {}
                 }
@@ -257,6 +509,28 @@ impl NusaDiskShell {
             } => {
                 self.last_snapshot_at = last_snapshot_at;
                 self.backup_in_progress = in_progress;
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_backup_status(last_snapshot_at, in_progress, cx);
+                });
+                cx.notify();
+            }
+            EngineEvent::BotWorkersUpdated(workers) => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_bot_workers(workers, cx);
+                });
+                cx.notify();
+            }
+            EngineEvent::VfsSettingsLoaded(settings) => {
+                self.minimize_to_tray_flag
+                    .store(settings.minimize_to_tray, Ordering::Release);
+                if let Ok(v) = self.vfs.lock() {
+                    v.set_cache_limit(settings.cache_limit_bytes);
+                }
+                self.vfs_settings = settings.clone();
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_vfs_settings(settings, cx);
+                });
+                self.sync_tray_labels(cx);
                 cx.notify();
             }
             EngineEvent::ChannelSnapshotFound {
@@ -291,9 +565,16 @@ impl NusaDiskShell {
     }
 
     fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut v) = self.vfs.lock() {
+            v.unmount();
+        }
+        self.explorer.update(cx, |panel, cx| {
+            panel.set_mounted_drive(None, cx);
+        });
         if let Err(err) = self.engine.send(EngineCommand::LockVault) {
             error!(?err, "failed to lock vault");
         }
+        self.sync_tray_labels(cx);
         cx.notify();
     }
 
@@ -517,19 +798,18 @@ impl NusaDiskShell {
                             .icon(LucideIcon::Settings)
                             .tooltip(tr(cx, TextKey::ActionSettings))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let engine = Arc::clone(&this.engine);
-                                let on_backup = Rc::new(move || {
-                                    if let Err(err) = engine.send(EngineCommand::BackupIndexNow) {
-                                        error!(?err, "failed to request index backup");
-                                    }
+                                let stats =
+                                    this.vfs.lock().map(|v| v.cache_stats()).unwrap_or_default();
+                                this.settings_view.update(cx, |view, cx| {
+                                    view.set_cache_stats(stats.used_bytes, stats.max_bytes, cx);
+                                    view.set_backup_status(
+                                        this.last_snapshot_at,
+                                        this.backup_in_progress,
+                                        cx,
+                                    );
                                 });
-                                open_settings_dialog(
-                                    this.last_snapshot_at,
-                                    this.backup_in_progress,
-                                    on_backup,
-                                    window,
-                                    cx,
-                                );
+                                let _ = this.engine.send(EngineCommand::ListBotWorkers);
+                                open_settings_dialog(this.settings_view.clone(), window, cx);
                             })),
                     ),
             )
@@ -540,16 +820,57 @@ impl NusaDiskShell {
         let nav_title = tr(cx, TextKey::NavSectionTitle);
         let drive_title = tr(cx, TextKey::DrivePanelTitle);
         let drive_letter_label = tr(cx, TextKey::DriveLetterLabel);
-        let drive_state_label = tr(cx, TextKey::DriveStatusUnmounted);
+        let (mount_state, cache_stats) = self
+            .vfs
+            .lock()
+            .map(|v| (v.state().clone(), v.cache_stats()))
+            .unwrap_or_default();
+        let is_mounted = matches!(mount_state, MountState::Mounted { .. });
+        let has_channel = matches!(
+            &self.vault_state,
+            VaultState::Unlocked {
+                channel: Some(_),
+                ..
+            }
+        );
+        let can_mount = self.winfsp_available && has_channel;
+        let drive_letter = match &mount_state {
+            MountState::Mounted { drive_letter, .. } => *drive_letter,
+            _ => self.vfs_settings.drive_letter,
+        };
+        let drive_state_label = match &mount_state {
+            MountState::Mounted { .. } => tr(cx, TextKey::DriveStatusMounted).to_owned(),
+            MountState::Mounting => tr(cx, TextKey::DriveStatusMounting).to_owned(),
+            MountState::Unmounted => tr(cx, TextKey::DriveStatusUnmounted).to_owned(),
+            MountState::Error(msg) => msg.clone(),
+        };
         let driver_label = if self.winfsp_available {
             tr(cx, TextKey::DriveStatusReady)
         } else {
             tr(cx, TextKey::DriveStatusDriverMissing)
         };
-        let cache_label = tr(cx, TextKey::DriveCacheSummary);
-        let cache_value = format_bytes(DEFAULT_CACHE_LIMIT_BYTES);
-        let mount_note = tr(cx, TextKey::DriveMountScheduledNote);
-        let mount_button = tr(cx, TextKey::ActionUnmountDisabled);
+        let cache_label = tr(cx, TextKey::DriveCacheUsed);
+        let cache_value = format!(
+            "{} / {}",
+            format_bytes(cache_stats.used_bytes),
+            format_bytes(
+                cache_stats
+                    .max_bytes
+                    .max(self.vfs_settings.cache_limit_bytes)
+            ),
+        );
+        let mount_note = if !self.winfsp_available {
+            tr(cx, TextKey::DriveDriverInstallHint)
+        } else if !has_channel {
+            tr(cx, TextKey::DriveNeedsUnlockNote)
+        } else {
+            tr(cx, TextKey::DriveReadonlyBadge)
+        };
+        let mount_button = if is_mounted {
+            tr(cx, TextKey::ActionUnmountDrive)
+        } else {
+            tr(cx, TextKey::ActionMountDrive)
+        };
 
         let mut nav_list = v_flex().gap_1();
         for &filter in ExplorerFilter::ALL {
@@ -621,7 +942,7 @@ impl NusaDiskShell {
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().primary)
-                                    .child(format!("{DEFAULT_DRIVE_LETTER}:")),
+                                    .child(format!("{drive_letter}:")),
                             ),
                     )
                     .child(
@@ -665,9 +986,39 @@ impl NusaDiskShell {
                         Button::new("sidebar-mount-drive")
                             .small()
                             .w_full()
-                            .disabled(true)
-                            .label(mount_button),
+                            .when(is_mounted, |b| b.outline())
+                            .when(!is_mounted, |b| b.primary())
+                            .disabled(!is_mounted && !can_mount)
+                            .when(is_mounted || can_mount, |b| b.cursor_pointer())
+                            .icon(if is_mounted {
+                                LucideIcon::Unplug
+                            } else {
+                                LucideIcon::HardDrive
+                            })
+                            .label(mount_button)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_mount_drive(cx);
+                            })),
                     )
+                    .when(is_mounted, |this| {
+                        this.child(
+                            Button::new("sidebar-open-drive")
+                                .xsmall()
+                                .w_full()
+                                .ghost()
+                                .cursor_pointer()
+                                .icon(LucideIcon::ExternalLink)
+                                .label(format!(
+                                    "{} {drive_letter}:\\",
+                                    tr(cx, TextKey::ActionOpenDrive)
+                                ))
+                                .on_click(move |_, _, _| {
+                                    open_path_in_windows(&PathBuf::from(format!(
+                                        "{drive_letter}:\\"
+                                    )));
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()

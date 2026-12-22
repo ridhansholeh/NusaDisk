@@ -33,6 +33,7 @@ use nusadisk_core::{
 use nusadisk_shared::{ExplorerFilter, TextKey, format_bytes, tr};
 
 type CommandSink = Rc<dyn Fn(EngineCommand)>;
+type OpenInDriveSink = Rc<dyn Fn(String)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -51,7 +52,9 @@ pub struct ExplorerPanel {
     search_input: Entity<InputState>,
     search_query: String,
     telegram_connected: bool,
+    mounted_drive: Option<char>,
     send_command: CommandSink,
+    on_open_in_drive: Option<OpenInDriveSink>,
     _search_sub: Subscription,
 }
 
@@ -79,8 +82,21 @@ impl ExplorerPanel {
             search_input,
             search_query: String::new(),
             telegram_connected: false,
+            mounted_drive: None,
             send_command,
+            on_open_in_drive: None,
             _search_sub: search_sub,
+        }
+    }
+
+    pub fn set_open_in_drive_handler(&mut self, handler: OpenInDriveSink) {
+        self.on_open_in_drive = Some(handler);
+    }
+
+    pub fn set_mounted_drive(&mut self, drive: Option<char>, cx: &mut Context<Self>) {
+        if self.mounted_drive != drive {
+            self.mounted_drive = drive;
+            cx.notify();
         }
     }
 
@@ -574,8 +590,25 @@ impl ExplorerPanel {
                     )
                     .child(
                         h_flex()
-                            .w(px(148.0))
+                            .w(px(178.0))
                             .gap_1()
+                            .when(!is_folder && self.mounted_drive.is_some(), |this| {
+                                let node_drv = node.clone();
+                                let drv_id = SharedString::from(format!("drv-{}", node.id));
+                                this.child(
+                                    Button::new(drv_id)
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::ExternalLink)
+                                        .tooltip(tr(cx, TextKey::ActionOpenInDrive))
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            if let Some(ref handler) = this.on_open_in_drive {
+                                                handler(node_drv.id.clone());
+                                            }
+                                        })),
+                                )
+                            })
                             .when(!is_folder, |this| {
                                 this.child(
                                     Button::new(dl_id)
@@ -745,6 +778,25 @@ impl ExplorerPanel {
                                                     window,
                                                     cx,
                                                 );
+                                            })),
+                                        )
+                                    })
+                                    .when(!is_folder && self.mounted_drive.is_some(), |this| {
+                                        let node_drv = node.clone();
+                                        this.child(
+                                            Button::new(SharedString::from(format!(
+                                                "gdrive-{}",
+                                                node.id
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .icon(LucideIcon::ExternalLink)
+                                            .tooltip(tr(cx, TextKey::ActionOpenInDrive))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                if let Some(ref handler) = this.on_open_in_drive {
+                                                    handler(node_drv.id.clone());
+                                                }
                                             })),
                                         )
                                     })
