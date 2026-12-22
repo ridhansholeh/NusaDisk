@@ -1,5 +1,9 @@
-//! Shell desktop utama NusaDisk yang menyusun seluruh panel fitur dan
-//! menjembatani event asinkron dari `nusadisk-core` (Tokio) ke GPUI.
+//! Shell desktop utama NusaDisk yang menyusun layar Onboarding, Unlock Screen,
+//! atau Workspace utama berdasarkan `VaultState` dan menjembatani event
+//! asinkron dari `nusadisk-core` (Tokio) ke GPUI.
+
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -7,16 +11,23 @@ use gpui_kit::{
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, ThemeMode,
+        alert::Alert,
         button::{Button, ButtonVariants as _},
         h_flex,
+        resizable::{ResizableState, resizable_panel, v_resizable},
         status_bar::StatusBar,
         v_flex,
     },
-    div, img, px,
+    div, img,
+    prelude::FluentBuilder as _,
+    px,
 };
-use nusadisk_core::{EngineCommand, EngineEvent, EngineHandle, EngineStatus};
+use nusadisk_core::{
+    EngineCommand, EngineEvent, EngineHandle, EngineStatus, telegram::TelegramSessionState,
+    vault::VaultState,
+};
 use nusadisk_explorer::ExplorerPanel;
-use nusadisk_settings::open_settings_dialog;
+use nusadisk_settings::{OnboardingView, UnlockView, open_settings_dialog};
 use nusadisk_shared::{
     ExplorerFilter, TextKey, apply_nusadisk_theme, current_locale, format_bytes, set_locale, tr,
 };
@@ -32,9 +43,17 @@ const DEFAULT_CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Root view aplikasi desktop NusaDisk (dibungkus otomatis oleh `Root` lewat
 /// `gpui_kit::open_window`).
 pub struct NusaDiskShell {
-    engine: EngineHandle,
+    engine: Arc<EngineHandle>,
     explorer: Entity<ExplorerPanel>,
     transfers: Entity<TransferPanel>,
+    vertical_split: Entity<ResizableState>,
+    onboarding: Entity<OnboardingView>,
+    unlock: Entity<UnlockView>,
+    vault_state: VaultState,
+    telegram_session: TelegramSessionState,
+    saved_api_id: Option<i32>,
+    onboarding_hold: bool,
+    reconnecting_telegram: bool,
     engine_status: Option<EngineStatus>,
     ping_seq: u64,
     winfsp_available: bool,
@@ -42,12 +61,48 @@ pub struct NusaDiskShell {
 }
 
 impl NusaDiskShell {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let engine = EngineHandle::start().expect("nusadisk-core Tokio engine must start");
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let engine =
+            Arc::new(EngineHandle::start().expect("nusadisk-core Tokio engine must start"));
         let events = engine.events();
         let explorer = cx.new(ExplorerPanel::new);
         let transfers = cx.new(TransferPanel::new);
+        let vertical_split = cx.new(|_| ResizableState::default());
         let winfsp_available = is_winfsp_installed();
+
+        let send_for_onboarding = {
+            let engine = Arc::clone(&engine);
+            Rc::new(move |cmd: EngineCommand| {
+                if let Err(err) = engine.send(cmd) {
+                    error!(?err, "failed to send onboarding command to core engine");
+                }
+            })
+        };
+        let on_complete = {
+            let shell_entity = cx.entity();
+            Rc::new(move |cx: &mut gpui_kit::App| {
+                let shell_entity = shell_entity.clone();
+                cx.defer(move |cx| {
+                    shell_entity.update(cx, |shell, cx| {
+                        shell.onboarding_hold = false;
+                        shell.reconnecting_telegram = false;
+                        cx.notify();
+                    });
+                });
+            })
+        };
+        let onboarding =
+            cx.new(|cx| OnboardingView::new(send_for_onboarding, on_complete, window, cx));
+
+        let send_for_unlock = {
+            let engine = Arc::clone(&engine);
+            Rc::new(move |cmd: EngineCommand| {
+                if let Err(err) = engine.send(cmd) {
+                    error!(?err, "failed to send unlock command to core engine");
+                }
+            })
+        };
+        let unlock = cx.new(|cx| UnlockView::new(send_for_unlock, window, cx));
 
         let event_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -64,6 +119,14 @@ impl NusaDiskShell {
             engine,
             explorer,
             transfers,
+            vertical_split,
+            onboarding,
+            unlock,
+            vault_state: VaultState::NeedsOnboarding,
+            telegram_session: TelegramSessionState::Disconnected,
+            saved_api_id: None,
+            onboarding_hold: false,
+            reconnecting_telegram: false,
             engine_status: None,
             ping_seq: 0,
             winfsp_available,
@@ -83,6 +146,71 @@ impl NusaDiskShell {
                     panel.record_pong(seq, uptime_ms, cx);
                 });
             }
+            EngineEvent::VaultStateChanged(state) => {
+                match &state {
+                    VaultState::Locked { channel_title } => {
+                        let title = channel_title.clone();
+                        self.unlock.update(cx, |view, cx| {
+                            view.set_channel_title(title, cx);
+                        });
+                    }
+                    VaultState::Unlocked { .. } => {
+                        self.unlock.update(cx, |view, cx| {
+                            view.clear_loading(cx);
+                        });
+                    }
+                    VaultState::NeedsOnboarding => {}
+                }
+                self.vault_state = state;
+                cx.notify();
+            }
+            EngineEvent::TelegramSessionChanged { state, api_id } => {
+                let revoked = matches!(state, TelegramSessionState::SessionRevoked);
+                self.telegram_session = state;
+                self.saved_api_id = api_id;
+                self.unlock.update(cx, |view, cx| {
+                    view.set_session_revoked(revoked, cx);
+                });
+                cx.notify();
+            }
+            EngineEvent::TelegramAuthUpdated(challenge) => {
+                let finished_reconnect = self
+                    .onboarding
+                    .update(cx, |view, cx| view.on_auth_updated(challenge, cx));
+                if finished_reconnect {
+                    self.reconnecting_telegram = false;
+                    cx.notify();
+                }
+            }
+            EngineEvent::TelegramChannelsListed(channels) => {
+                self.onboarding.update(cx, |view, cx| {
+                    view.on_channels_listed(channels, cx);
+                });
+            }
+            EngineEvent::VaultInitialized { recovery_key } => {
+                self.onboarding_hold = true;
+                self.onboarding.update(cx, |view, cx| {
+                    view.on_vault_initialized(recovery_key, cx);
+                });
+                cx.notify();
+            }
+            EngineEvent::VaultError { message } => {
+                if self.onboarding_hold
+                    || self.reconnecting_telegram
+                    || matches!(self.vault_state, VaultState::NeedsOnboarding)
+                {
+                    self.onboarding.update(cx, |view, cx| {
+                        view.on_error(message, cx);
+                    });
+                } else {
+                    self.unlock.update(cx, |view, cx| {
+                        view.on_error(message, cx);
+                    });
+                }
+            }
+            EngineEvent::NodesListed { .. } | EngineEvent::TransferFinished { .. } => {
+                cx.notify();
+            }
             EngineEvent::ShutdownComplete => {
                 info!("engine shutdown event received by shell");
             }
@@ -95,6 +223,117 @@ impl NusaDiskShell {
             error!(?err, "failed to send ping to core engine");
         }
         cx.notify();
+    }
+
+    fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.engine.send(EngineCommand::LockVault) {
+            error!(?err, "failed to lock vault");
+        }
+        cx.notify();
+    }
+
+    fn open_telegram_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let needs_channel = matches!(
+            &self.vault_state,
+            VaultState::Unlocked { channel: None, .. }
+        );
+        let saved_api_id = self.saved_api_id;
+        self.reconnecting_telegram = true;
+        self.onboarding.update(cx, |view, cx| {
+            view.enter_reconnect_mode(saved_api_id, needs_channel, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn retry_telegram_connect(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.engine.send(EngineCommand::TelegramReconnect) {
+            error!(?err, "failed to trigger Telegram reconnect");
+        }
+        cx.notify();
+    }
+
+    fn render_session_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let has_channel = matches!(
+            &self.vault_state,
+            VaultState::Unlocked {
+                channel: Some(_),
+                ..
+            }
+        );
+        match &self.telegram_session {
+            TelegramSessionState::SessionRevoked => Some(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div().flex_1().child(
+                            Alert::warning(
+                                "workspace-session-revoked",
+                                tr(cx, TextKey::BannerSessionRevokedBody),
+                            )
+                            .title(tr(cx, TextKey::BannerSessionRevokedTitle)),
+                        ),
+                    )
+                    .child(
+                        Button::new("workspace-reconnect-telegram")
+                            .small()
+                            .primary()
+                            .icon(LucideIcon::QrCode)
+                            .label(tr(cx, TextKey::ActionReconnectTelegram))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_telegram_reconnect(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            TelegramSessionState::Disconnected if has_channel => Some(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().child(Alert::info(
+                        "workspace-session-offline",
+                        tr(cx, TextKey::BannerSessionOfflineBody),
+                    )))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("workspace-retry-connect")
+                                    .small()
+                                    .outline()
+                                    .icon(LucideIcon::RefreshCw)
+                                    .label(tr(cx, TextKey::ActionRetryConnect))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retry_telegram_connect(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("workspace-offline-reconnect")
+                                    .small()
+                                    .primary()
+                                    .icon(LucideIcon::QrCode)
+                                    .label(tr(cx, TextKey::ActionReconnectTelegram))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_telegram_reconnect(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
     }
 
     fn select_filter(&mut self, filter: ExplorerFilter, cx: &mut Context<Self>) {
@@ -116,6 +355,8 @@ impl NusaDiskShell {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = current_locale(cx);
         let is_dark = cx.theme().is_dark();
+        let is_unlocked =
+            !self.onboarding_hold && matches!(self.vault_state, VaultState::Unlocked { .. });
         let brand_mark = if is_dark {
             BRAND_MARK_DARK_PATH
         } else {
@@ -154,6 +395,16 @@ impl NusaDiskShell {
             .child(
                 h_flex()
                     .gap_2()
+                    .when(is_unlocked, |this| {
+                        this.child(
+                            Button::new("topbar-lock-vault")
+                                .small()
+                                .ghost()
+                                .icon(LucideIcon::Lock)
+                                .label(tr(cx, TextKey::ActionLockVault))
+                                .on_click(cx.listener(|this, _, _, cx| this.lock_vault(cx))),
+                        )
+                    })
                     .child(
                         Button::new("topbar-ping-engine")
                             .small()
@@ -356,33 +607,111 @@ impl NusaDiskShell {
             tr(cx, TextKey::StatusEngineStarting)
         };
 
+        let (channel_status, index_status) = match &self.vault_state {
+            VaultState::Unlocked {
+                channel: Some(ch),
+                node_count,
+            } => {
+                let channel_text = match &self.telegram_session {
+                    TelegramSessionState::Connecting => {
+                        tr(cx, TextKey::StatusTelegramConnecting).to_owned()
+                    }
+                    TelegramSessionState::SessionRevoked => {
+                        tr(cx, TextKey::StatusTelegramRevoked).to_owned()
+                    }
+                    TelegramSessionState::Disconnected => {
+                        tr(cx, TextKey::StatusTelegramOffline).to_owned()
+                    }
+                    TelegramSessionState::Connected { .. } => format!(
+                        "{}: {}",
+                        tr(cx, TextKey::StatusChannelConnectedPrefix),
+                        ch.title
+                    ),
+                };
+                (
+                    channel_text,
+                    format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexReady)),
+                )
+            }
+            VaultState::Unlocked {
+                channel: None,
+                node_count,
+            } => (
+                tr(cx, TextKey::StatusChannelLocalOnly).to_owned(),
+                format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexReady)),
+            ),
+            _ => {
+                let channel_text = match &self.telegram_session {
+                    TelegramSessionState::Connecting => {
+                        tr(cx, TextKey::StatusTelegramConnecting).to_owned()
+                    }
+                    TelegramSessionState::SessionRevoked => {
+                        tr(cx, TextKey::StatusTelegramRevoked).to_owned()
+                    }
+                    _ => tr(cx, TextKey::StatusChannelDisconnected).to_owned(),
+                };
+                (channel_text, tr(cx, TextKey::StatusIndexPending).to_owned())
+            }
+        };
+
         StatusBar::new()
-            .left(tr(cx, TextKey::StatusChannelDisconnected))
+            .left(channel_status)
             .left(format!(
                 "{}: {bot_count}",
                 tr(cx, TextKey::StatusBotPoolCount)
             ))
-            .left(tr(cx, TextKey::StatusIndexPending))
+            .left(index_status)
             .right(engine_text)
     }
 }
 
 impl Render for NusaDiskShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = if self.onboarding_hold
+            || self.reconnecting_telegram
+            || matches!(self.vault_state, VaultState::NeedsOnboarding)
+        {
+            self.onboarding.clone().into_any_element()
+        } else if matches!(self.vault_state, VaultState::Locked { .. }) {
+            self.unlock.clone().into_any_element()
+        } else {
+            let banner = self.render_session_banner(cx);
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .when_some(banner, |this, el| this.child(el))
+                .child(
+                    v_flex().flex_1().min_h_0().w_full().child(
+                        v_resizable("workspace-vertical-split")
+                            .with_state(&self.vertical_split)
+                            .child(
+                                resizable_panel().size_range(px(240.0)..px(4000.0)).child(
+                                    h_flex()
+                                        .size_full()
+                                        .min_h_0()
+                                        .items_stretch()
+                                        .child(self.render_sidebar(cx))
+                                        .child(self.explorer.clone()),
+                                ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(140.0))
+                                    .size_range(px(72.0)..px(420.0))
+                                    .flex_none()
+                                    .child(self.transfers.clone()),
+                            ),
+                    ),
+                )
+                .into_any_element()
+        };
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_top_bar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .child(self.render_sidebar(cx))
-                    .child(self.explorer.clone()),
-            )
-            .child(self.transfers.clone())
+            .child(v_flex().flex_1().min_h_0().w_full().child(content))
             .child(self.render_status_bar(cx))
     }
 }

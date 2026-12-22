@@ -8,7 +8,7 @@ use gpui_kit::{
     Context, IntoElement, ParentElement as _, Render, Styled as _, Window,
     assets::IconName as LucideIcon,
     component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex},
-    div, px,
+    div,
 };
 use nusadisk_shared::{TextKey, tr};
 
@@ -40,11 +40,8 @@ impl Render for TransferPanel {
         };
 
         v_flex()
-            .w_full()
-            .h(px(124.0))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(cx.theme().border)
+            .size_full()
+            .min_h_0()
             .bg(cx.theme().sidebar)
             .child(
                 h_flex()

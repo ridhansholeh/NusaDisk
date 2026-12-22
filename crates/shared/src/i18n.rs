@@ -109,6 +109,85 @@ pub enum TextKey {
     SettingsWarningNote,
     NotificationPhaseOneTitle,
     NotificationPhaseOneBody,
+    ActionLockVault,
+    ActionCopyRecoveryKey,
+    ActionCopied,
+    ActionUnlockVault,
+    ActionNext,
+    ActionBack,
+    ActionEnterWorkspace,
+    OnboardingTitle,
+    OnboardingSubtitle,
+    OnboardingStepLanguage,
+    OnboardingStepTelegram,
+    OnboardingStepChannel,
+    OnboardingStepSecurity,
+    OnboardingDisclaimerTitle,
+    OnboardingDisclaimerBody,
+    OnboardingTelegramHint,
+    OnboardingApiIdLabel,
+    OnboardingApiHashLabel,
+    OnboardingLoginMethodQr,
+    OnboardingLoginMethodPhone,
+    OnboardingShowQr,
+    OnboardingQrInstructions,
+    OnboardingQrWaiting,
+    OnboardingCancelQr,
+    OnboardingSwitchToPhone,
+    OnboardingPhoneLabel,
+    OnboardingCodeLabel,
+    OnboardingPassword2faLabel,
+    OnboardingSendCode,
+    OnboardingVerifyCode,
+    OnboardingVerify2fa,
+    OnboardingSkipTelegram,
+    OnboardingChannelHint,
+    OnboardingChannelAvatarNote,
+    OnboardingChannelTitleLabel,
+    OnboardingCreateChannel,
+    OnboardingRefreshChannels,
+    OnboardingNoChannelsYet,
+    OnboardingChannelSelected,
+    OnboardingPassphraseLabel,
+    OnboardingPassphraseConfirmLabel,
+    OnboardingPassphraseHint,
+    OnboardingCreateVault,
+    OnboardingRecoveryTitle,
+    OnboardingRecoveryBody,
+    OnboardingRecoveryConfirm,
+    UnlockTitle,
+    UnlockSubtitle,
+    UnlockPassphraseLabel,
+    UnlockRecoveryLabel,
+    UnlockUseRecoveryKey,
+    UnlockUsePassphrase,
+    UnlockChannelLabel,
+    UnlockSessionRevokedNote,
+    BannerSessionRevokedTitle,
+    BannerSessionRevokedBody,
+    BannerSessionOfflineBody,
+    ActionReconnectTelegram,
+    ActionRetryConnect,
+    ReconnectTitle,
+    ReconnectSubtitle,
+    StatusTelegramConnecting,
+    StatusTelegramRevoked,
+    StatusTelegramOffline,
+    ErrorInvalidApiId,
+    ErrorPassphraseTooShort,
+    ErrorPassphraseMismatch,
+    ErrorEmptyField,
+    LoadingStartingQr,
+    LoadingSendingCode,
+    LoadingVerifyingCode,
+    LoadingVerifying2fa,
+    LoadingListingChannels,
+    LoadingCreatingChannel,
+    LoadingCreatingVault,
+    LoadingUnlockingVault,
+    StatusChannelLocalOnly,
+    StatusChannelConnectedPrefix,
+    StatusIndexReady,
 }
 
 impl TextKey {
@@ -162,6 +241,85 @@ impl TextKey {
         Self::SettingsWarningNote,
         Self::NotificationPhaseOneTitle,
         Self::NotificationPhaseOneBody,
+        Self::ActionLockVault,
+        Self::ActionCopyRecoveryKey,
+        Self::ActionCopied,
+        Self::ActionUnlockVault,
+        Self::ActionNext,
+        Self::ActionBack,
+        Self::ActionEnterWorkspace,
+        Self::OnboardingTitle,
+        Self::OnboardingSubtitle,
+        Self::OnboardingStepLanguage,
+        Self::OnboardingStepTelegram,
+        Self::OnboardingStepChannel,
+        Self::OnboardingStepSecurity,
+        Self::OnboardingDisclaimerTitle,
+        Self::OnboardingDisclaimerBody,
+        Self::OnboardingTelegramHint,
+        Self::OnboardingApiIdLabel,
+        Self::OnboardingApiHashLabel,
+        Self::OnboardingLoginMethodQr,
+        Self::OnboardingLoginMethodPhone,
+        Self::OnboardingShowQr,
+        Self::OnboardingQrInstructions,
+        Self::OnboardingQrWaiting,
+        Self::OnboardingCancelQr,
+        Self::OnboardingSwitchToPhone,
+        Self::OnboardingPhoneLabel,
+        Self::OnboardingCodeLabel,
+        Self::OnboardingPassword2faLabel,
+        Self::OnboardingSendCode,
+        Self::OnboardingVerifyCode,
+        Self::OnboardingVerify2fa,
+        Self::OnboardingSkipTelegram,
+        Self::OnboardingChannelHint,
+        Self::OnboardingChannelAvatarNote,
+        Self::OnboardingChannelTitleLabel,
+        Self::OnboardingCreateChannel,
+        Self::OnboardingRefreshChannels,
+        Self::OnboardingNoChannelsYet,
+        Self::OnboardingChannelSelected,
+        Self::OnboardingPassphraseLabel,
+        Self::OnboardingPassphraseConfirmLabel,
+        Self::OnboardingPassphraseHint,
+        Self::OnboardingCreateVault,
+        Self::OnboardingRecoveryTitle,
+        Self::OnboardingRecoveryBody,
+        Self::OnboardingRecoveryConfirm,
+        Self::UnlockTitle,
+        Self::UnlockSubtitle,
+        Self::UnlockPassphraseLabel,
+        Self::UnlockRecoveryLabel,
+        Self::UnlockUseRecoveryKey,
+        Self::UnlockUsePassphrase,
+        Self::UnlockChannelLabel,
+        Self::UnlockSessionRevokedNote,
+        Self::BannerSessionRevokedTitle,
+        Self::BannerSessionRevokedBody,
+        Self::BannerSessionOfflineBody,
+        Self::ActionReconnectTelegram,
+        Self::ActionRetryConnect,
+        Self::ReconnectTitle,
+        Self::ReconnectSubtitle,
+        Self::StatusTelegramConnecting,
+        Self::StatusTelegramRevoked,
+        Self::StatusTelegramOffline,
+        Self::ErrorInvalidApiId,
+        Self::ErrorPassphraseTooShort,
+        Self::ErrorPassphraseMismatch,
+        Self::ErrorEmptyField,
+        Self::LoadingStartingQr,
+        Self::LoadingSendingCode,
+        Self::LoadingVerifyingCode,
+        Self::LoadingVerifying2fa,
+        Self::LoadingListingChannels,
+        Self::LoadingCreatingChannel,
+        Self::LoadingCreatingVault,
+        Self::LoadingUnlockingVault,
+        Self::StatusChannelLocalOnly,
+        Self::StatusChannelConnectedPrefix,
+        Self::StatusIndexReady,
     ];
 }
 
@@ -243,6 +401,111 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::NotificationPhaseOneBody => {
             "Login MTProto, Master Passphrase, dan unggahan terenkripsi akan dihubungkan pada Fase 1."
         }
+        TextKey::ActionLockVault => "Kunci Vault",
+        TextKey::ActionCopyRecoveryKey => "Salin Recovery Key",
+        TextKey::ActionCopied => "Tersalin",
+        TextKey::ActionUnlockVault => "Buka Vault",
+        TextKey::ActionNext => "Lanjut",
+        TextKey::ActionBack => "Kembali",
+        TextKey::ActionEnterWorkspace => "Masuk ke NusaDisk",
+        TextKey::OnboardingTitle => "Siapkan NusaDisk",
+        TextKey::OnboardingSubtitle => {
+            "Konfigurasi awal vault arsip dingin terenkripsi berbasis Telegram."
+        }
+        TextKey::OnboardingStepLanguage => "Bahasa",
+        TextKey::OnboardingStepTelegram => "Telegram",
+        TextKey::OnboardingStepChannel => "Channel",
+        TextKey::OnboardingStepSecurity => "Keamanan",
+        TextKey::OnboardingDisclaimerTitle => "Peringatan Risiko Telegram & Backup 3-2-1",
+        TextKey::OnboardingDisclaimerBody => {
+            "Penggunaan Telegram sebagai arsip berada di area abu-abu terhadap ToS. Jangan gunakan akun Telegram utama, dan selalu simpan salinan cadangan mengikuti prinsip 3-2-1."
+        }
+        TextKey::OnboardingTelegramHint => {
+            "Masukkan kredensial dari my.telegram.org. Sesi MTProto disimpan terenkripsi dengan Windows DPAPI."
+        }
+        TextKey::OnboardingApiIdLabel => "API ID",
+        TextKey::OnboardingApiHashLabel => "API Hash",
+        TextKey::OnboardingLoginMethodQr => "Kode QR",
+        TextKey::OnboardingLoginMethodPhone => "Nomor HP",
+        TextKey::OnboardingShowQr => "Tampilkan Kode QR",
+        TextKey::OnboardingQrInstructions => {
+            "Buka Telegram di HP → Pengaturan → Perangkat → Tautkan Perangkat Desktop, lalu pindai kode QR ini."
+        }
+        TextKey::OnboardingQrWaiting => "Menunggu pemindaian kode QR… (diperbarui otomatis)",
+        TextKey::OnboardingCancelQr => "Batalkan",
+        TextKey::OnboardingSwitchToPhone => "Gunakan Nomor HP",
+        TextKey::OnboardingPhoneLabel => "Nomor HP (format +62…)",
+        TextKey::OnboardingCodeLabel => "Kode OTP Telegram",
+        TextKey::OnboardingPassword2faLabel => "Password 2FA (bila aktif)",
+        TextKey::OnboardingSendCode => "Kirim Kode OTP",
+        TextKey::OnboardingVerifyCode => "Verifikasi Kode",
+        TextKey::OnboardingVerify2fa => "Verifikasi 2FA",
+        TextKey::OnboardingSkipTelegram => "Siapkan Vault Lokal Dulu",
+        TextKey::OnboardingChannelHint => {
+            "Pilih satu Private Channel kosong atau buat channel baru untuk menyimpan seluruh arsip terenkripsi."
+        }
+        TextKey::OnboardingChannelAvatarNote => {
+            "Channel baru otomatis menggunakan ikon NusaDisk sebagai foto profil."
+        }
+        TextKey::OnboardingChannelTitleLabel => "Nama Private Channel Baru",
+        TextKey::OnboardingCreateChannel => "Buat Channel",
+        TextKey::OnboardingRefreshChannels => "Muat Ulang Daftar",
+        TextKey::OnboardingNoChannelsYet => "Belum ada Private Channel yang dimuat.",
+        TextKey::OnboardingChannelSelected => "Channel terpilih",
+        TextKey::OnboardingPassphraseLabel => "Master Passphrase",
+        TextKey::OnboardingPassphraseConfirmLabel => "Konfirmasi Master Passphrase",
+        TextKey::OnboardingPassphraseHint => {
+            "Minimal 8 karakter. Diproses dengan Argon2id (64 MiB) untuk melindungi Root Key."
+        }
+        TextKey::OnboardingCreateVault => "Buat Vault Terenkripsi",
+        TextKey::OnboardingRecoveryTitle => "Simpan Recovery Key Ini Sekali",
+        TextKey::OnboardingRecoveryBody => {
+            "Jika Anda lupa Master Passphrase, hanya Recovery Key ini yang dapat memulihkan arsip Anda. NusaDisk tidak pernah menyimpannya di server mana pun."
+        }
+        TextKey::OnboardingRecoveryConfirm => "Saya sudah menyimpan Recovery Key di tempat aman",
+        TextKey::UnlockTitle => "Buka Kunci NusaDisk",
+        TextKey::UnlockSubtitle => {
+            "Masukkan Master Passphrase atau Recovery Key untuk mengakses vault."
+        }
+        TextKey::UnlockPassphraseLabel => "Master Passphrase",
+        TextKey::UnlockRecoveryLabel => "Recovery Key (Base32)",
+        TextKey::UnlockUseRecoveryKey => "Gunakan Recovery Key",
+        TextKey::UnlockUsePassphrase => "Gunakan Master Passphrase",
+        TextKey::UnlockChannelLabel => "Channel Vault",
+        TextKey::UnlockSessionRevokedNote => {
+            "Sesi Telegram telah diakhiri dari perangkat lain atau belum terhubung. Buka vault untuk login ulang Telegram tanpa kehilangan data."
+        }
+        TextKey::BannerSessionRevokedTitle => "Sesi Telegram terputus atau telah diakhiri",
+        TextKey::BannerSessionRevokedBody => {
+            "Sesi di perangkat ini sudah tidak aktif di Telegram. Hubungkan ulang akun Telegram Anda (QR / Nomor HP) — vault lokal Anda tetap aman."
+        }
+        TextKey::BannerSessionOfflineBody => {
+            "Tidak dapat menghubungi Telegram saat ini. Periksa koneksi internet Anda lalu coba sambung ulang."
+        }
+        TextKey::ActionReconnectTelegram => "Hubungkan Ulang Telegram",
+        TextKey::ActionRetryConnect => "Coba Sambung Ulang",
+        TextKey::ReconnectTitle => "Hubungkan Ulang Telegram",
+        TextKey::ReconnectSubtitle => {
+            "Masuk kembali dengan Kode QR atau Nomor HP. Vault lokal dan Master Passphrase Anda tidak berubah."
+        }
+        TextKey::StatusTelegramConnecting => "Telegram: Menyambung…",
+        TextKey::StatusTelegramRevoked => "Telegram: Sesi berakhir",
+        TextKey::StatusTelegramOffline => "Telegram: Terputus",
+        TextKey::ErrorInvalidApiId => "API ID harus berupa angka positif.",
+        TextKey::ErrorPassphraseTooShort => "Master Passphrase minimal 8 karakter.",
+        TextKey::ErrorPassphraseMismatch => "Konfirmasi Master Passphrase tidak cocok.",
+        TextKey::ErrorEmptyField => "Mohon lengkapi kolom yang diperlukan terlebih dahulu.",
+        TextKey::LoadingStartingQr => "Menghubungi Telegram dan membuat kode QR…",
+        TextKey::LoadingSendingCode => "Menghubungi Telegram dan mengirim kode OTP…",
+        TextKey::LoadingVerifyingCode => "Memverifikasi kode OTP…",
+        TextKey::LoadingVerifying2fa => "Memverifikasi password 2FA…",
+        TextKey::LoadingListingChannels => "Memuat daftar Private Channel…",
+        TextKey::LoadingCreatingChannel => "Membuat Private Channel baru…",
+        TextKey::LoadingCreatingVault => "Menurunkan kunci Argon2id (64 MiB) dan membuat vault…",
+        TextKey::LoadingUnlockingVault => "Membuka kunci vault…",
+        TextKey::StatusChannelLocalOnly => "Channel: Mode lokal",
+        TextKey::StatusChannelConnectedPrefix => "Channel",
+        TextKey::StatusIndexReady => "Indeks: Siap",
     }
 }
 
@@ -309,6 +572,111 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::NotificationPhaseOneBody => {
             "MTProto login, Master Passphrase, and encrypted uploads will be wired in Phase 1."
         }
+        TextKey::ActionLockVault => "Lock Vault",
+        TextKey::ActionCopyRecoveryKey => "Copy Recovery Key",
+        TextKey::ActionCopied => "Copied",
+        TextKey::ActionUnlockVault => "Unlock Vault",
+        TextKey::ActionNext => "Next",
+        TextKey::ActionBack => "Back",
+        TextKey::ActionEnterWorkspace => "Enter NusaDisk",
+        TextKey::OnboardingTitle => "Set Up NusaDisk",
+        TextKey::OnboardingSubtitle => {
+            "Initial setup for your Telegram-backed encrypted cold archive vault."
+        }
+        TextKey::OnboardingStepLanguage => "Language",
+        TextKey::OnboardingStepTelegram => "Telegram",
+        TextKey::OnboardingStepChannel => "Channel",
+        TextKey::OnboardingStepSecurity => "Security",
+        TextKey::OnboardingDisclaimerTitle => "Telegram Risk Notice & 3-2-1 Backup",
+        TextKey::OnboardingDisclaimerBody => {
+            "Using Telegram for cold archive storage is in a ToS grey area. Do not use your primary Telegram account, and always keep backups following the 3-2-1 rule."
+        }
+        TextKey::OnboardingTelegramHint => {
+            "Enter credentials from my.telegram.org. Your MTProto session is encrypted locally with Windows DPAPI."
+        }
+        TextKey::OnboardingApiIdLabel => "API ID",
+        TextKey::OnboardingApiHashLabel => "API Hash",
+        TextKey::OnboardingLoginMethodQr => "QR Code",
+        TextKey::OnboardingLoginMethodPhone => "Phone Number",
+        TextKey::OnboardingShowQr => "Show QR Code",
+        TextKey::OnboardingQrInstructions => {
+            "Open Telegram on your phone → Settings → Devices → Link Desktop Device, then scan this QR code."
+        }
+        TextKey::OnboardingQrWaiting => "Waiting for QR code scan… (auto-refreshing)",
+        TextKey::OnboardingCancelQr => "Cancel",
+        TextKey::OnboardingSwitchToPhone => "Use Phone Number",
+        TextKey::OnboardingPhoneLabel => "Phone Number (e.g. +62…)",
+        TextKey::OnboardingCodeLabel => "Telegram OTP Code",
+        TextKey::OnboardingPassword2faLabel => "2FA Password (if enabled)",
+        TextKey::OnboardingSendCode => "Send OTP Code",
+        TextKey::OnboardingVerifyCode => "Verify Code",
+        TextKey::OnboardingVerify2fa => "Verify 2FA",
+        TextKey::OnboardingSkipTelegram => "Set Up Local Vault First",
+        TextKey::OnboardingChannelHint => {
+            "Select an empty Private Channel or create a new one to store all encrypted archive blobs."
+        }
+        TextKey::OnboardingChannelAvatarNote => {
+            "New channels automatically use the NusaDisk icon as their profile photo."
+        }
+        TextKey::OnboardingChannelTitleLabel => "New Private Channel Title",
+        TextKey::OnboardingCreateChannel => "Create Channel",
+        TextKey::OnboardingRefreshChannels => "Refresh List",
+        TextKey::OnboardingNoChannelsYet => "No Private Channels loaded yet.",
+        TextKey::OnboardingChannelSelected => "Selected channel",
+        TextKey::OnboardingPassphraseLabel => "Master Passphrase",
+        TextKey::OnboardingPassphraseConfirmLabel => "Confirm Master Passphrase",
+        TextKey::OnboardingPassphraseHint => {
+            "At least 8 characters. Derived with Argon2id (64 MiB) to protect your Root Key."
+        }
+        TextKey::OnboardingCreateVault => "Create Encrypted Vault",
+        TextKey::OnboardingRecoveryTitle => "Save This Recovery Key Now",
+        TextKey::OnboardingRecoveryBody => {
+            "If you forget your Master Passphrase, only this Recovery Key can recover your archive. NusaDisk never uploads it anywhere."
+        }
+        TextKey::OnboardingRecoveryConfirm => "I have stored the Recovery Key in a safe place",
+        TextKey::UnlockTitle => "Unlock NusaDisk",
+        TextKey::UnlockSubtitle => {
+            "Enter your Master Passphrase or Recovery Key to open the vault."
+        }
+        TextKey::UnlockPassphraseLabel => "Master Passphrase",
+        TextKey::UnlockRecoveryLabel => "Recovery Key (Base32)",
+        TextKey::UnlockUseRecoveryKey => "Use Recovery Key",
+        TextKey::UnlockUsePassphrase => "Use Master Passphrase",
+        TextKey::UnlockChannelLabel => "Vault Channel",
+        TextKey::UnlockSessionRevokedNote => {
+            "Your Telegram session was terminated on another device or is disconnected. Unlock the vault to reconnect Telegram without losing data."
+        }
+        TextKey::BannerSessionRevokedTitle => "Telegram session disconnected or terminated",
+        TextKey::BannerSessionRevokedBody => {
+            "This device's session is no longer active on Telegram. Reconnect your Telegram account (QR / Phone) — your local vault remains intact."
+        }
+        TextKey::BannerSessionOfflineBody => {
+            "Unable to reach Telegram right now. Check your internet connection and retry."
+        }
+        TextKey::ActionReconnectTelegram => "Reconnect Telegram",
+        TextKey::ActionRetryConnect => "Retry Connection",
+        TextKey::ReconnectTitle => "Reconnect Telegram",
+        TextKey::ReconnectSubtitle => {
+            "Sign in again using QR Code or Phone Number. Your local vault and Master Passphrase remain unchanged."
+        }
+        TextKey::StatusTelegramConnecting => "Telegram: Connecting…",
+        TextKey::StatusTelegramRevoked => "Telegram: Session revoked",
+        TextKey::StatusTelegramOffline => "Telegram: Disconnected",
+        TextKey::ErrorInvalidApiId => "API ID must be a positive integer.",
+        TextKey::ErrorPassphraseTooShort => "Master Passphrase must be at least 8 characters.",
+        TextKey::ErrorPassphraseMismatch => "Master Passphrase confirmation does not match.",
+        TextKey::ErrorEmptyField => "Please fill in the required fields first.",
+        TextKey::LoadingStartingQr => "Connecting to Telegram and generating QR code…",
+        TextKey::LoadingSendingCode => "Connecting to Telegram and sending OTP code…",
+        TextKey::LoadingVerifyingCode => "Verifying OTP code…",
+        TextKey::LoadingVerifying2fa => "Verifying 2FA password…",
+        TextKey::LoadingListingChannels => "Loading Private Channels…",
+        TextKey::LoadingCreatingChannel => "Creating new Private Channel…",
+        TextKey::LoadingCreatingVault => "Deriving Argon2id key (64 MiB) and creating vault…",
+        TextKey::LoadingUnlockingVault => "Unlocking vault…",
+        TextKey::StatusChannelLocalOnly => "Channel: Local mode",
+        TextKey::StatusChannelConnectedPrefix => "Channel",
+        TextKey::StatusIndexReady => "Index: Ready",
     }
 }
 

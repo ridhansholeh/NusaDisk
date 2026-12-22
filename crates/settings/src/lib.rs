@@ -1,9 +1,10 @@
-//! Dialog pengaturan dasar dan informasi sistem untuk NusaDisk.
-//!
-//! Fase 0 menyediakan pengaturan bahasa (`ID` / `EN`), tema Warm Amber/Gold
-//! (Gelap / Terang), status deteksi driver WinFsp, dan informasi lisensi
-//! `MIT OR Apache-2.0`. Onboarding Wizard, Unlock Screen, dan Bot Worker Pool
-//! ditambahkan pada Fase 1–3.
+//! Dialog pengaturan dasar, Onboarding Wizard, dan Unlock Screen untuk NusaDisk.
+
+pub mod onboarding;
+pub mod unlock;
+
+pub use onboarding::OnboardingView;
+pub use unlock::UnlockView;
 
 use gpui_kit::{
     App, IntoElement, ParentElement as _, Styled as _, Window,

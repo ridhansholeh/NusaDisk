@@ -43,7 +43,9 @@ fn main() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(NusaDiskShell::new))
-                .detach_and_log_err(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| NusaDiskShell::new(window, cx))
+            })
+            .detach_and_log_err(cx);
         });
 }
