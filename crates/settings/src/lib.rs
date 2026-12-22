@@ -6,23 +6,34 @@ pub mod unlock;
 pub use onboarding::OnboardingView;
 pub use unlock::UnlockView;
 
+use std::rc::Rc;
+
 use gpui_kit::{
     App, IntoElement, ParentElement as _, Styled as _, Window,
     assets::IconName as LucideIcon,
     component::{
-        ActiveTheme as _, Icon, Selectable as _, Sizable as _, ThemeMode, WindowExt as _,
-        button::Button,
-        dialog::{DialogClose, DialogFooter},
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, ThemeMode,
+        WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        dialog::DialogFooter,
         h_flex, v_flex,
     },
     div,
+    prelude::FluentBuilder as _,
 };
 use nusadisk_shared::{Locale, TextKey, apply_nusadisk_theme, current_locale, set_locale, tr};
 use nusadisk_vfs::is_winfsp_installed;
 
 /// Membuka dialog Pengaturan NusaDisk pada `window` aktif.
-pub fn open_settings_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+pub fn open_settings_dialog(
+    last_snapshot_at: Option<i64>,
+    backup_in_progress: bool,
+    on_backup_now: Rc<dyn Fn()>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let on_backup_now = on_backup_now.clone();
         let locale = current_locale(cx);
         let is_dark = cx.theme().is_dark();
         let winfsp_ready = is_winfsp_installed();
@@ -39,6 +50,15 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App) {
         } else {
             tr(cx, TextKey::DriveStatusDriverMissing)
         };
+        let backup_label = tr(cx, TextKey::SettingsBackupLabel);
+        let backup_status = if backup_in_progress {
+            tr(cx, TextKey::SettingsBackupInProgress).to_owned()
+        } else if let Some(ts) = last_snapshot_at {
+            format!("Unix {ts}")
+        } else {
+            tr(cx, TextKey::SettingsBackupNever).to_owned()
+        };
+        let backup_btn = tr(cx, TextKey::ActionBackupIndexNow);
         let license_label = tr(cx, TextKey::SettingsLicenseLabel);
         let repo_note = tr(cx, TextKey::SettingsRepoNote);
         let warning_note = tr(cx, TextKey::SettingsWarningNote);
@@ -126,6 +146,30 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App) {
                         cx,
                     ))
                     .child(settings_row(
+                        backup_label,
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(backup_status),
+                            )
+                            .child(
+                                Button::new("settings-backup-now")
+                                    .small()
+                                    .primary()
+                                    .loading(backup_in_progress)
+                                    .disabled(backup_in_progress)
+                                    .when(!backup_in_progress, |b| b.cursor_pointer())
+                                    .icon(LucideIcon::CloudUpload)
+                                    .label(backup_btn)
+                                    .on_click(move |_, _, _| (on_backup_now)()),
+                            ),
+                        cx,
+                    ))
+                    .child(settings_row(
                         license_label,
                         div()
                             .text_sm()
@@ -159,7 +203,10 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App) {
             )
             .footer(
                 DialogFooter::new().child(
-                    DialogClose::new().child(Button::new("settings-close").label(close_label)),
+                    Button::new("settings-close")
+                        .cursor_pointer()
+                        .label(close_label)
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
             )
     });

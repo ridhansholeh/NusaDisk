@@ -34,11 +34,15 @@ grammers-client = "0.12"
 grammers-mtsender = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-tl-types = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+mime_guess = "2"
 qrcodegen = "1.8"
 rand = "0.9"
+rfd = "0.15"
 rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1", features = ["v7"] }
 zeroize = { version = "1.9", features = ["derive"] }
+zstd = "0.13"
 
 nusadisk-core = { path = "crates/core" }
 nusadisk-vfs = { path = "crates/vfs" }

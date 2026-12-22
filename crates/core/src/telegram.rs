@@ -165,6 +165,15 @@ pub struct UploadedBlobRef {
     pub cipher_size: u64,
 }
 
+/// Referensi pesan snapshot indeks (`NUSADISK_INDEX_v1`) yang ditemukan di channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotMessageRef {
+    pub channel_id: i64,
+    pub message_id: i64,
+    pub caption: String,
+    pub size_bytes: u64,
+}
+
 /// Error pada lapisan transport Telegram MTProto.
 #[derive(Debug, Error)]
 pub enum TelegramError {
@@ -211,6 +220,26 @@ pub trait BlobTransport: Send + Sync {
         message_id: i64,
         offset: u64,
         limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramError>> + Send + 'a>>;
+
+    fn upload_and_pin_snapshot<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        filename: &'a str,
+        caption: &'a str,
+        ciphertext: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>>;
+
+    fn find_latest_snapshot<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        caption_prefix: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SnapshotMessageRef>, TelegramError>> + Send + 'a>>;
+
+    fn download_full_blob<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_id: i64,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramError>> + Send + 'a>>;
 }
 
@@ -985,6 +1014,108 @@ impl BlobTransport for GrammersTransport {
             Ok(out)
         })
     }
+
+    fn upload_and_pin_snapshot<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        filename: &'a str,
+        caption: &'a str,
+        ciphertext: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut cursor = Cursor::new(ciphertext);
+            let uploaded = self
+                .client
+                .upload_stream(&mut cursor, ciphertext.len(), filename.to_owned())
+                .await?;
+            let peer = channel.to_peer_ref();
+            let sent = self
+                .client
+                .send_message(peer, InputMessage::new().text(caption).document(uploaded))
+                .await
+                .map_err(map_invocation_error)?;
+            if let Err(err) = self.client.pin_message(peer, sent.id()).await {
+                warn!(
+                    ?err,
+                    message_id = sent.id(),
+                    "failed to pin index snapshot message; continuing"
+                );
+            }
+            Ok(UploadedBlobRef {
+                channel_id: channel.channel_id,
+                message_id: i64::from(sent.id()),
+                cipher_size: ciphertext.len() as u64,
+            })
+        })
+    }
+
+    fn find_latest_snapshot<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        caption_prefix: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SnapshotMessageRef>, TelegramError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let peer = channel.to_peer_ref();
+            if let Ok(Some(pinned)) = self.client.get_pinned_message(peer).await
+                && pinned.text().starts_with(caption_prefix)
+                && let Some(Media::Document(doc)) = pinned.media()
+            {
+                return Ok(Some(SnapshotMessageRef {
+                    channel_id: channel.channel_id,
+                    message_id: i64::from(pinned.id()),
+                    caption: pinned.text().to_owned(),
+                    size_bytes: doc.size().unwrap_or(0) as u64,
+                }));
+            }
+
+            let mut iter = self.client.iter_messages(peer).limit(50);
+            while let Some(msg) = iter.next().await.map_err(map_invocation_error)? {
+                if msg.text().starts_with(caption_prefix)
+                    && let Some(Media::Document(doc)) = msg.media()
+                {
+                    return Ok(Some(SnapshotMessageRef {
+                        channel_id: channel.channel_id,
+                        message_id: i64::from(msg.id()),
+                        caption: msg.text().to_owned(),
+                        size_bytes: doc.size().unwrap_or(0) as u64,
+                    }));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    fn download_full_blob<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_id: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            let mut offset = 0u64;
+            loop {
+                let chunk = self
+                    .download_ciphertext_block(
+                        channel,
+                        message_id,
+                        offset,
+                        MTPROTO_MAX_DOWNLOAD_CHUNK,
+                    )
+                    .await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let read = chunk.len();
+                out.extend_from_slice(&chunk);
+                offset += read as u64;
+                if read < MTPROTO_MAX_DOWNLOAD_CHUNK {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 fn map_invocation_error(err: InvocationError) -> TelegramError {
@@ -1009,9 +1140,12 @@ fn map_invocation_error(err: InvocationError) -> TelegramError {
 /// Transport simulasi in-memory untuk pengujian unit & integrasi tanpa jaringan.
 pub struct MockBlobTransport {
     blobs: Mutex<HashMap<(i64, i64), Vec<u8>>>,
+    captions: Mutex<HashMap<(i64, i64), String>>,
+    pinned: Mutex<HashMap<i64, i64>>,
     next_message_id: Mutex<i64>,
     download_calls: Mutex<usize>,
     inject_file_ref_expired_once: Mutex<bool>,
+    inject_flood_wait_once: Mutex<Option<u64>>,
 }
 
 impl Default for MockBlobTransport {
@@ -1024,10 +1158,18 @@ impl MockBlobTransport {
     pub fn new() -> Self {
         Self {
             blobs: Mutex::new(HashMap::new()),
+            captions: Mutex::new(HashMap::new()),
+            pinned: Mutex::new(HashMap::new()),
             next_message_id: Mutex::new(1),
             download_calls: Mutex::new(0),
             inject_file_ref_expired_once: Mutex::new(false),
+            inject_flood_wait_once: Mutex::new(None),
         }
+    }
+
+    /// Menjadwalkan error `FLOOD_WAIT` satu kali pada upload berikutnya.
+    pub fn fail_next_upload_with_flood_wait(&self, seconds: u64) {
+        *self.inject_flood_wait_once.lock().unwrap() = Some(seconds);
     }
 
     /// Menjadwalkan error `FILE_REFERENCE_EXPIRED` satu kali pada unduhan berikutnya.
@@ -1055,6 +1197,9 @@ impl BlobTransport for MockBlobTransport {
     ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>> {
         let payload = ciphertext.to_vec();
         Box::pin(async move {
+            if let Some(secs) = self.inject_flood_wait_once.lock().unwrap().take() {
+                return Err(TelegramError::FloodWait { seconds: secs });
+            }
             let mut next_id = self.next_message_id.lock().unwrap();
             let message_id = *next_id;
             *next_id += 1;
@@ -1094,6 +1239,95 @@ impl BlobTransport for MockBlobTransport {
             drop(injected);
 
             self.read_mock_slice(channel.channel_id, message_id, offset, limit)
+        })
+    }
+
+    fn upload_and_pin_snapshot<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        _filename: &'a str,
+        caption: &'a str,
+        ciphertext: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>> {
+        let payload = ciphertext.to_vec();
+        let caption = caption.to_owned();
+        Box::pin(async move {
+            let mut next_id = self.next_message_id.lock().unwrap();
+            let message_id = *next_id;
+            *next_id += 1;
+            let len = payload.len() as u64;
+            self.blobs
+                .lock()
+                .unwrap()
+                .insert((channel.channel_id, message_id), payload);
+            self.captions
+                .lock()
+                .unwrap()
+                .insert((channel.channel_id, message_id), caption);
+            self.pinned
+                .lock()
+                .unwrap()
+                .insert(channel.channel_id, message_id);
+            Ok(UploadedBlobRef {
+                channel_id: channel.channel_id,
+                message_id,
+                cipher_size: len,
+            })
+        })
+    }
+
+    fn find_latest_snapshot<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        caption_prefix: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SnapshotMessageRef>, TelegramError>> + Send + 'a>>
+    {
+        let prefix = caption_prefix.to_owned();
+        Box::pin(async move {
+            let pinned_id = self
+                .pinned
+                .lock()
+                .unwrap()
+                .get(&channel.channel_id)
+                .copied();
+            if let Some(msg_id) = pinned_id
+                && let Some(cap) = self
+                    .captions
+                    .lock()
+                    .unwrap()
+                    .get(&(channel.channel_id, msg_id))
+                    .cloned()
+                && cap.starts_with(&prefix)
+            {
+                let size_bytes = self
+                    .blobs
+                    .lock()
+                    .unwrap()
+                    .get(&(channel.channel_id, msg_id))
+                    .map_or(0, |b| b.len() as u64);
+                return Ok(Some(SnapshotMessageRef {
+                    channel_id: channel.channel_id,
+                    message_id: msg_id,
+                    caption: cap,
+                    size_bytes,
+                }));
+            }
+            Ok(None)
+        })
+    }
+
+    fn download_full_blob<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_id: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(&(channel.channel_id, message_id))
+                .cloned()
+                .ok_or(TelegramError::ChannelNotFound)
         })
     }
 }

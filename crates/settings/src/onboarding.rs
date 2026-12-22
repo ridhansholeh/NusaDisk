@@ -64,6 +64,7 @@ enum PendingAction {
     ListingChannels,
     CreatingChannel,
     CreatingVault,
+    RestoringVault,
 }
 
 impl PendingAction {
@@ -76,6 +77,7 @@ impl PendingAction {
             Self::ListingChannels => TextKey::LoadingListingChannels,
             Self::CreatingChannel => TextKey::LoadingCreatingChannel,
             Self::CreatingVault => TextKey::LoadingCreatingVault,
+            Self::RestoringVault => TextKey::LoadingRestoringVault,
         }
     }
 }
@@ -117,6 +119,9 @@ pub struct OnboardingView {
     password_hint: Option<String>,
     channels: Vec<TelegramChannelInfo>,
     selected_channel: Option<TelegramChannelInfo>,
+    found_snapshot: Option<(i64, i64, String)>,
+    show_restore_form: bool,
+    restore_use_recovery_key: bool,
     recovery_key: Option<String>,
     recovery_saved: bool,
     recovery_copied: bool,
@@ -130,6 +135,7 @@ pub struct OnboardingView {
     channel_title_input: Entity<InputState>,
     passphrase_input: Entity<InputState>,
     passphrase_confirm_input: Entity<InputState>,
+    restore_credential_input: Entity<InputState>,
 
     send_command: CommandSink,
     on_complete: CompleteCallback,
@@ -158,6 +164,7 @@ impl OnboardingView {
         });
         let passphrase_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let passphrase_confirm_input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let restore_credential_input = cx.new(|cx| InputState::new(window, cx).masked(true));
 
         Self {
             step: 0,
@@ -171,6 +178,9 @@ impl OnboardingView {
             password_hint: None,
             channels: Vec::new(),
             selected_channel: None,
+            found_snapshot: None,
+            show_restore_form: false,
+            restore_use_recovery_key: false,
             recovery_key: None,
             recovery_saved: false,
             recovery_copied: false,
@@ -183,6 +193,7 @@ impl OnboardingView {
             channel_title_input,
             passphrase_input,
             passphrase_confirm_input,
+            restore_credential_input,
             send_command,
             on_complete,
         }
@@ -285,6 +296,62 @@ impl OnboardingView {
         self.recovery_saved = false;
         self.recovery_copied = false;
         self.step = 3;
+        cx.notify();
+    }
+
+    pub fn on_channel_snapshot_found(
+        &mut self,
+        channel_id: i64,
+        message_id: i64,
+        caption: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .selected_channel
+            .as_ref()
+            .is_some_and(|ch| ch.channel_id == channel_id)
+        {
+            self.found_snapshot = Some((channel_id, message_id, caption));
+            cx.notify();
+        }
+    }
+
+    pub fn on_snapshot_restored(&mut self, cx: &mut Context<Self>) {
+        self.pending_action = None;
+        self.found_snapshot = None;
+        self.show_restore_form = false;
+        self.reconnect_mode = false;
+        cx.notify();
+    }
+
+    fn submit_restore(&mut self, cx: &mut Context<Self>) {
+        if self.pending_action.is_some() {
+            return;
+        }
+        let (Some(channel), Some((_, message_id, _))) =
+            (self.selected_channel.clone(), self.found_snapshot.as_ref())
+        else {
+            return;
+        };
+        let cred = self.restore_credential_input.read(cx).value().to_string();
+        if cred.trim().is_empty() {
+            self.error_message = Some(tr(cx, TextKey::ErrorEmptyField).to_owned());
+            cx.notify();
+            return;
+        }
+        self.error_message = None;
+        self.pending_action = Some(PendingAction::RestoringVault);
+        let (passphrase, recovery_key) = if self.restore_use_recovery_key {
+            (None, Some(cred))
+        } else {
+            (Some(cred), None)
+        };
+        (self.send_command)(EngineCommand::RestoreFromSnapshot {
+            channel,
+            message_id: *message_id,
+            passphrase,
+            recovery_key,
+        });
         cx.notify();
     }
 
@@ -782,7 +849,12 @@ impl OnboardingView {
                         .label(ch.title.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_channel = Some(ch_clone.clone());
+                            this.found_snapshot = None;
+                            this.show_restore_form = false;
                             (this.send_command)(EngineCommand::TelegramSelectChannel {
+                                channel: ch_clone.clone(),
+                            });
+                            (this.send_command)(EngineCommand::CheckChannelSnapshot {
                                 channel: ch_clone.clone(),
                             });
                             cx.notify();
@@ -823,6 +895,86 @@ impl OnboardingView {
                     .child(tr(cx, TextKey::OnboardingChannelAvatarNote)),
             )
             .child(list)
+            .when_some(self.found_snapshot.as_ref(), |this, (_, _, _caption)| {
+                let restore_label = if self.restore_use_recovery_key {
+                    tr(cx, TextKey::UnlockRecoveryLabel)
+                } else {
+                    tr(cx, TextKey::UnlockPassphraseLabel)
+                };
+                let toggle_label = if self.restore_use_recovery_key {
+                    tr(cx, TextKey::UnlockUsePassphrase)
+                } else {
+                    tr(cx, TextKey::UnlockUseRecoveryKey)
+                };
+                this.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().muted)
+                        .child(
+                            Alert::info(
+                                "onboard-snapshot-found",
+                                tr(cx, TextKey::OnboardingSnapshotFoundBody),
+                            )
+                            .title(tr(cx, TextKey::OnboardingSnapshotFoundTitle)),
+                        )
+                        .when(!self.show_restore_form, |box_el| {
+                            box_el.child(
+                                h_flex().justify_end().child(
+                                    Button::new("onboard-open-restore")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label(tr(cx, TextKey::OnboardingRestoreVault))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_restore_form = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        })
+                        .when(self.show_restore_form, |box_el| {
+                            box_el
+                                .child(field_row(
+                                    restore_label,
+                                    Input::new(&self.restore_credential_input).mask_toggle(),
+                                    cx,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child(
+                                            Button::new("onboard-restore-toggle")
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(busy)
+                                                .label(toggle_label)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.restore_use_recovery_key =
+                                                        !this.restore_use_recovery_key;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("onboard-restore-submit")
+                                                .small()
+                                                .primary()
+                                                .loading(
+                                                    self.pending_action
+                                                        == Some(PendingAction::RestoringVault),
+                                                )
+                                                .label(tr(cx, TextKey::OnboardingRestoreSubmit))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit_restore(cx)
+                                                })),
+                                        ),
+                                )
+                        }),
+                )
+            })
             .child(
                 h_flex()
                     .justify_between()

@@ -8,9 +8,13 @@
 
 pub mod crypto;
 pub mod db;
+pub mod packfile;
+pub mod recovery;
 pub mod security;
 pub mod storage;
 pub mod telegram;
+pub mod thumbnail;
+pub mod transfer;
 pub mod vault;
 
 use std::fmt;
@@ -25,11 +29,25 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{KdfParams, RootKey};
-use crate::db::{NodeRecord, TransferDirection, VaultDb};
-use crate::storage::{DEFAULT_MAX_BLOB_PLAIN_SIZE, download_file_decrypted, upload_file_encrypted};
+use crate::db::{NodeRecord, TransferDirection, TransferStatus, VaultDb};
+use crate::packfile::{
+    DEFAULT_PACKFILE_TARGET_BYTES, PACKFILE_FILE_THRESHOLD_BYTES, PackfileInput,
+    upload_packfile_batch,
+};
+use crate::recovery::{
+    INDEX_SNAPSHOT_CAPTION_PREFIX, backup_index_snapshot, load_last_snapshot_meta,
+    restore_index_snapshot_to_path,
+};
+use crate::storage::{
+    DEFAULT_MAX_BLOB_PLAIN_SIZE, StorageError, download_file_decrypted, upload_file_encrypted,
+};
 use crate::telegram::{
-    AuthChallenge, GrammersTransport, QrPollOutcome, TelegramChannelInfo, TelegramError,
-    TelegramSessionState, clear_session_file,
+    AuthChallenge, BlobTransport, GrammersTransport, QrPollOutcome, TelegramChannelInfo,
+    TelegramError, TelegramSessionState, clear_session_file,
+};
+use crate::thumbnail::decrypt_thumbnail;
+use crate::transfer::{
+    TransferControl, TransferJobView, expand_upload_paths, new_download_job, new_upload_job,
 };
 use crate::vault::{
     VaultState, default_data_dir, initialize_new_vault, load_channel_info, load_telegram_api_id,
@@ -85,6 +103,49 @@ pub enum EngineCommand {
     LockVault,
     /// Ambil daftar node aktif di bawah `parent_id`.
     ListNodes { parent_id: Option<String> },
+    /// Ambil snapshot Explorer terfilter (kategori + pencarian + breadcrumbs).
+    ListNodesFiltered {
+        parent_id: Option<String>,
+        category: Option<String>,
+        search: Option<String>,
+    },
+    /// Buat folder virtual baru di bawah `parent_id`.
+    CreateFolder {
+        parent_id: Option<String>,
+        name: String,
+    },
+    /// Ganti nama file/folder virtual.
+    RenameNode { node_id: String, new_name: String },
+    /// Soft-delete node ke sampah.
+    DeleteNode { node_id: String },
+    /// Dekripsi dan kirim thumbnail WebP lokal untuk sekumpulan `node_ids`.
+    LoadThumbnails { node_ids: Vec<String> },
+    /// Masukkan sekumpulan file/folder lokal ke antrean upload terenkripsi.
+    EnqueueUploads {
+        paths: Vec<PathBuf>,
+        parent_id: Option<String>,
+    },
+    /// Masukkan 1 file vault ke antrean download & verifikasi BLAKE3.
+    EnqueueDownload { node_id: String, dest_path: PathBuf },
+    /// Jeda job transfer aktif.
+    PauseTransfer { job_id: String },
+    /// Lanjutkan job transfer yang dijeda.
+    ResumeTransfer { job_id: String },
+    /// Batalkan job transfer.
+    CancelTransfer { job_id: String },
+    /// Hapus riwayat job transfer yang sudah selesai/dibatalkan/gagal.
+    ClearFinishedTransfers,
+    /// Cadangkan snapshot indeks SQLite terenkripsi (`NUSADISK_INDEX_v1`) sekarang.
+    BackupIndexNow,
+    /// Periksa apakah channel Telegram memiliki snapshot indeks `NUSADISK_INDEX_v1`.
+    CheckChannelSnapshot { channel: TelegramChannelInfo },
+    /// Pulihkan database SQLite vault dari snapshot indeks ter-pin di channel.
+    RestoreFromSnapshot {
+        channel: TelegramChannelInfo,
+        message_id: i64,
+        passphrase: Option<String>,
+        recovery_key: Option<String>,
+    },
     /// Unggah dan enkripsi satu file lokal ke Private Channel aktif.
     UploadFile {
         local_path: PathBuf,
@@ -148,6 +209,73 @@ impl fmt::Debug for EngineCommand {
             Self::ListNodes { parent_id } => f
                 .debug_struct("ListNodes")
                 .field("parent_id", parent_id)
+                .finish(),
+            Self::ListNodesFiltered {
+                parent_id,
+                category,
+                search,
+            } => f
+                .debug_struct("ListNodesFiltered")
+                .field("parent_id", parent_id)
+                .field("category", category)
+                .field("search", search)
+                .finish(),
+            Self::CreateFolder { parent_id, name } => f
+                .debug_struct("CreateFolder")
+                .field("parent_id", parent_id)
+                .field("name", name)
+                .finish(),
+            Self::RenameNode { node_id, new_name } => f
+                .debug_struct("RenameNode")
+                .field("node_id", node_id)
+                .field("new_name", new_name)
+                .finish(),
+            Self::DeleteNode { node_id } => f
+                .debug_struct("DeleteNode")
+                .field("node_id", node_id)
+                .finish(),
+            Self::LoadThumbnails { node_ids } => f
+                .debug_struct("LoadThumbnails")
+                .field("count", &node_ids.len())
+                .finish(),
+            Self::EnqueueUploads { paths, parent_id } => f
+                .debug_struct("EnqueueUploads")
+                .field("count", &paths.len())
+                .field("parent_id", parent_id)
+                .finish(),
+            Self::EnqueueDownload { node_id, dest_path } => f
+                .debug_struct("EnqueueDownload")
+                .field("node_id", node_id)
+                .field("dest_path", dest_path)
+                .finish(),
+            Self::PauseTransfer { job_id } => f
+                .debug_struct("PauseTransfer")
+                .field("job_id", job_id)
+                .finish(),
+            Self::ResumeTransfer { job_id } => f
+                .debug_struct("ResumeTransfer")
+                .field("job_id", job_id)
+                .finish(),
+            Self::CancelTransfer { job_id } => f
+                .debug_struct("CancelTransfer")
+                .field("job_id", job_id)
+                .finish(),
+            Self::ClearFinishedTransfers => f.write_str("ClearFinishedTransfers"),
+            Self::BackupIndexNow => f.write_str("BackupIndexNow"),
+            Self::CheckChannelSnapshot { channel } => f
+                .debug_struct("CheckChannelSnapshot")
+                .field("channel_id", &channel.channel_id)
+                .finish(),
+            Self::RestoreFromSnapshot {
+                channel,
+                message_id,
+                ..
+            } => f
+                .debug_struct("RestoreFromSnapshot")
+                .field("channel_id", &channel.channel_id)
+                .field("message_id", message_id)
+                .field("passphrase", &"[REDACTED]")
+                .field("recovery_key", &"[REDACTED]")
                 .finish(),
             Self::UploadFile {
                 local_path,
@@ -216,6 +344,33 @@ pub enum EngineEvent {
         parent_id: Option<String>,
         nodes: Vec<NodeRecord>,
     },
+    /// Snapshot Explorer lengkap (breadcrumb + node terfilter + total node aktif).
+    ExplorerSnapshot {
+        parent_id: Option<String>,
+        breadcrumbs: Vec<NodeRecord>,
+        nodes: Vec<NodeRecord>,
+        total_active_nodes: usize,
+    },
+    /// Thumbnail WebP terdekripsi yang siap ditampilkan di Galeri.
+    ThumbnailsLoaded {
+        items: Vec<(String, u32, u32, Vec<u8>)>,
+    },
+    /// Pembaruan daftar job antrean transfer.
+    TransferQueueUpdated { jobs: Vec<TransferJobView> },
+    /// Pembaruan status backup snapshot indeks (`NUSADISK_INDEX_v1`).
+    IndexBackupUpdated {
+        last_snapshot_at: Option<i64>,
+        message_id: Option<i64>,
+        in_progress: bool,
+    },
+    /// Ditemukan snapshot indeks ter-pin di channel saat onboarding/pemulihan.
+    ChannelSnapshotFound {
+        channel_id: i64,
+        message_id: i64,
+        caption: String,
+    },
+    /// Pemulihan vault dari snapshot indeks berhasil.
+    SnapshotRestored { node_count: usize },
     /// Transfer file tunggal selesai (beserta hash BLAKE3 hex).
     TransferFinished {
         direction: TransferDirection,
@@ -259,6 +414,49 @@ impl fmt::Debug for EngineEvent {
                 .debug_struct("NodesListed")
                 .field("parent_id", parent_id)
                 .field("count", &nodes.len())
+                .finish(),
+            Self::ExplorerSnapshot {
+                parent_id,
+                breadcrumbs,
+                nodes,
+                total_active_nodes,
+            } => f
+                .debug_struct("ExplorerSnapshot")
+                .field("parent_id", parent_id)
+                .field("breadcrumbs", &breadcrumbs.len())
+                .field("nodes", &nodes.len())
+                .field("total_active_nodes", total_active_nodes)
+                .finish(),
+            Self::ThumbnailsLoaded { items } => f
+                .debug_struct("ThumbnailsLoaded")
+                .field("count", &items.len())
+                .finish(),
+            Self::TransferQueueUpdated { jobs } => f
+                .debug_struct("TransferQueueUpdated")
+                .field("count", &jobs.len())
+                .finish(),
+            Self::IndexBackupUpdated {
+                last_snapshot_at,
+                message_id,
+                in_progress,
+            } => f
+                .debug_struct("IndexBackupUpdated")
+                .field("last_snapshot_at", last_snapshot_at)
+                .field("message_id", message_id)
+                .field("in_progress", in_progress)
+                .finish(),
+            Self::ChannelSnapshotFound {
+                channel_id,
+                message_id,
+                ..
+            } => f
+                .debug_struct("ChannelSnapshotFound")
+                .field("channel_id", channel_id)
+                .field("message_id", message_id)
+                .finish(),
+            Self::SnapshotRestored { node_count } => f
+                .debug_struct("SnapshotRestored")
+                .field("node_count", node_count)
                 .finish(),
             Self::TransferFinished {
                 direction,
@@ -321,6 +519,7 @@ impl EngineHandle {
 
         let worker_thread = thread::Builder::new()
             .name("nusadisk-core-rt".to_string())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -395,10 +594,21 @@ enum InternalEvent {
         api_id: i32,
         user_display: String,
     },
+    TransferWorkerFinished {
+        uploaded_any: bool,
+    },
+    BackupFinished {
+        result: Result<(i64, i64), String>,
+    },
+    RestoreFinished {
+        channel: TelegramChannelInfo,
+        result: Result<(RootKey, usize), String>,
+    },
 }
 
 struct EngineContext {
     db: Option<VaultDb>,
+    db_path: PathBuf,
     session_path: PathBuf,
     kdf_params: KdfParams,
     root_key: Option<RootKey>,
@@ -410,6 +620,11 @@ struct EngineContext {
     qr_poll_task: Option<tokio::task::JoinHandle<()>>,
     reconnect_gen: u64,
     reconnect_task: Option<tokio::task::JoinHandle<()>>,
+    transfer_control: TransferControl,
+    transfer_task: Option<tokio::task::JoinHandle<()>>,
+    backup_in_progress: bool,
+    backup_pending: bool,
+    last_filter: (Option<String>, Option<String>, Option<String>),
     status: EngineStatus,
 }
 
@@ -424,6 +639,178 @@ impl EngineContext {
         self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
         if let Some(handle) = self.reconnect_task.take() {
             handle.abort();
+        }
+    }
+
+    fn cancel_transfer_worker(&mut self) {
+        if let Some(handle) = self.transfer_task.take() {
+            handle.abort();
+        }
+    }
+
+    async fn emit_explorer_snapshot(
+        &self,
+        parent_id: Option<String>,
+        category: Option<String>,
+        search: Option<String>,
+        event_tx: &Sender<EngineEvent>,
+    ) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let breadcrumbs = parent_id
+            .as_deref()
+            .and_then(|pid| db.list_ancestors(pid).ok())
+            .unwrap_or_default();
+        let nodes = match db.list_nodes_filtered(
+            parent_id.as_deref(),
+            category.as_deref(),
+            search.as_deref(),
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = emit(
+                    event_tx,
+                    EngineEvent::VaultError {
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+        };
+        let total_active_nodes = db.count_active_nodes().unwrap_or(0);
+        let _ = emit(
+            event_tx,
+            EngineEvent::ExplorerSnapshot {
+                parent_id,
+                breadcrumbs,
+                nodes,
+                total_active_nodes,
+            },
+        )
+        .await;
+    }
+
+    async fn emit_transfer_queue(&self, event_tx: &Sender<EngineEvent>) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if let Ok(records) = db.list_transfer_jobs(100) {
+            let jobs = records.iter().map(TransferJobView::from).collect();
+            let _ = emit(event_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
+        }
+    }
+
+    async fn spawn_backup_if_ready(
+        &mut self,
+        internal_tx: &Sender<InternalEvent>,
+        event_tx: &Sender<EngineEvent>,
+    ) {
+        if self.backup_in_progress {
+            self.backup_pending = true;
+            return;
+        }
+        let (Some(root_key), Some(channel), Some(transport)) = (
+            self.root_key.as_ref(),
+            self.channel.clone(),
+            self.transport.clone(),
+        ) else {
+            return;
+        };
+        self.backup_pending = false;
+        let key_bytes = *root_key.as_bytes();
+        let db_path = self.db_path.clone();
+        self.backup_in_progress = true;
+        let (last_at, last_msg) = self
+            .db
+            .as_ref()
+            .map(load_last_snapshot_meta)
+            .unwrap_or((None, None));
+        let _ = emit(
+            event_tx,
+            EngineEvent::IndexBackupUpdated {
+                last_snapshot_at: last_at,
+                message_id: last_msg,
+                in_progress: true,
+            },
+        )
+        .await;
+        let tx = internal_tx.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("nusadisk-backup".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let rk = RootKey::from_bytes(key_bytes);
+                let result = rt_handle.block_on(async move {
+                    match VaultDb::open(&db_path) {
+                        Ok(db) => backup_index_snapshot(
+                            &db,
+                            transport.as_ref(),
+                            &rk,
+                            &channel,
+                            unix_now(),
+                        )
+                        .await
+                        .map(|out| (out.created_at, out.message_id))
+                        .map_err(|e| e.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    }
+                });
+                let _ = tx.send_blocking(InternalEvent::BackupFinished { result });
+            })
+            .ok();
+    }
+
+    async fn start_transfer_worker_if_idle(
+        &mut self,
+        internal_tx: &Sender<InternalEvent>,
+        event_tx: &Sender<EngineEvent>,
+    ) {
+        if self
+            .transfer_task
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+        {
+            return;
+        }
+        let (Some(root_key), Some(channel), Some(transport)) = (
+            self.root_key.as_ref(),
+            self.channel.clone(),
+            self.transport.clone(),
+        ) else {
+            return;
+        };
+        let key_bytes = *root_key.as_bytes();
+        let db_path = self.db_path.clone();
+        let control = self.transfer_control.clone();
+        let worker_event_tx = event_tx.clone();
+        let worker_internal_tx = internal_tx.clone();
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("nusadisk-transfer".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let rk = RootKey::from_bytes(key_bytes);
+                let uploaded_any = rt_handle.block_on(run_transfer_worker(
+                    db_path,
+                    rk,
+                    channel,
+                    transport,
+                    control,
+                    worker_event_tx,
+                ));
+                let _ = worker_internal_tx
+                    .send_blocking(InternalEvent::TransferWorkerFinished { uploaded_any });
+                let _ = done_tx.send(());
+            });
+        if spawned.is_ok() {
+            self.transfer_task = Some(tokio::spawn(async move {
+                let _ = done_rx.await;
+            }));
         }
     }
 
@@ -629,8 +1016,16 @@ async fn run_engine_loop(
         .as_ref()
         .and_then(|d| load_telegram_api_id(d).ok().flatten());
     let (internal_tx, internal_rx) = unbounded::<InternalEvent>();
+    if let Some(ref d) = db {
+        let _ = d.reset_interrupted_jobs_to_queued(unix_now());
+    }
+    let (last_snap_at, last_snap_msg) = db
+        .as_ref()
+        .map(load_last_snapshot_meta)
+        .unwrap_or((None, None));
     let mut ctx = EngineContext {
         db,
+        db_path,
         session_path,
         kdf_params,
         root_key: None,
@@ -642,6 +1037,11 @@ async fn run_engine_loop(
         qr_poll_task: None,
         reconnect_gen: 0,
         reconnect_task: None,
+        transfer_control: TransferControl::new(),
+        transfer_task: None,
+        backup_in_progress: false,
+        backup_pending: false,
+        last_filter: (None, Some("all".to_owned()), None),
         status: EngineStatus::default(),
     };
 
@@ -653,6 +1053,18 @@ async fn run_engine_loop(
         EngineEvent::VaultStateChanged(initial_vault_state.clone()),
     )
     .await;
+    if last_snap_at.is_some() || last_snap_msg.is_some() {
+        let _ = emit(
+            &event_tx,
+            EngineEvent::IndexBackupUpdated {
+                last_snapshot_at: last_snap_at,
+                message_id: last_snap_msg,
+                in_progress: false,
+            },
+        )
+        .await;
+    }
+    ctx.emit_transfer_queue(&event_tx).await;
 
     if matches!(initial_vault_state, VaultState::Locked { .. }) {
         ctx.spawn_session_check(&internal_tx, &event_tx).await;
@@ -700,6 +1112,86 @@ async fn run_engine_loop(
                             ctx.mark_authorized(Some(api_id), user_display, &event_tx)
                                 .await;
                         }
+                        InternalEvent::TransferWorkerFinished { uploaded_any } => {
+                            ctx.transfer_task = None;
+                            ctx.emit_transfer_queue(&event_tx).await;
+                            let (p, c, s) = ctx.last_filter.clone();
+                            ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                            if uploaded_any {
+                                ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                            }
+                        }
+                        InternalEvent::BackupFinished { result } => {
+                            ctx.backup_in_progress = false;
+                            match result {
+                                Ok((at, msg_id)) => {
+                                    ctx.status.index_synced = true;
+                                    let _ = emit(
+                                        &event_tx,
+                                        EngineEvent::IndexBackupUpdated {
+                                            last_snapshot_at: Some(at),
+                                            message_id: Some(msg_id),
+                                            in_progress: false,
+                                        },
+                                    )
+                                    .await;
+                                    let _ =
+                                        emit(&event_tx, EngineEvent::Status(ctx.status.clone()))
+                                            .await;
+                                }
+                                Err(message) => {
+                                    warn!(?message, "index backup snapshot failed");
+                                    let (last_at, last_msg) = ctx
+                                        .db
+                                        .as_ref()
+                                        .map(load_last_snapshot_meta)
+                                        .unwrap_or((None, None));
+                                    let _ = emit(
+                                        &event_tx,
+                                        EngineEvent::IndexBackupUpdated {
+                                            last_snapshot_at: last_at,
+                                            message_id: last_msg,
+                                            in_progress: false,
+                                        },
+                                    )
+                                    .await;
+                                    let _ =
+                                        emit(&event_tx, EngineEvent::VaultError { message }).await;
+                                }
+                            }
+                            if ctx.backup_pending {
+                                ctx.backup_pending = false;
+                                ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                            }
+                        }
+                        InternalEvent::RestoreFinished { channel, result } => match result {
+                            Ok((root_key, node_count)) => {
+                                if let Ok(reopened) = VaultDb::open(&ctx.db_path) {
+                                    let _ = save_channel_info(&reopened, &channel);
+                                    if let Some(id) = ctx.api_id {
+                                        let _ = save_telegram_api_id(&reopened, id);
+                                    }
+                                    ctx.db = Some(reopened);
+                                }
+                                ctx.root_key = Some(root_key);
+                                ctx.channel = Some(channel);
+                                ctx.status.channel_connected = ctx.transport.is_some();
+                                ctx.status.index_synced = true;
+                                let _ =
+                                    emit(&event_tx, EngineEvent::SnapshotRestored { node_count })
+                                        .await;
+                                let _ = emit(
+                                    &event_tx,
+                                    EngineEvent::VaultStateChanged(ctx.current_vault_state()),
+                                )
+                                .await;
+                                let _ =
+                                    emit(&event_tx, EngineEvent::Status(ctx.status.clone())).await;
+                            }
+                            Err(message) => {
+                                let _ = emit(&event_tx, EngineEvent::VaultError { message }).await;
+                            }
+                        },
                     }
                 }
                 continue;
@@ -1147,6 +1639,7 @@ async fn run_engine_loop(
                 }
             }
             EngineCommand::LockVault => {
+                ctx.cancel_transfer_worker();
                 ctx.root_key = None;
                 let _ = emit(
                     &event_tx,
@@ -1173,6 +1666,300 @@ async fn run_engine_loop(
                         .await;
                     }
                 }
+            }
+            EngineCommand::ListNodesFiltered {
+                parent_id,
+                category,
+                search,
+            } => {
+                ctx.last_filter = (parent_id.clone(), category.clone(), search.clone());
+                ctx.emit_explorer_snapshot(parent_id, category, search, &event_tx)
+                    .await;
+            }
+            EngineCommand::CreateFolder { parent_id, name } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match db.create_folder(parent_id.as_deref(), trimmed, unix_now()) {
+                    Ok(_) => {
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::RenameNode { node_id, new_name } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                match db.rename_node(&node_id, &new_name, unix_now()) {
+                    Ok(_) => {
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::DeleteNode { node_id } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                match db.soft_delete_node(&node_id, unix_now()) {
+                    Ok(()) => {
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::LoadThumbnails { node_ids } => {
+                let (Some(db), Some(root_key)) = (ctx.db.as_ref(), ctx.root_key.as_ref()) else {
+                    continue;
+                };
+                if let Ok(records) = db.list_thumbnails_for_nodes(&node_ids) {
+                    let mut items = Vec::with_capacity(records.len());
+                    for rec in records {
+                        if let Ok(webp) =
+                            decrypt_thumbnail(root_key, &rec.node_id, &rec.encrypted_webp)
+                        {
+                            items.push((rec.node_id, rec.width, rec.height, webp));
+                        }
+                    }
+                    if !items.is_empty() {
+                        let _ = emit(&event_tx, EngineEvent::ThumbnailsLoaded { items }).await;
+                    }
+                }
+            }
+            EngineCommand::EnqueueUploads { paths, parent_id } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                if ctx.root_key.is_none() || ctx.channel.is_none() || ctx.transport.is_none() {
+                    let _ = emit(
+                        &event_tx,
+                        EngineEvent::VaultError {
+                            message: "vault must be unlocked and connected to Telegram".to_owned(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let now = unix_now();
+                match expand_upload_paths(db, &paths, parent_id.as_deref(), now) {
+                    Ok(items) => {
+                        for item in &items {
+                            let job = new_upload_job(item, now);
+                            let _ = db.insert_transfer_job(&job);
+                        }
+                        ctx.emit_transfer_queue(&event_tx).await;
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::EnqueueDownload { node_id, dest_path } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                if ctx.root_key.is_none() || ctx.channel.is_none() || ctx.transport.is_none() {
+                    let _ = emit(
+                        &event_tx,
+                        EngineEvent::VaultError {
+                            message: "vault must be unlocked and connected to Telegram".to_owned(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let size_bytes = db
+                    .get_node(&node_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |n| n.size_bytes);
+                let job = new_download_job(&node_id, &dest_path, size_bytes, unix_now());
+                if let Err(err) = db.insert_transfer_job(&job) {
+                    let _ = emit(
+                        &event_tx,
+                        EngineEvent::VaultError {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+                ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
+                    .await;
+            }
+            EngineCommand::PauseTransfer { job_id } => {
+                ctx.transfer_control.pause(&job_id);
+                if let Some(db) = ctx.db.as_ref()
+                    && let Ok(Some(job)) = db.get_transfer_job(&job_id)
+                    && matches!(
+                        job.status,
+                        TransferStatus::Queued
+                            | TransferStatus::Running
+                            | TransferStatus::WaitingFlood
+                    )
+                {
+                    let _ = db.update_transfer_job(
+                        &job_id,
+                        TransferStatus::Paused,
+                        job.bytes_done,
+                        job.bytes_total,
+                        job.resume_state.as_deref(),
+                        None,
+                        unix_now(),
+                    );
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+            }
+            EngineCommand::ResumeTransfer { job_id } => {
+                ctx.transfer_control.resume(&job_id);
+                if let Some(db) = ctx.db.as_ref()
+                    && let Ok(Some(job)) = db.get_transfer_job(&job_id)
+                    && matches!(job.status, TransferStatus::Paused | TransferStatus::Failed)
+                {
+                    let _ = db.update_transfer_job(
+                        &job_id,
+                        TransferStatus::Queued,
+                        job.bytes_done,
+                        job.bytes_total,
+                        job.resume_state.as_deref(),
+                        None,
+                        unix_now(),
+                    );
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+                ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
+                    .await;
+            }
+            EngineCommand::CancelTransfer { job_id } => {
+                ctx.transfer_control.cancel(&job_id);
+                if let Some(db) = ctx.db.as_ref()
+                    && let Ok(Some(job)) = db.get_transfer_job(&job_id)
+                    && !matches!(job.status, TransferStatus::Completed)
+                {
+                    let _ = db.update_transfer_job(
+                        &job_id,
+                        TransferStatus::Cancelled,
+                        job.bytes_done,
+                        job.bytes_total,
+                        job.resume_state.as_deref(),
+                        None,
+                        unix_now(),
+                    );
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+            }
+            EngineCommand::ClearFinishedTransfers => {
+                if let Some(db) = ctx.db.as_ref() {
+                    let _ = db.clear_finished_transfer_jobs();
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+            }
+            EngineCommand::BackupIndexNow => {
+                ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+            }
+            EngineCommand::CheckChannelSnapshot { channel } => {
+                let Some(transport) = ctx.transport.clone() else {
+                    continue;
+                };
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(Some(snap)) = transport
+                        .find_latest_snapshot(&channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+                        .await
+                    {
+                        let _ = tx
+                            .send(EngineEvent::ChannelSnapshotFound {
+                                channel_id: snap.channel_id,
+                                message_id: snap.message_id,
+                                caption: snap.caption,
+                            })
+                            .await;
+                    }
+                });
+            }
+            EngineCommand::RestoreFromSnapshot {
+                channel,
+                message_id,
+                passphrase,
+                recovery_key,
+            } => {
+                let Some(transport) = ctx.transport.clone() else {
+                    let _ = emit(
+                        &event_tx,
+                        EngineEvent::VaultError {
+                            message: "Telegram client is not connected".to_owned(),
+                        },
+                    )
+                    .await;
+                    continue;
+                };
+                ctx.cancel_transfer_worker();
+                // Tutup handle DB lama sebelum file diganti di Windows.
+                ctx.db = None;
+                let dest_path = ctx.db_path.clone();
+                let tx = internal_tx.clone();
+                let ch_clone = channel.clone();
+                tokio::spawn(async move {
+                    let result = restore_index_snapshot_to_path(
+                        transport.as_ref(),
+                        &ch_clone,
+                        message_id,
+                        passphrase.as_deref(),
+                        recovery_key.as_deref(),
+                        &dest_path,
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                    let _ = tx
+                        .send(InternalEvent::RestoreFinished { channel, result })
+                        .await;
+                });
             }
             EngineCommand::UploadFile {
                 local_path,
@@ -1283,6 +2070,7 @@ async fn run_engine_loop(
             }
             EngineCommand::Shutdown => {
                 info!("nusadisk-core Tokio engine shutting down");
+                ctx.cancel_transfer_worker();
                 ctx.cancel_reconnect();
                 ctx.cancel_qr_poll();
                 if let Some(transport) = ctx.transport.take() {
@@ -1293,6 +2081,373 @@ async fn run_engine_loop(
             }
         }
     }
+}
+
+async fn emit_queue_snapshot(db: &VaultDb, event_tx: &Sender<EngineEvent>) {
+    if let Ok(records) = db.list_transfer_jobs(100) {
+        let jobs = records.iter().map(TransferJobView::from).collect();
+        let _ = emit(event_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
+    }
+}
+
+async fn run_transfer_worker(
+    db_path: PathBuf,
+    root_key: RootKey,
+    channel: TelegramChannelInfo,
+    transport: Arc<GrammersTransport>,
+    control: TransferControl,
+    event_tx: Sender<EngineEvent>,
+) -> bool {
+    let Ok(mut db) = VaultDb::open(&db_path) else {
+        return false;
+    };
+    let mut uploaded_any = false;
+
+    loop {
+        let Ok(records) = db.list_transfer_jobs(100) else {
+            break;
+        };
+        let queued: Vec<_> = records
+            .into_iter()
+            .filter(|j| j.status == TransferStatus::Queued)
+            .collect();
+        if queued.is_empty() {
+            break;
+        }
+
+        let mut small_uploads = Vec::new();
+        let mut other_jobs = Vec::new();
+        for job in queued {
+            if control.is_cancelled(&job.id) {
+                let _ = db.update_transfer_job(
+                    &job.id,
+                    TransferStatus::Cancelled,
+                    job.bytes_done,
+                    job.bytes_total,
+                    None,
+                    None,
+                    unix_now(),
+                );
+                control.clear(&job.id);
+                continue;
+            }
+            if control.is_paused(&job.id) {
+                let _ = db.update_transfer_job(
+                    &job.id,
+                    TransferStatus::Paused,
+                    job.bytes_done,
+                    job.bytes_total,
+                    None,
+                    None,
+                    unix_now(),
+                );
+                continue;
+            }
+            if job.direction == TransferDirection::Upload
+                && job.bytes_total <= PACKFILE_FILE_THRESHOLD_BYTES
+            {
+                small_uploads.push(job);
+            } else {
+                other_jobs.push(job);
+            }
+        }
+
+        if small_uploads.len() >= 2 {
+            let started = Instant::now();
+            let mut inputs = Vec::with_capacity(small_uploads.len());
+            let mut total_bytes = 0u64;
+            for job in &small_uploads {
+                total_bytes = total_bytes.saturating_add(job.bytes_total);
+                let _ = db.update_transfer_job(
+                    &job.id,
+                    TransferStatus::Running,
+                    0,
+                    job.bytes_total,
+                    None,
+                    None,
+                    unix_now(),
+                );
+                let path = PathBuf::from(&job.local_path);
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.bin")
+                    .to_owned();
+                let mime = mime_guess::from_path(&path)
+                    .first_or_octet_stream()
+                    .essence_str()
+                    .to_owned();
+                inputs.push(PackfileInput {
+                    local_path: path,
+                    parent_id: job.target_parent.clone(),
+                    file_name,
+                    mime_type: Some(mime),
+                });
+            }
+            emit_queue_snapshot(&db, &event_tx).await;
+
+            match upload_packfile_batch(
+                &mut db,
+                transport.as_ref(),
+                &root_key,
+                &channel,
+                &inputs,
+                DEFAULT_PACKFILE_TARGET_BYTES,
+                unix_now(),
+                |_| {},
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+                    let _speed = total_bytes.saturating_mul(1000) / elapsed_ms;
+                    for job in &small_uploads {
+                        let _ = db.update_transfer_job(
+                            &job.id,
+                            TransferStatus::Completed,
+                            job.bytes_total,
+                            job.bytes_total,
+                            None,
+                            None,
+                            unix_now(),
+                        );
+                        control.clear(&job.id);
+                    }
+                    if outcome.packed_file_count > 0 || outcome.deduplicated_count > 0 {
+                        uploaded_any = true;
+                    }
+                }
+                Err(StorageError::Telegram(TelegramError::FloodWait { seconds })) => {
+                    let wait = seconds.clamp(1, 60);
+                    for job in &small_uploads {
+                        let _ = db.update_transfer_job(
+                            &job.id,
+                            TransferStatus::WaitingFlood,
+                            0,
+                            job.bytes_total,
+                            None,
+                            Some(&format!("FLOOD_WAIT {wait}s")),
+                            unix_now(),
+                        );
+                    }
+                    emit_queue_snapshot(&db, &event_tx).await;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    for job in &small_uploads {
+                        if !control.is_cancelled(&job.id) && !control.is_paused(&job.id) {
+                            let _ = db.update_transfer_job(
+                                &job.id,
+                                TransferStatus::Queued,
+                                0,
+                                job.bytes_total,
+                                None,
+                                None,
+                                unix_now(),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for job in &small_uploads {
+                        let _ = db.update_transfer_job(
+                            &job.id,
+                            TransferStatus::Failed,
+                            0,
+                            job.bytes_total,
+                            None,
+                            Some(&msg),
+                            unix_now(),
+                        );
+                        control.clear(&job.id);
+                    }
+                }
+            }
+            emit_queue_snapshot(&db, &event_tx).await;
+            continue;
+        }
+
+        // Single upload atau download diproses satu per satu.
+        let mut to_run = small_uploads;
+        to_run.extend(other_jobs);
+        for job in to_run {
+            if control.is_cancelled(&job.id) {
+                let _ = db.update_transfer_job(
+                    &job.id,
+                    TransferStatus::Cancelled,
+                    job.bytes_done,
+                    job.bytes_total,
+                    None,
+                    None,
+                    unix_now(),
+                );
+                control.clear(&job.id);
+                emit_queue_snapshot(&db, &event_tx).await;
+                continue;
+            }
+            if control.is_paused(&job.id) {
+                let _ = db.update_transfer_job(
+                    &job.id,
+                    TransferStatus::Paused,
+                    job.bytes_done,
+                    job.bytes_total,
+                    None,
+                    None,
+                    unix_now(),
+                );
+                emit_queue_snapshot(&db, &event_tx).await;
+                continue;
+            }
+
+            let _ = db.update_transfer_job(
+                &job.id,
+                TransferStatus::Running,
+                0,
+                job.bytes_total,
+                None,
+                None,
+                unix_now(),
+            );
+            emit_queue_snapshot(&db, &event_tx).await;
+
+            let res: Result<(), StorageError> = match job.direction {
+                TransferDirection::Upload => {
+                    let path = PathBuf::from(&job.local_path);
+                    match upload_file_encrypted(
+                        &mut db,
+                        transport.as_ref(),
+                        &root_key,
+                        &channel,
+                        &path,
+                        job.target_parent.as_deref(),
+                        DEFAULT_MAX_BLOB_PLAIN_SIZE,
+                        unix_now(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            uploaded_any = true;
+                            let blake3_hex = blake3::Hash::from_bytes(outcome.blake3_hash)
+                                .to_hex()
+                                .to_string();
+                            let _ = emit(
+                                &event_tx,
+                                EngineEvent::TransferFinished {
+                                    direction: TransferDirection::Upload,
+                                    name: outcome.node.name,
+                                    blake3_hex,
+                                    deduplicated: outcome.deduplicated,
+                                },
+                            )
+                            .await;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                TransferDirection::Download => {
+                    let Some(ref node_id) = job.node_id else {
+                        let _ = db.update_transfer_job(
+                            &job.id,
+                            TransferStatus::Failed,
+                            0,
+                            job.bytes_total,
+                            None,
+                            Some("missing node_id"),
+                            unix_now(),
+                        );
+                        continue;
+                    };
+                    let dest = PathBuf::from(&job.local_path);
+                    match download_file_decrypted(
+                        &db,
+                        transport.as_ref(),
+                        &root_key,
+                        &channel,
+                        node_id,
+                        &dest,
+                    )
+                    .await
+                    {
+                        Ok(hash) => {
+                            let blake3_hex = blake3::Hash::from_bytes(hash).to_hex().to_string();
+                            let name = dest
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_owned();
+                            let _ = emit(
+                                &event_tx,
+                                EngineEvent::TransferFinished {
+                                    direction: TransferDirection::Download,
+                                    name,
+                                    blake3_hex,
+                                    deduplicated: false,
+                                },
+                            )
+                            .await;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+
+            match res {
+                Ok(()) => {
+                    let _ = db.update_transfer_job(
+                        &job.id,
+                        TransferStatus::Completed,
+                        job.bytes_total,
+                        job.bytes_total,
+                        None,
+                        None,
+                        unix_now(),
+                    );
+                    control.clear(&job.id);
+                }
+                Err(StorageError::Telegram(TelegramError::FloodWait { seconds })) => {
+                    let wait = seconds.clamp(1, 60);
+                    let _ = db.update_transfer_job(
+                        &job.id,
+                        TransferStatus::WaitingFlood,
+                        0,
+                        job.bytes_total,
+                        None,
+                        Some(&format!("FLOOD_WAIT {wait}s")),
+                        unix_now(),
+                    );
+                    emit_queue_snapshot(&db, &event_tx).await;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if !control.is_cancelled(&job.id) && !control.is_paused(&job.id) {
+                        let _ = db.update_transfer_job(
+                            &job.id,
+                            TransferStatus::Queued,
+                            0,
+                            job.bytes_total,
+                            None,
+                            None,
+                            unix_now(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let _ = db.update_transfer_job(
+                        &job.id,
+                        TransferStatus::Failed,
+                        0,
+                        job.bytes_total,
+                        None,
+                        Some(&err.to_string()),
+                        unix_now(),
+                    );
+                    control.clear(&job.id);
+                }
+            }
+            emit_queue_snapshot(&db, &event_tx).await;
+        }
+    }
+
+    uploaded_any
 }
 
 #[cfg(test)]
@@ -1319,6 +2474,12 @@ mod tests {
             initial_state,
             EngineEvent::VaultStateChanged(VaultState::NeedsOnboarding)
         );
+        assert!(matches!(
+            events
+                .recv_blocking()
+                .expect("should receive initial queue"),
+            EngineEvent::TransferQueueUpdated { .. }
+        ));
 
         engine
             .send(EngineCommand::Ping { seq: 42 })
@@ -1362,6 +2523,10 @@ mod tests {
             events.recv_blocking().unwrap(),
             EngineEvent::VaultStateChanged(VaultState::NeedsOnboarding)
         );
+        assert!(matches!(
+            events.recv_blocking().unwrap(),
+            EngineEvent::TransferQueueUpdated { .. }
+        ));
 
         let qr_cmd = EngineCommand::TelegramStartQrLogin {
             api_id: 12345,
@@ -1481,6 +2646,10 @@ mod tests {
         assert!(matches!(
             events.recv_blocking().unwrap(),
             EngineEvent::VaultStateChanged(VaultState::Locked { .. })
+        ));
+        assert!(matches!(
+            events.recv_blocking().unwrap(),
+            EngineEvent::TransferQueueUpdated { .. }
         ));
         let session_event = events.recv_blocking().unwrap();
         assert_eq!(

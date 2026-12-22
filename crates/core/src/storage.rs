@@ -15,6 +15,7 @@ use crate::crypto::{
 };
 use crate::db::{BlobRecord, DbError, FileExtentRecord, NodeRecord, VaultDb};
 use crate::telegram::{BlobTransport, TelegramChannelInfo, TelegramError};
+use crate::thumbnail::maybe_generate_and_store_thumbnail;
 
 /// Batas default ukuran plaintext per blob (1 GiB, aman di bawah batas 2 GiB
 /// akun Telegram gratis).
@@ -111,11 +112,16 @@ pub async fn upload_file_encrypted(
         }
     }
 
+    let mime_type = mime_guess::from_path(local_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
+
     let node = db.create_file_node(
         parent_id,
         &file_name,
         total_size,
-        Some("application/octet-stream"),
+        Some(&mime_type),
         &blake3_hash,
         now,
     )?;
@@ -127,6 +133,7 @@ pub async fn upload_file_encrypted(
         extents.push(ext);
     }
     db.insert_file_extents(&node.id, &extents)?;
+    maybe_generate_and_store_thumbnail(db, root_key, &node.id, local_path, Some(&mime_type), now);
 
     Ok(UploadOutcome {
         node,

@@ -54,6 +54,8 @@ pub struct NusaDiskShell {
     saved_api_id: Option<i32>,
     onboarding_hold: bool,
     reconnecting_telegram: bool,
+    last_snapshot_at: Option<i64>,
+    backup_in_progress: bool,
     engine_status: Option<EngineStatus>,
     ping_seq: u64,
     winfsp_available: bool,
@@ -65,19 +67,27 @@ impl NusaDiskShell {
         let engine =
             Arc::new(EngineHandle::start().expect("nusadisk-core Tokio engine must start"));
         let events = engine.events();
-        let explorer = cx.new(ExplorerPanel::new);
-        let transfers = cx.new(TransferPanel::new);
-        let vertical_split = cx.new(|_| ResizableState::default());
-        let winfsp_available = is_winfsp_installed();
-
-        let send_for_onboarding = {
-            let engine = Arc::clone(&engine);
+        let make_sender = |engine: &Arc<EngineHandle>, label: &'static str| {
+            let engine = Arc::clone(engine);
             Rc::new(move |cmd: EngineCommand| {
                 if let Err(err) = engine.send(cmd) {
-                    error!(?err, "failed to send onboarding command to core engine");
+                    error!(
+                        ?err,
+                        target = label,
+                        "failed to send command to core engine"
+                    );
                 }
             })
         };
+
+        let send_for_explorer = make_sender(&engine, "explorer");
+        let send_for_transfers = make_sender(&engine, "transfers");
+        let explorer = cx.new(|cx| ExplorerPanel::new(send_for_explorer, window, cx));
+        let transfers = cx.new(|cx| TransferPanel::new(send_for_transfers, cx));
+        let vertical_split = cx.new(|_| ResizableState::default());
+        let winfsp_available = is_winfsp_installed();
+
+        let send_for_onboarding = make_sender(&engine, "onboarding");
         let on_complete = {
             let shell_entity = cx.entity();
             Rc::new(move |cx: &mut gpui_kit::App| {
@@ -94,14 +104,7 @@ impl NusaDiskShell {
         let onboarding =
             cx.new(|cx| OnboardingView::new(send_for_onboarding, on_complete, window, cx));
 
-        let send_for_unlock = {
-            let engine = Arc::clone(&engine);
-            Rc::new(move |cmd: EngineCommand| {
-                if let Err(err) = engine.send(cmd) {
-                    error!(?err, "failed to send unlock command to core engine");
-                }
-            })
-        };
+        let send_for_unlock = make_sender(&engine, "unlock");
         let unlock = cx.new(|cx| UnlockView::new(send_for_unlock, window, cx));
 
         let event_task = cx.spawn(async move |this, cx| {
@@ -127,6 +130,8 @@ impl NusaDiskShell {
             saved_api_id: None,
             onboarding_hold: false,
             reconnecting_telegram: false,
+            last_snapshot_at: None,
+            backup_in_progress: false,
             engine_status: None,
             ping_seq: 0,
             winfsp_available,
@@ -158,6 +163,9 @@ impl NusaDiskShell {
                         self.unlock.update(cx, |view, cx| {
                             view.clear_loading(cx);
                         });
+                        self.explorer.update(cx, |panel, cx| {
+                            panel.refresh(cx);
+                        });
                     }
                     VaultState::NeedsOnboarding => {}
                 }
@@ -166,10 +174,14 @@ impl NusaDiskShell {
             }
             EngineEvent::TelegramSessionChanged { state, api_id } => {
                 let revoked = matches!(state, TelegramSessionState::SessionRevoked);
+                let connected = matches!(state, TelegramSessionState::Connected { .. });
                 self.telegram_session = state;
                 self.saved_api_id = api_id;
                 self.unlock.update(cx, |view, cx| {
                     view.set_session_revoked(revoked, cx);
+                });
+                self.explorer.update(cx, |panel, cx| {
+                    panel.set_telegram_connected(connected, cx);
                 });
                 cx.notify();
             }
@@ -209,6 +221,59 @@ impl NusaDiskShell {
                 }
             }
             EngineEvent::NodesListed { .. } | EngineEvent::TransferFinished { .. } => {
+                cx.notify();
+            }
+            EngineEvent::ExplorerSnapshot {
+                parent_id,
+                breadcrumbs,
+                nodes,
+                total_active_nodes,
+            } => {
+                if let VaultState::Unlocked { channel, .. } = &self.vault_state {
+                    self.vault_state = VaultState::Unlocked {
+                        channel: channel.clone(),
+                        node_count: total_active_nodes,
+                    };
+                }
+                self.explorer.update(cx, |panel, cx| {
+                    panel.on_explorer_snapshot(parent_id, breadcrumbs, nodes, cx);
+                });
+                cx.notify();
+            }
+            EngineEvent::ThumbnailsLoaded { items } => {
+                self.explorer.update(cx, |panel, cx| {
+                    panel.on_thumbnails_loaded(items, cx);
+                });
+            }
+            EngineEvent::TransferQueueUpdated { jobs } => {
+                self.transfers.update(cx, |panel, cx| {
+                    panel.on_queue_updated(jobs, cx);
+                });
+            }
+            EngineEvent::IndexBackupUpdated {
+                last_snapshot_at,
+                in_progress,
+                ..
+            } => {
+                self.last_snapshot_at = last_snapshot_at;
+                self.backup_in_progress = in_progress;
+                cx.notify();
+            }
+            EngineEvent::ChannelSnapshotFound {
+                channel_id,
+                message_id,
+                caption,
+            } => {
+                self.onboarding.update(cx, |view, cx| {
+                    view.on_channel_snapshot_found(channel_id, message_id, caption, cx);
+                });
+            }
+            EngineEvent::SnapshotRestored { .. } => {
+                self.onboarding_hold = false;
+                self.reconnecting_telegram = false;
+                self.onboarding.update(cx, |view, cx| {
+                    view.on_snapshot_restored(cx);
+                });
                 cx.notify();
             }
             EngineEvent::ShutdownComplete => {
@@ -400,6 +465,7 @@ impl NusaDiskShell {
                             Button::new("topbar-lock-vault")
                                 .small()
                                 .ghost()
+                                .cursor_pointer()
                                 .icon(LucideIcon::Lock)
                                 .label(tr(cx, TextKey::ActionLockVault))
                                 .on_click(cx.listener(|this, _, _, cx| this.lock_vault(cx))),
@@ -408,6 +474,7 @@ impl NusaDiskShell {
                     .child(
                         Button::new("topbar-ping-engine")
                             .small()
+                            .cursor_pointer()
                             .icon(LucideIcon::RefreshCw)
                             .label(tr(cx, TextKey::ActionTestEngine))
                             .on_click(cx.listener(|this, _, _, cx| this.send_ping(cx))),
@@ -416,6 +483,7 @@ impl NusaDiskShell {
                         Button::new("topbar-toggle-locale")
                             .small()
                             .ghost()
+                            .cursor_pointer()
                             .icon(LucideIcon::Globe)
                             .label(locale.code())
                             .tooltip(tr(cx, TextKey::ActionSwitchLanguage))
@@ -425,6 +493,7 @@ impl NusaDiskShell {
                         Button::new("topbar-toggle-theme")
                             .small()
                             .ghost()
+                            .cursor_pointer()
                             .icon(if is_dark {
                                 LucideIcon::Sun
                             } else {
@@ -444,9 +513,24 @@ impl NusaDiskShell {
                         Button::new("topbar-open-settings")
                             .small()
                             .ghost()
+                            .cursor_pointer()
                             .icon(LucideIcon::Settings)
                             .tooltip(tr(cx, TextKey::ActionSettings))
-                            .on_click(|_, window, cx| open_settings_dialog(window, cx)),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let engine = Arc::clone(&this.engine);
+                                let on_backup = Rc::new(move || {
+                                    if let Err(err) = engine.send(EngineCommand::BackupIndexNow) {
+                                        error!(?err, "failed to request index backup");
+                                    }
+                                });
+                                open_settings_dialog(
+                                    this.last_snapshot_at,
+                                    this.backup_in_progress,
+                                    on_backup,
+                                    window,
+                                    cx,
+                                );
+                            })),
                     ),
             )
     }
@@ -475,6 +559,7 @@ impl NusaDiskShell {
                     .w_full()
                     .justify_start()
                     .ghost()
+                    .cursor_pointer()
                     .selected(selected)
                     .icon(Self::filter_icon(filter))
                     .label(tr(cx, filter.label_key()))
@@ -628,10 +713,14 @@ impl NusaDiskShell {
                         ch.title
                     ),
                 };
-                (
-                    channel_text,
-                    format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexReady)),
-                )
+                let index_text = if self.backup_in_progress {
+                    tr(cx, TextKey::LoadingBackingUpIndex).to_owned()
+                } else if self.last_snapshot_at.is_some() {
+                    format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexSynced))
+                } else {
+                    format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexReady))
+                };
+                (channel_text, index_text)
             }
             VaultState::Unlocked {
                 channel: None,

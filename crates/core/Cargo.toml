@@ -16,6 +16,8 @@ grammers-client.workspace = true
 grammers-mtsender.workspace = true
 grammers-session.workspace = true
 grammers-tl-types.workspace = true
+image.workspace = true
+mime_guess.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -25,6 +27,7 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

@@ -173,11 +173,54 @@ pub struct FileExtentRecord {
     pub length: u64,
 }
 
+/// Representasi baris tabel `thumbnails` (WebP terenkripsi).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbnailRecord {
+    pub node_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub encrypted_webp: Vec<u8>,
+    pub updated_at: i64,
+}
+
+/// Representasi baris tabel `transfer_jobs` persisten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferJobRecord {
+    pub id: String,
+    pub direction: TransferDirection,
+    pub node_id: Option<String>,
+    pub local_path: String,
+    pub target_parent: Option<String>,
+    pub status: TransferStatus,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    pub resume_state: Option<Vec<u8>>,
+    pub error_message: Option<String>,
+    pub updated_at: i64,
+}
+
 /// Arah antrean transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferDirection {
     Upload,
     Download,
+}
+
+impl TransferDirection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, DbError> {
+        match raw {
+            "upload" => Ok(Self::Upload),
+            "download" => Ok(Self::Download),
+            _ => Err(DbError::InvalidData("transfer_jobs.direction")),
+        }
+    }
 }
 
 /// Status antrean transfer persisten.
@@ -190,6 +233,33 @@ pub enum TransferStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+impl TransferStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::WaitingFlood => "waiting_flood",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, DbError> {
+        match raw {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "paused" => Ok(Self::Paused),
+            "waiting_flood" => Ok(Self::WaitingFlood),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(DbError::InvalidData("transfer_jobs.status")),
+        }
+    }
 }
 
 /// Handle koneksi database metadata SQLite vault NusaDisk.
@@ -563,6 +633,359 @@ impl VaultDb {
         )?;
         usize::try_from(count).map_err(|_| DbError::IntegerOverflow("nodes count"))
     }
+
+    /// Mengambil satu node aktif berdasarkan `node_id`.
+    pub fn get_node(&self, node_id: &str) -> Result<Option<NodeRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
+                 FROM nodes WHERE id = ?1 AND deleted_at IS NULL",
+                params![node_id],
+                row_to_node,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Mencari child aktif berdasarkan `(parent_id, name)` (case-insensitive).
+    pub fn find_child_by_name(
+        &self,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<Option<NodeRecord>, DbError> {
+        if let Some(pid) = parent_id {
+            self.conn
+                .query_row(
+                    "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
+                     FROM nodes
+                     WHERE parent_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL
+                     LIMIT 1",
+                    params![pid, name],
+                    row_to_node,
+                )
+                .optional()
+                .map_err(Into::into)
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
+                     FROM nodes
+                     WHERE parent_id IS NULL AND name = ?1 COLLATE NOCASE AND deleted_at IS NULL
+                     LIMIT 1",
+                    params![name],
+                    row_to_node,
+                )
+                .optional()
+                .map_err(Into::into)
+        }
+    }
+
+    /// Mengganti nama node aktif.
+    pub fn rename_node(
+        &self,
+        node_id: &str,
+        new_name: &str,
+        now: i64,
+    ) -> Result<NodeRecord, DbError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidData("nodes.name"));
+        }
+        let affected = self.conn.execute(
+            "UPDATE nodes SET name = ?1, modified_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+            params![trimmed, now, node_id],
+        )?;
+        if affected == 0 {
+            return Err(DbError::NodeNotFound(node_id.to_owned()));
+        }
+        self.get_node(node_id)?
+            .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))
+    }
+
+    /// Memulihkan node yang di-soft-delete.
+    pub fn restore_node(&self, node_id: &str, now: i64) -> Result<(), DbError> {
+        let affected = self.conn.execute(
+            "UPDATE nodes SET deleted_at = NULL, modified_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
+            params![now, node_id],
+        )?;
+        if affected == 0 {
+            return Err(DbError::NodeNotFound(node_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Mengembalikan rantai ancestor `[root, ..., node_id]` untuk breadcrumb UI.
+    pub fn list_ancestors(&self, node_id: &str) -> Result<Vec<NodeRecord>, DbError> {
+        let mut chain = Vec::new();
+        let mut current = Some(node_id.to_owned());
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > 128 {
+                break;
+            }
+            let Some(node) = self.get_node(&id)? else {
+                break;
+            };
+            current = node.parent_id.clone();
+            chain.push(node);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Mengembalikan seluruh folder aktif di vault (diurutkan case-insensitive).
+    pub fn list_all_folders(&self) -> Result<Vec<NodeRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
+             FROM nodes WHERE kind = 'folder' AND deleted_at IS NULL
+             ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_node)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Daftar node terfilter menurut kategori (`all`, `photos`, `videos`, `iso`)
+    /// dan kata kunci pencarian case-insensitive.
+    pub fn list_nodes_filtered(
+        &self,
+        parent_id: Option<&str>,
+        category: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<Vec<NodeRecord>, DbError> {
+        let query = search.map(str::trim).filter(|s| !s.is_empty());
+        let cat = category.unwrap_or("all");
+
+        if query.is_none() && cat == "all" {
+            return self.list_children(parent_id);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
+             FROM nodes
+             WHERE deleted_at IS NULL
+             ORDER BY CASE WHEN kind = 'folder' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_node)?;
+        let query_lower = query.map(str::to_ascii_lowercase);
+        let mut out = Vec::new();
+        for item in rows {
+            let node = item?;
+            if let Some(ref q) = query_lower
+                && !node.name.to_ascii_lowercase().contains(q)
+            {
+                continue;
+            }
+            if cat != "all" {
+                if node.kind != NodeKind::File {
+                    continue;
+                }
+                if !matches_category(&node, cat) {
+                    continue;
+                }
+            }
+            out.push(node);
+        }
+        Ok(out)
+    }
+
+    /// Menyimpan atau memperbarui thumbnail WebP terenkripsi.
+    pub fn upsert_thumbnail(&self, thumb: &ThumbnailRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO thumbnails (node_id, width, height, encrypted_webp, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(node_id) DO UPDATE SET
+                 width = excluded.width,
+                 height = excluded.height,
+                 encrypted_webp = excluded.encrypted_webp,
+                 updated_at = excluded.updated_at",
+            params![
+                thumb.node_id,
+                i64::from(thumb.width),
+                i64::from(thumb.height),
+                thumb.encrypted_webp.as_slice(),
+                thumb.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Mengambil thumbnail terenkripsi milik `node_id`.
+    pub fn get_thumbnail(&self, node_id: &str) -> Result<Option<ThumbnailRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT node_id, width, height, encrypted_webp, updated_at
+                 FROM thumbnails WHERE node_id = ?1",
+                params![node_id],
+                row_to_thumbnail,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Mengambil daftar thumbnail terenkripsi untuk sekumpulan `node_ids`.
+    pub fn list_thumbnails_for_nodes(
+        &self,
+        node_ids: &[String],
+    ) -> Result<Vec<ThumbnailRecord>, DbError> {
+        let mut results = Vec::new();
+        for id in node_ids {
+            if let Some(rec) = self.get_thumbnail(id)? {
+                results.push(rec);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Menyimpan baris job transfer baru.
+    pub fn insert_transfer_job(&self, job: &TransferJobRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO transfer_jobs
+                (id, direction, node_id, local_path, target_parent, status, bytes_total, bytes_done, resume_state, error_message, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                job.id,
+                job.direction.as_str(),
+                job.node_id.as_deref(),
+                job.local_path,
+                job.target_parent.as_deref(),
+                job.status.as_str(),
+                to_i64(job.bytes_total, "transfer_jobs.bytes_total")?,
+                to_i64(job.bytes_done, "transfer_jobs.bytes_done")?,
+                job.resume_state.as_deref(),
+                job.error_message.as_deref(),
+                job.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Memperbarui status & progres job transfer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_transfer_job(
+        &self,
+        id: &str,
+        status: TransferStatus,
+        bytes_done: u64,
+        bytes_total: u64,
+        resume_state: Option<&[u8]>,
+        error_message: Option<&str>,
+        updated_at: i64,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE transfer_jobs
+             SET status = ?1, bytes_done = ?2, bytes_total = ?3, resume_state = ?4, error_message = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                status.as_str(),
+                to_i64(bytes_done, "transfer_jobs.bytes_done")?,
+                to_i64(bytes_total, "transfer_jobs.bytes_total")?,
+                resume_state,
+                error_message,
+                updated_at,
+                id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Mengambil satu job transfer berdasarkan ID.
+    pub fn get_transfer_job(&self, id: &str) -> Result<Option<TransferJobRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT id, direction, node_id, local_path, target_parent, status, bytes_total, bytes_done, resume_state, error_message, updated_at
+                 FROM transfer_jobs WHERE id = ?1",
+                params![id],
+                row_to_transfer_job,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Mengembalikan daftar job transfer (aktif & terbaru di atas).
+    pub fn list_transfer_jobs(&self, limit: usize) -> Result<Vec<TransferJobRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, direction, node_id, local_path, target_parent, status, bytes_total, bytes_done, resume_state, error_message, updated_at
+             FROM transfer_jobs
+             ORDER BY CASE status
+                 WHEN 'running' THEN 0
+                 WHEN 'waiting_flood' THEN 1
+                 WHEN 'queued' THEN 2
+                 WHEN 'paused' THEN 3
+                 WHEN 'failed' THEN 4
+                 ELSE 5
+             END, updated_at DESC
+             LIMIT ?1",
+        )?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let rows = stmt.query_map(params![limit_i64], row_to_transfer_job)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Mengembalikan job `running` / `waiting_flood` yang terputus ke `queued`.
+    pub fn reset_interrupted_jobs_to_queued(&self, now: i64) -> Result<usize, DbError> {
+        let count = self.conn.execute(
+            "UPDATE transfer_jobs SET status = 'queued', updated_at = ?1
+             WHERE status IN ('running', 'waiting_flood')",
+            params![now],
+        )?;
+        Ok(count)
+    }
+
+    /// Menghapus riwayat job yang sudah selesai, dibatalkan, atau gagal.
+    pub fn clear_finished_transfer_jobs(&self) -> Result<usize, DbError> {
+        let count = self.conn.execute(
+            "DELETE FROM transfer_jobs WHERE status IN ('completed', 'cancelled', 'failed')",
+            [],
+        )?;
+        Ok(count)
+    }
+
+    /// Menghapus tabel lokal-only (`bot_workers`, `transfer_jobs`) lalu `VACUUM`
+    /// pada salinan snapshot database sebelum diunggah.
+    pub fn sanitize_for_snapshot(&self) -> Result<(), DbError> {
+        self.conn
+            .execute_batch("DELETE FROM bot_workers; DELETE FROM transfer_jobs; VACUUM;")?;
+        Ok(())
+    }
+
+    /// Mengekspor snapshot konsisten database ke `dest_path` memakai `VACUUM INTO`.
+    pub fn vacuum_into(&self, dest_path: &Path) -> Result<(), DbError> {
+        if dest_path.exists() {
+            let _ = std::fs::remove_file(dest_path);
+        }
+        let path_str = dest_path
+            .to_str()
+            .ok_or(DbError::InvalidData("vacuum_into path"))?;
+        self.conn.execute("VACUUM INTO ?1", params![path_str])?;
+        Ok(())
+    }
+
+    /// Menjalankan `PRAGMA integrity_check;` untuk memverifikasi hasil restore.
+    pub fn integrity_check_ok(&self) -> Result<bool, DbError> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+        Ok(result.eq_ignore_ascii_case("ok"))
+    }
+}
+
+fn matches_category(node: &NodeRecord, category: &str) -> bool {
+    let mime = node.mime_type.as_deref().unwrap_or("");
+    let lower_name = node.name.to_ascii_lowercase();
+    match category {
+        "photos" => mime.starts_with("image/"),
+        "videos" => mime.starts_with("video/"),
+        "iso" => {
+            mime == "application/x-iso9660-image"
+                || mime == "application/zip"
+                || mime == "application/x-7z-compressed"
+                || [".iso", ".zip", ".7z", ".tar", ".gz", ".rar", ".xz", ".zst"]
+                    .iter()
+                    .any(|ext| lower_name.ends_with(ext))
+        }
+        _ => true,
+    }
 }
 
 fn to_i64(val: u64, field: &'static str) -> Result<i64, DbError> {
@@ -699,6 +1122,44 @@ fn row_to_extent(row: &Row<'_>) -> rusqlite::Result<FileExtentRecord> {
     })
 }
 
+fn row_to_thumbnail(row: &Row<'_>) -> rusqlite::Result<ThumbnailRecord> {
+    let width_i64: i64 = row.get(1)?;
+    let height_i64: i64 = row.get(2)?;
+    Ok(ThumbnailRecord {
+        node_id: row.get(0)?,
+        width: u32::try_from(width_i64).unwrap_or(0),
+        height: u32::try_from(height_i64).unwrap_or(0),
+        encrypted_webp: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+fn row_to_transfer_job(row: &Row<'_>) -> rusqlite::Result<TransferJobRecord> {
+    let dir_raw: String = row.get(1)?;
+    let direction = TransferDirection::parse(&dir_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let status_raw: String = row.get(5)?;
+    let status = TransferStatus::parse(&status_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let total_i64: i64 = row.get(6)?;
+    let done_i64: i64 = row.get(7)?;
+    Ok(TransferJobRecord {
+        id: row.get(0)?,
+        direction,
+        node_id: row.get(2)?,
+        local_path: row.get(3)?,
+        target_parent: row.get(4)?,
+        status,
+        bytes_total: to_u64(total_i64, "transfer_jobs.bytes_total").unwrap_or(0),
+        bytes_done: to_u64(done_i64, "transfer_jobs.bytes_done").unwrap_or(0),
+        resume_state: row.get(8)?,
+        error_message: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +1266,100 @@ mod tests {
         // Pencarian by hash kini menemukan file2.
         let found_after = db.find_active_file_by_hash(&hash).unwrap().unwrap();
         assert_eq!(found_after.id, file2.id);
+    }
+
+    #[test]
+    fn phase2_rename_ancestors_filter_thumbnails_and_transfer_jobs() {
+        let db = VaultDb::open_in_memory().expect("open memory db");
+        let root_dir = db.create_folder(None, "Media", 10).unwrap();
+        let sub_dir = db.create_folder(Some(&root_dir.id), "2026", 11).unwrap();
+        let img_node = db
+            .create_file_node(
+                Some(&sub_dir.id),
+                "pantai.jpg",
+                1000,
+                Some("image/jpeg"),
+                &[2u8; 32],
+                12,
+            )
+            .unwrap();
+        let iso_node = db
+            .create_file_node(
+                Some(&sub_dir.id),
+                "ubuntu.iso",
+                2000,
+                Some("application/octet-stream"),
+                &[3u8; 32],
+                13,
+            )
+            .unwrap();
+
+        let renamed = db.rename_node(&img_node.id, "sunset.jpg", 14).unwrap();
+        assert_eq!(renamed.name, "sunset.jpg");
+        assert!(
+            db.find_child_by_name(Some(&sub_dir.id), "SUNSET.JPG")
+                .unwrap()
+                .is_some()
+        );
+
+        let chain = db.list_ancestors(&sub_dir.id).unwrap();
+        let chain_names: Vec<&str> = chain.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(chain_names, vec!["Media", "2026"]);
+
+        let photos = db.list_nodes_filtered(None, Some("photos"), None).unwrap();
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].id, img_node.id);
+
+        let isos = db.list_nodes_filtered(None, Some("iso"), None).unwrap();
+        assert_eq!(isos.len(), 1);
+        assert_eq!(isos[0].id, iso_node.id);
+
+        let search = db.list_nodes_filtered(None, None, Some("SUN")).unwrap();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].id, img_node.id);
+
+        db.upsert_thumbnail(&ThumbnailRecord {
+            node_id: img_node.id.clone(),
+            width: 256,
+            height: 192,
+            encrypted_webp: vec![1, 2, 3, 4],
+            updated_at: 20,
+        })
+        .unwrap();
+        let thumb = db.get_thumbnail(&img_node.id).unwrap().unwrap();
+        assert_eq!(thumb.width, 256);
+        assert_eq!(thumb.encrypted_webp, vec![1, 2, 3, 4]);
+
+        let job = TransferJobRecord {
+            id: "job-1".to_owned(),
+            direction: TransferDirection::Upload,
+            node_id: None,
+            local_path: "C:\\tmp\\a.jpg".to_owned(),
+            target_parent: Some(sub_dir.id.clone()),
+            status: TransferStatus::Running,
+            bytes_total: 1024,
+            bytes_done: 512,
+            resume_state: None,
+            error_message: None,
+            updated_at: 30,
+        };
+        db.insert_transfer_job(&job).unwrap();
+        assert_eq!(db.reset_interrupted_jobs_to_queued(31).unwrap(), 1);
+        assert_eq!(
+            db.get_transfer_job("job-1").unwrap().unwrap().status,
+            TransferStatus::Queued
+        );
+        db.update_transfer_job(
+            "job-1",
+            TransferStatus::Completed,
+            1024,
+            1024,
+            None,
+            None,
+            32,
+        )
+        .unwrap();
+        assert_eq!(db.clear_finished_transfer_jobs().unwrap(), 1);
+        assert!(db.list_transfer_jobs(10).unwrap().is_empty());
     }
 }

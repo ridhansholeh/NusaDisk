@@ -31,7 +31,7 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(WindowBounds::Maximized(bounds)),
                 window_min_size: Some(Size {
                     width: px(900.0),
                     height: px(600.0),

@@ -242,6 +242,7 @@ impl Render for UnlockView {
                             .w_full()
                             .primary()
                             .loading(self.is_unlocking)
+                            .when(!self.is_unlocking, |b| b.cursor_pointer())
                             .icon(LucideIcon::LockOpen)
                             .label(tr(cx, TextKey::ActionUnlockVault))
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
@@ -251,6 +252,7 @@ impl Render for UnlockView {
                             Button::new("unlock-toggle-mode")
                                 .ghost()
                                 .disabled(self.is_unlocking)
+                                .when(!self.is_unlocking, |b| b.cursor_pointer())
                                 .label(toggle_label)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.use_recovery_key = !this.use_recovery_key;
