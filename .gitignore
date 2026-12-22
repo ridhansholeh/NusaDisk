@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+
+# Local vault databases & Telegram sessions (never commit!)
+*.db
+*.db-wal
+*.db-shm
+*.session
+
+# Environment files & local secrets
+.env
+.env.*
+
+# Bundled sidecar binaries (distributed via release packages)
+sidecars/*.exe
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

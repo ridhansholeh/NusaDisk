@@ -1,0 +1,50 @@
+//! Shared UI tokens, i18n, formatting helpers, dan tipe lintas-fitur untuk NusaDisk.
+
+pub mod format;
+pub mod i18n;
+pub mod theme;
+
+pub use format::format_bytes;
+pub use i18n::{AppLocale, Locale, TextKey, current_locale, set_locale, t, tr};
+pub use theme::apply_nusadisk_theme;
+
+/// Kategori filter utama pada Sidebar dan Explorer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ExplorerFilter {
+    #[default]
+    All,
+    Photos,
+    Videos,
+    IsoArchives,
+}
+
+impl ExplorerFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Photos, Self::Videos, Self::IsoArchives];
+
+    pub fn label_key(self) -> TextKey {
+        match self {
+            Self::All => TextKey::NavAllFiles,
+            Self::Photos => TextKey::NavPhotos,
+            Self::Videos => TextKey::NavVideos,
+            Self::IsoArchives => TextKey::NavIsoArchives,
+        }
+    }
+
+    pub fn description_key(self) -> TextKey {
+        match self {
+            Self::All => TextKey::ExplorerFilterAllDesc,
+            Self::Photos => TextKey::ExplorerFilterPhotosDesc,
+            Self::Videos => TextKey::ExplorerFilterVideosDesc,
+            Self::IsoArchives => TextKey::ExplorerFilterIsoDesc,
+        }
+    }
+
+    pub fn element_id(self) -> &'static str {
+        match self {
+            Self::All => "nav-filter-all",
+            Self::Photos => "nav-filter-photos",
+            Self::Videos => "nav-filter-videos",
+            Self::IsoArchives => "nav-filter-iso-archives",
+        }
+    }
+}

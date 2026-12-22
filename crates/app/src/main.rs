@@ -1,0 +1,48 @@
+//! Entry point aplikasi desktop native **NusaDisk**.
+
+mod shell;
+
+use gpui_kit::{
+    AppContext as _, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions, component::ThemeMode,
+    px, size,
+};
+use nusadisk_shared::{AppLocale, Locale, apply_nusadisk_theme};
+use tracing_subscriber::EnvFilter;
+
+use crate::shell::NusaDiskShell;
+
+const WINDOW_TITLE: &str = "NusaDisk — Virtual Disk Terenkripsi Berbasis Telegram";
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    gpui_kit::application()
+        // AllAssets menyediakan katalog Lucide lengkap untuk ikon navigasi & status.
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(AppLocale(Locale::Id));
+            apply_nusadisk_theme(ThemeMode::Dark, cx);
+
+            let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(Size {
+                    width: px(900.0),
+                    height: px(600.0),
+                }),
+                titlebar: Some(gpui_kit::TitlebarOptions {
+                    title: Some(WINDOW_TITLE.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(NusaDiskShell::new))
+                .detach_and_log_err(cx);
+        });
+}

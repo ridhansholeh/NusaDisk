@@ -1,0 +1,23 @@
+[package]
+name = "nusadisk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "nusadisk"
+path = "src/main.rs"
+
+[dependencies]
+async-channel.workspace = true
+gpui-kit.workspace = true
+nusadisk-core.workspace = true
+nusadisk-explorer.workspace = true
+nusadisk-settings.workspace = true
+nusadisk-shared.workspace = true
+nusadisk-transfers.workspace = true
+nusadisk-vfs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
