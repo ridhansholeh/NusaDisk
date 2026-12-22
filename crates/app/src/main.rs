@@ -1,5 +1,6 @@
 //! Entry point aplikasi desktop native **NusaDisk**.
 
+mod assets;
 mod shell;
 
 use gpui_kit::{
@@ -21,8 +22,8 @@ fn main() {
         .init();
 
     gpui_kit::application()
-        // AllAssets menyediakan katalog Lucide lengkap untuk ikon navigasi & status.
-        .with_assets(gpui_kit::assets::AllAssets)
+        // NusaDiskAssets menyajikan logo brand Origami Vault sekaligus katalog Lucide lengkap.
+        .with_assets(assets::NusaDiskAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             cx.set_global(AppLocale(Locale::Id));

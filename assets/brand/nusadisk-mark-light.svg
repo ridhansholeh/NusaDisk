@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="NusaDisk Origami Vault Mark (Light)">
+  <defs>
+    <linearGradient id="nd-mark-light-ring" x1="40" y1="42" x2="216" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#78350F"/>
+    </linearGradient>
+    <linearGradient id="nd-mark-light-left" x1="84" y1="84" x2="141" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#92400E"/>
+    </linearGradient>
+    <linearGradient id="nd-mark-light-right" x1="115" y1="84" x2="172" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+  </defs>
+  <path d="M 110.95 208.21 A 82 82 0 1 1 145.05 208.21" fill="none" stroke="url(#nd-mark-light-ring)" stroke-width="14" stroke-linecap="butt"/>
+  <rect x="124" y="196" width="8" height="21" rx="4" fill="#D97706"/>
+  <path d="M 100.95 186.00 A 64 64 0 1 1 155.05 186.00" fill="none" stroke="#B45309" stroke-width="2.5" stroke-linecap="round" opacity="0.36"/>
+  <rect x="126.5" y="54" width="3" height="8" rx="1.5" fill="#92400E" opacity="0.72"/>
+  <polygon points="84,170 84,84 105,84 141,170 121,170 105,130 105,170" fill="url(#nd-mark-light-left)"/>
+  <polygon points="115,84 135,84 151,124 151,84 172,84 172,170 151,170" fill="url(#nd-mark-light-right)"/>
+</svg>

@@ -4379,6 +4379,7 @@ name = "nusadisk"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "gpui-kit",
  "nusadisk-core",
  "nusadisk-explorer",

@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="NusaDisk — Virtual Disk Terenkripsi Berbasis Telegram">
+  <defs>
+    <linearGradient id="nd-banner-dark-bg" x1="0" y1="0" x2="1280" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14110E"/>
+      <stop offset="55%" stop-color="#181410"/>
+      <stop offset="100%" stop-color="#1C1813"/>
+    </linearGradient>
+    <radialGradient id="nd-banner-dark-glow" cx="18%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#D97706" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#14110E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="nd-banner-dark-icon-bg" x1="24" y1="12" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#211C16"/>
+      <stop offset="55%" stop-color="#171410"/>
+      <stop offset="100%" stop-color="#100E0B"/>
+    </linearGradient>
+    <radialGradient id="nd-banner-dark-icon-glow" cx="50%" cy="32%" r="60%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#100E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="nd-banner-dark-rim" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.42"/>
+      <stop offset="50%" stop-color="#D97706" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="nd-banner-dark-ring" x1="40" y1="42" x2="216" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="nd-banner-dark-left" x1="84" y1="84" x2="141" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="nd-banner-dark-right" x1="115" y1="84" x2="172" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="360" rx="18" fill="url(#nd-banner-dark-bg)"/>
+  <rect width="1280" height="360" rx="18" fill="url(#nd-banner-dark-glow)"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="17.25" fill="none" stroke="#F59E0B" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <!-- Subtle background platter arcs -->
+  <g fill="none" stroke="#F59E0B" stroke-linecap="round">
+    <circle cx="1140" cy="180" r="210" stroke-width="1.5" stroke-opacity="0.09"/>
+    <circle cx="1140" cy="180" r="265" stroke-width="1" stroke-opacity="0.06"/>
+    <path d="M 1018 46 A 180 180 0 0 1 1280 280" stroke-width="2" stroke-opacity="0.08"/>
+  </g>
+
+  <!-- App Icon (Origami Vault) -->
+  <g transform="translate(88 86) scale(0.735)">
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#nd-banner-dark-icon-bg)"/>
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#nd-banner-dark-icon-glow)"/>
+    <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="53.25" fill="none" stroke="url(#nd-banner-dark-rim)" stroke-width="1.5"/>
+    <g transform="translate(128 128) scale(0.95) translate(-128 -128)">
+      <path d="M 110.95 208.21 A 82 82 0 1 1 145.05 208.21" fill="none" stroke="url(#nd-banner-dark-ring)" stroke-width="14" stroke-linecap="butt"/>
+      <rect x="124" y="196" width="8" height="21" rx="4" fill="#FDE047"/>
+      <path d="M 100.95 186.00 A 64 64 0 1 1 155.05 186.00" fill="none" stroke="#F59E0B" stroke-width="2.5" stroke-linecap="round" opacity="0.36"/>
+      <rect x="126.5" y="54" width="3" height="8" rx="1.5" fill="#FDE047" opacity="0.7"/>
+      <polygon points="84,170 84,84 105,84 141,170 121,170 105,130 105,170" fill="url(#nd-banner-dark-left)"/>
+      <polygon points="115,84 135,84 151,124 151,84 172,84 172,170 151,170" fill="url(#nd-banner-dark-right)"/>
+    </g>
+  </g>
+
+  <!-- Wordmark & Taglines -->
+  <g font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif">
+    <text x="316" y="160" font-size="68" font-weight="700" letter-spacing="-1.5" fill="#F5EFE6">Nusa<tspan fill="#FBBF24">Disk</tspan></text>
+    <text x="318" y="210" font-size="25" font-weight="500" fill="#E2D7C7">Virtual Disk Terenkripsi Berbasis Telegram</text>
+    <text x="318" y="246" font-size="16" font-weight="400" letter-spacing="0.3" fill="#A69886">Encrypted Virtual Disk Backed by Telegram · 100% Pure Rust</text>
+    <rect x="318" y="272" width="64" height="3" rx="1.5" fill="#F59E0B" opacity="0.85"/>
+  </g>
+</svg>

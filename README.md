@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/nusadisk-banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/nusadisk-banner-light.svg">
+  <img alt="NusaDisk — Virtual Disk Terenkripsi Berbasis Telegram" src="assets/brand/nusadisk-banner-dark.svg" width="100%">
+</picture>
+
 # NusaDisk
 
 **Virtual Disk Terenkripsi Berbasis Telegram**  
@@ -33,6 +39,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p nusadisk
 ```
+
+## Aset Brand (`assets/brand/`)
+
+Identitas visual **Origami Vault** (*Nusantara Geometric Monogram* — cincin platter + celah kunci *keyway* + monogram `N` lipatan diagonal) beraksen **Warm Amber / Gold**:
+
+- `nusadisk-icon.svg` / `nusadisk-icon-16.svg` — Master App Icon (squircle) & versi *optical* `16×16`
+- `nusadisk.ico` / `nusadisk-256.png` — Ikon Windows multi-ukuran (`16, 24, 32, 48, 64, 256 px`), tertanam di `nusadisk.exe`
+- `nusadisk-mark-dark.svg` / `nusadisk-mark-light.svg` / `nusadisk-mark-mono.svg` — Logo mark tanpa latar untuk UI & dokumentasi
+- `nusadisk-tray-default.svg` / `mounted` / `syncing` / `light` — Ikon System Tray `16×16`
+- `nusadisk-banner-dark.svg` / `nusadisk-banner-light.svg` — Header README & social preview
 
 ## Lisensi
 

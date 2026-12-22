@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-label="NusaDisk Tray Icon (Syncing)">
+  <path d="M 6.1 13.7 A 6 6 0 1 1 9.9 13.7" fill="none" stroke="#F59E0B" stroke-width="1.85" stroke-linecap="butt"/>
+  <rect x="7.3" y="12.6" width="1.4" height="2.4" rx="0.7" fill="#FDE047"/>
+  <polygon points="5.0,10.8 5.0,5.2 6.6,5.2 8.7,10.8 7.2,10.8 6.4,8.6 6.4,10.8" fill="#F59E0B" opacity="0.9"/>
+  <polygon points="7.5,5.2 9.0,5.2 9.6,7.0 9.6,5.2 11.0,5.2 11.0,10.8 9.4,10.8" fill="#FDE047"/>
+  <circle cx="12.6" cy="12.6" r="2.6" fill="#FDE047" stroke="#161412" stroke-width="1.1"/>
+</svg>

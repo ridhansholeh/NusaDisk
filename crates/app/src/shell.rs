@@ -12,7 +12,7 @@ use gpui_kit::{
         status_bar::StatusBar,
         v_flex,
     },
-    div, px,
+    div, img, px,
 };
 use nusadisk_core::{EngineCommand, EngineEvent, EngineHandle, EngineStatus};
 use nusadisk_explorer::ExplorerPanel;
@@ -23,6 +23,8 @@ use nusadisk_shared::{
 use nusadisk_transfers::TransferPanel;
 use nusadisk_vfs::{DEFAULT_DRIVE_LETTER, is_winfsp_installed};
 use tracing::{error, info};
+
+use crate::assets::{BRAND_MARK_DARK_PATH, BRAND_MARK_LIGHT_PATH};
 
 /// Ukuran cache LRU default (5 GiB).
 const DEFAULT_CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -114,6 +116,11 @@ impl NusaDiskShell {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = current_locale(cx);
         let is_dark = cx.theme().is_dark();
+        let brand_mark = if is_dark {
+            BRAND_MARK_DARK_PATH
+        } else {
+            BRAND_MARK_LIGHT_PATH
+        };
 
         h_flex()
             .w_full()
@@ -126,17 +133,7 @@ impl NusaDiskShell {
             .child(
                 h_flex()
                     .gap_2p5()
-                    .child(
-                        div()
-                            .p_1p5()
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().primary)
-                            .child(
-                                Icon::new(LucideIcon::HardDrive)
-                                    .small()
-                                    .text_color(cx.theme().primary_foreground),
-                            ),
-                    )
+                    .child(img(brand_mark).size(px(30.0)))
                     .child(
                         v_flex()
                             .child(

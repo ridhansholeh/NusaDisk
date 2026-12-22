@@ -32,3 +32,9 @@ nusadisk-shared = { path = "crates/shared" }
 nusadisk-explorer = { path = "crates/explorer" }
 nusadisk-transfers = { path = "crates/transfers" }
 nusadisk-settings = { path = "crates/settings" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
