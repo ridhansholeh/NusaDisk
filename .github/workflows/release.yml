@@ -19,7 +19,7 @@ env:
   CARGO_INCREMENTAL: "0"
   LIBCLANG_PATH: C:\Program Files\LLVM\bin
   WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
-  FFMPEG_LGPL_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip
+  FFMPEG_LGPL_FALLBACK_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip
 
 jobs:
   release-windows:
@@ -75,10 +75,41 @@ jobs:
 
       - name: Download & extract LGPL ffmpeg.exe sidecar
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ffmpegUrl = $env:FFMPEG_LGPL_FALLBACK_URL
+          try {
+            $headers = @{
+              "Accept"     = "application/vnd.github+json"
+              "User-Agent" = "NusaDisk-Release"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+              $headers["Authorization"] = "Bearer $env:GH_TOKEN"
+            }
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers $headers
+            $matched = $release.assets |
+              ForEach-Object {
+                if ($_.name -match '^ffmpeg-n(\d+\.\d+)-latest-win64-lgpl-\1\.zip$') {
+                  [pscustomobject]@{
+                    Version = [version]$Matches[1]
+                    Url     = $_.browser_download_url
+                  }
+                }
+              } |
+              Sort-Object Version -Descending |
+              Select-Object -First 1
+            if ($matched -and $matched.Url) {
+              $ffmpegUrl = $matched.Url
+            }
+          } catch {
+            Write-Warning "Gagal membaca daftar aset BtbN FFmpeg via API ($_); memakai URL fallback."
+          }
+
+          Write-Host "Downloading FFmpeg LGPL from: $ffmpegUrl"
           $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl.zip"
           $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl"
-          Invoke-WebRequest -Uri $env:FFMPEG_LGPL_URL -OutFile $zipPath
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
           $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
@@ -121,6 +152,9 @@ jobs:
           }
           $ver = "${{ steps.ver.outputs.version }}"
           & $isccPath "/DAppVersion=$ver" "/DSourceDir=..\dist\staging" "/DOutputDir=..\dist" "installer\nusadisk.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup (ISCC) gagal dengan exit code $LASTEXITCODE."
+          }
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
@@ -155,6 +189,10 @@ jobs:
           $minisignZip = Join-Path $env:RUNNER_TEMP "minisign.zip"
           $minisignDir = Join-Path $env:RUNNER_TEMP "minisign"
           Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip" -OutFile $minisignZip
+          $minisignHash = (Get-FileHash -Path $minisignZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($minisignHash -ne "37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479") {
+            throw "SHA-256 minisign-0.12-win64.zip tidak cocok: $minisignHash"
+          }
           Expand-Archive -Path $minisignZip -DestinationPath $minisignDir -Force
           $minisignExe = (Get-ChildItem -Path $minisignDir -Recurse -Filter "minisign.exe" | Select-Object -First 1).FullName
 
@@ -165,6 +203,9 @@ jobs:
               & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig"
             } else {
               $env:SIGNING_PASSWORD | & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig"
+            }
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\SHA256SUMS.txt.minisig")) {
+              throw "Penandatanganan Minisign gagal (exit code $LASTEXITCODE)."
             }
           } finally {
             if (Test-Path $keyFile) { Remove-Item -Force $keyFile }
