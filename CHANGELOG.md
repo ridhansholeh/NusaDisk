@@ -2,6 +2,16 @@
 
 Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 
+## [Unreleased]
+
+### Ditambahkan
+
+### Diubah
+
+### Diperbaiki
+
+### Keamanan
+
 ## [0.1.1] — 2026-12-23
 
 Perbaikan kualitas pengalaman pengguna pasca-rilis `v0.1.0` dan penguatan alur rilis publik.

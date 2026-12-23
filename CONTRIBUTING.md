@@ -29,3 +29,34 @@ cargo test --workspace
 ```
 
 Dengan mengirimkan pull request, Anda setuju kontribusi Anda dilisensikan di bawah dual-license **`MIT OR Apache-2.0`**.
+
+## Alur Rilis (Release Process)
+
+NusaDisk menggunakan pola **rilis mingguan (*weekly release train*)** dengan pengembangan harian di branch `main`:
+
+- **Jadwal rilis**: Akhir pekan (**Sabtu / Minggu**). Jika tidak ada perubahan yang berdampak ke pengguna di `## [Unreleased]`, rilis minggu tersebut dilewati.
+- **Catatan perubahan harian**: Setiap fitur, perbaikan, atau perubahan penting yang masuk ke `main` wajib dicatat ringkas di bawah `## [Unreleased]` pada `CHANGELOG.md`.
+- **Konvensi versi (SemVer `0.x.y`)**:
+  - `0.MINOR.0` — rilis mingguan yang berisi fitur baru atau perubahan UX.
+  - `0.MINOR.PATCH` — rilis mingguan khusus *bugfix*/*polish*, atau *hotfix* darurat tengah minggu (branch `hotfix/vX.Y.Z` dari tag stabil terakhir untuk *crash* fatal, risiko korup data, gagal mount WinFsp, isu keamanan, atau auto-updater rusak).
+- **Pre-release / RC**: Gunakan suffix seperti `0.2.0-rc.1` untuk uji coba perubahan besar. Workflow rilis otomatis menandainya sebagai pre-release dan auto-updater stabil mengabaikannya.
+
+### Memotong Rilis Lokal
+
+Gunakan `scripts/cut-release.ps1` untuk validasi, bump versi (`Cargo.toml`, `Cargo.lock`, `installer/nusadisk.iss`), promosi `CHANGELOG.md`, pemeriksaan `fmt`/`clippy`/`test`, serta pembuatan commit & annotated tag lokal:
+
+```powershell
+# Simulasi tanpa mengubah file atau git
+pwsh -NoProfile -File scripts/cut-release.ps1 -Bump minor -DryRun
+
+# Rilis mingguan berfitur (0.MINOR.0)
+pwsh -NoProfile -File scripts/cut-release.ps1 -Bump minor
+
+# Rilis bugfix / hotfix (0.MINOR.PATCH)
+pwsh -NoProfile -File scripts/cut-release.ps1 -Bump patch
+
+# Rilis pre-release / RC eksplisit
+pwsh -NoProfile -File scripts/cut-release.ps1 -Version 0.2.0-rc.1
+```
+
+Script **tidak** otomatis melakukan `git push` kecuali flag `-Push` diberikan secara eksplisit. Pushing tag `vX.Y.Z` akan memicu `.github/workflows/release.yml` untuk membangun, menandatangani dengan Minisign, dan memublikasikan rilis di GitHub Releases.
