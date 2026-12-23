@@ -20,6 +20,11 @@ use crate::vault::META_WRAPPED_ROOT_KEY;
 
 /// Awalan caption pesan Telegram untuk snapshot indeks.
 pub const INDEX_SNAPSHOT_CAPTION_PREFIX: &str = "NUSADISK_INDEX_v1";
+/// Jumlah generasi snapshot `.ndidx` yang dipertahankan pada mode normal
+/// (1 pinned terbaru + 2 rollback point di riwayat channel).
+pub const NORMAL_SNAPSHOT_RETENTION: usize = 3;
+/// Jendela debounce (detik) untuk mutasi biasa sebelum mengunggah snapshot baru.
+pub const BACKUP_DEBOUNCE_SECS: u64 = 12;
 const INDEX_SNAPSHOT_MAGIC: &[u8; 8] = b"NDIDX001";
 const INDEX_KEY_CONTEXT: &str = "nusadisk-index-v1";
 const NONCE_LEN: usize = 24;
@@ -28,6 +33,8 @@ const NONCE_LEN: usize = 24;
 pub const META_LAST_SNAPSHOT_MSG_ID: &str = "last_snapshot_msg_id";
 /// Key metadata SQLite untuk timestamp Unix snapshot terakhir.
 pub const META_LAST_SNAPSHOT_AT: &str = "last_snapshot_at";
+/// Key metadata SQLite untuk ID pesan snapshot terbaru yang menunggu di-pin ulang.
+pub const META_PENDING_PIN_MSG_ID: &str = "pending_pin_snapshot_msg_id";
 
 /// Ringkasan hasil backup snapshot indeks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +42,17 @@ pub struct SnapshotBackupOutcome {
     pub message_id: i64,
     pub cipher_size: u64,
     pub created_at: i64,
+}
+
+/// Ringkasan backup snapshot lengkap beserta hasil unpin & pruning versi lama.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotBackupResult {
+    pub outcome: SnapshotBackupOutcome,
+    pub pinned: bool,
+    pub pin_retry_after_secs: Option<u64>,
+    pub unpinned_count: usize,
+    pub deleted_old_snapshots: usize,
+    pub queued_old_snapshots: usize,
 }
 
 /// Error backup atau restore snapshot indeks.
@@ -66,16 +84,11 @@ fn derive_index_key(root_key: &RootKey) -> [u8; 32] {
     blake3::derive_key(INDEX_KEY_CONTEXT, root_key.as_bytes())
 }
 
-/// Membuat snapshot konsisten SQLite (tanpa `bot_workers` & `transfer_jobs`),
-/// mengompresi dengan `zstd`, mengenkripsi dengan kunci turunan `RootKey`,
-/// mengunggah & mem-pin ke `channel`.
-pub async fn backup_index_snapshot(
+fn build_encrypted_snapshot_envelope(
     db: &VaultDb,
-    transport: &dyn BlobTransport,
     root_key: &RootKey,
-    channel: &TelegramChannelInfo,
     now: i64,
-) -> Result<SnapshotBackupOutcome, RecoveryError> {
+) -> Result<(String, String, Vec<u8>), RecoveryError> {
     let wrapped_json = db
         .get_meta(META_WRAPPED_ROOT_KEY)?
         .ok_or(RecoveryError::MissingWrappedRootKey)?;
@@ -129,6 +142,20 @@ pub async fn backup_index_snapshot(
         "{INDEX_SNAPSHOT_CAPTION_PREFIX} ts={now} bytes={}",
         envelope.len()
     );
+    Ok((filename, caption, envelope))
+}
+
+/// Membuat snapshot konsisten SQLite (tanpa `bot_workers` & `transfer_jobs`),
+/// mengompresi dengan `zstd`, mengenkripsi dengan kunci turunan `RootKey`,
+/// mengunggah & mem-pin ke `channel`.
+pub async fn backup_index_snapshot(
+    db: &VaultDb,
+    transport: &dyn BlobTransport,
+    root_key: &RootKey,
+    channel: &TelegramChannelInfo,
+    now: i64,
+) -> Result<SnapshotBackupOutcome, RecoveryError> {
+    let (filename, caption, envelope) = build_encrypted_snapshot_envelope(db, root_key, now)?;
     let uploaded = transport
         .upload_and_pin_snapshot(channel, &filename, &caption, &envelope)
         .await?;
@@ -144,6 +171,201 @@ pub async fn backup_index_snapshot(
         cipher_size: uploaded.cipher_size,
         created_at: now,
     })
+}
+
+/// Mengunggah snapshot indeks baru dengan urutan **delete-before-unpin** agar
+/// tidak memicu `FLOOD_WAIT` pada `messages.updatePinnedMessage`, serta
+/// menyimpan `META_PENDING_PIN_MSG_ID` untuk retry otomatis bila pin gagal.
+pub async fn backup_index_snapshot_with_retention(
+    db: &VaultDb,
+    transport: &dyn BlobTransport,
+    root_key: &RootKey,
+    channel: &TelegramChannelInfo,
+    now: i64,
+    purge_old_snapshots: bool,
+) -> Result<SnapshotBackupResult, RecoveryError> {
+    let (filename, caption, envelope) = build_encrypted_snapshot_envelope(db, root_key, now)?;
+    let uploaded = transport
+        .upload_snapshot_document(channel, &filename, &caption, &envelope)
+        .await?;
+    let outcome = SnapshotBackupOutcome {
+        message_id: uploaded.message_id,
+        cipher_size: uploaded.cipher_size,
+        created_at: now,
+    };
+
+    let _ = db.set_meta(META_LAST_SNAPSHOT_MSG_ID, &outcome.message_id.to_le_bytes());
+    let _ = db.set_meta(META_LAST_SNAPSHOT_AT, &now.to_le_bytes());
+
+    let mut unpinned_count = 0usize;
+    let mut deleted_old_snapshots = 0usize;
+    let mut queued_old_snapshots = 0usize;
+
+    let older = match transport
+        .list_snapshot_messages(channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+        .await
+    {
+        Ok(list) => list
+            .into_iter()
+            .filter(|m| m.message_id != outcome.message_id)
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            tracing::warn!(?err, "failed to list existing index snapshots for pruning");
+            Vec::new()
+        }
+    };
+
+    // Langkah A: hapus snapshot lama TERLEBIH DAHULU.
+    // Menghapus pesan di Telegram otomatis melepas pin tanpa memanggil updatePinnedMessage.
+    let keep_old = if purge_old_snapshots {
+        0
+    } else {
+        NORMAL_SNAPSHOT_RETENTION.saturating_sub(1)
+    };
+    let (retained, to_delete) = if older.len() > keep_old {
+        older.split_at(keep_old)
+    } else {
+        (older.as_slice(), &[][..])
+    };
+    let to_delete_ids: Vec<i64> = to_delete.iter().map(|m| m.message_id).collect();
+    if !to_delete_ids.is_empty() {
+        let _ = db.enqueue_pending_telegram_deletes(
+            channel.channel_id,
+            &to_delete_ids,
+            "snapshot",
+            now,
+        );
+        match transport.delete_messages(channel, &to_delete_ids).await {
+            Ok(_) => {
+                let _ = db.remove_pending_telegram_deletes(channel.channel_id, &to_delete_ids);
+                deleted_old_snapshots = to_delete_ids.len();
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let _ = db.record_pending_telegram_delete_error(
+                    channel.channel_id,
+                    &to_delete_ids,
+                    &err_str,
+                );
+                queued_old_snapshots = to_delete_ids.len();
+                tracing::warn!(
+                    ?err,
+                    count = to_delete_ids.len(),
+                    "failed to delete old index snapshots; queued for retry"
+                );
+            }
+        }
+    }
+
+    // Langkah B: pin snapshot terbaru. Hanya unpin retained snapshot jika pin baru sukses.
+    let (pinned, pin_retry_after_secs) =
+        match transport.pin_message(channel, outcome.message_id).await {
+            Ok(()) => {
+                let _ = db.delete_meta(META_PENDING_PIN_MSG_ID);
+                for msg in retained {
+                    if msg.is_pinned {
+                        match transport.unpin_message(channel, msg.message_id).await {
+                            Ok(()) => unpinned_count += 1,
+                            Err(TelegramError::FloodWait { seconds }) => {
+                                tracing::warn!(
+                                    seconds,
+                                    message_id = msg.message_id,
+                                    "unpinning retained snapshot hit flood wait; stopping"
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    ?err,
+                                    message_id = msg.message_id,
+                                    "failed to unpin retained index snapshot"
+                                );
+                            }
+                        }
+                    }
+                }
+                (true, None)
+            }
+            Err(err) => {
+                let retry_after = match err {
+                    TelegramError::FloodWait { seconds } => seconds.saturating_add(2),
+                    _ => 30,
+                };
+                let _ = db.set_meta(META_PENDING_PIN_MSG_ID, &outcome.message_id.to_le_bytes());
+                tracing::warn!(
+                    ?err,
+                    message_id = outcome.message_id,
+                    retry_after_secs = retry_after,
+                    "failed to pin new index snapshot; scheduled automatic retry"
+                );
+                (false, Some(retry_after))
+            }
+        };
+
+    Ok(SnapshotBackupResult {
+        outcome,
+        pinned,
+        pin_retry_after_secs,
+        unpinned_count,
+        deleted_old_snapshots,
+        queued_old_snapshots,
+    })
+}
+
+/// Mencoba ulang pin snapshot terbaru yang tertunda di `META_PENDING_PIN_MSG_ID`.
+/// Mengembalikan `None` bila selesai (atau tidak ada pending pin), atau
+/// `Some(delay_secs)` bila masih perlu diulang nanti.
+pub async fn retry_pending_snapshot_pin(
+    db: &VaultDb,
+    transport: &dyn BlobTransport,
+    channel: &TelegramChannelInfo,
+) -> Option<u64> {
+    let pending_id = db
+        .get_meta(META_PENDING_PIN_MSG_ID)
+        .ok()
+        .flatten()
+        .and_then(|b| b.try_into().ok())
+        .map(i64::from_le_bytes)?;
+
+    let latest_id = load_last_snapshot_meta(db).1;
+    let target_id = latest_id
+        .filter(|&id| id > pending_id)
+        .unwrap_or(pending_id);
+
+    match transport.pin_message(channel, target_id).await {
+        Ok(()) => {
+            let _ = db.delete_meta(META_PENDING_PIN_MSG_ID);
+            if let Ok(list) = transport
+                .list_snapshot_messages(channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+                .await
+            {
+                for msg in list
+                    .into_iter()
+                    .filter(|m| m.message_id != target_id && m.is_pinned)
+                    .take(NORMAL_SNAPSHOT_RETENTION)
+                {
+                    if let Err(err) = transport.unpin_message(channel, msg.message_id).await {
+                        tracing::warn!(
+                            ?err,
+                            message_id = msg.message_id,
+                            "failed to unpin older snapshot during pin retry"
+                        );
+                        break;
+                    }
+                }
+            }
+            None
+        }
+        Err(TelegramError::FloodWait { seconds }) => Some(seconds.saturating_add(2)),
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                message_id = target_id,
+                "retrying snapshot pin failed; will retry later"
+            );
+            Some(30)
+        }
+    }
 }
 
 /// Mengunduh, mendekripsi, memverifikasi integritas, dan memulihkan snapshot
@@ -381,6 +603,205 @@ mod tests {
 
         drop(src_db);
         drop(restored_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_with_retention_unpins_legacy_and_keeps_three_normal_snapshots() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-ret-norm-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let channel = TelegramChannelInfo {
+            channel_id: 777,
+            access_hash: 1,
+            title: "Ret Vault".to_owned(),
+        };
+        let transport = MockBlobTransport::new();
+        let db = VaultDb::open(&db_path).unwrap();
+        let (root_key, _) = initialize_new_vault(
+            &db,
+            "strong-passphrase-123",
+            Some(&channel),
+            KdfParams::fast_for_tests(),
+        )
+        .unwrap();
+
+        // Simulasikan 5 snapshot legacy yang semuanya ter-pin.
+        let mut legacy_ids = Vec::new();
+        for ts in 1..=5 {
+            let out = backup_index_snapshot(&db, &transport, &root_key, &channel, ts)
+                .await
+                .unwrap();
+            legacy_ids.push(out.message_id);
+        }
+        assert_eq!(transport.pinned_message_ids(channel.channel_id).len(), 5);
+
+        // Backup mode normal -> hanya 1 pin terbaru aktif & sisa 3 generasi.
+        // Delete-before-unpin: 3 snapshot paling lama langsung dihapus (tanpa unpin),
+        // sehingga hanya 2 snapshot retained yang perlu di-unpin.
+        let res =
+            backup_index_snapshot_with_retention(&db, &transport, &root_key, &channel, 6, false)
+                .await
+                .unwrap();
+        assert!(res.pinned);
+        assert_eq!(res.pin_retry_after_secs, None);
+        assert_eq!(res.unpinned_count, 2);
+        assert_eq!(transport.unpin_call_count(), 2);
+        assert_eq!(res.deleted_old_snapshots, 3);
+        assert_eq!(res.queued_old_snapshots, 0);
+        assert_eq!(
+            transport.pinned_message_ids(channel.channel_id),
+            vec![res.outcome.message_id]
+        );
+        let remaining = transport
+            .list_snapshot_messages(&channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), NORMAL_SNAPSHOT_RETENTION);
+        assert_eq!(remaining[0].message_id, res.outcome.message_id);
+        assert_eq!(db.count_pending_telegram_deletes().unwrap(), 0);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_with_retention_purge_mode_cleans_all_old_snapshots() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-ret-purge-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let channel = TelegramChannelInfo {
+            channel_id: 888,
+            access_hash: 1,
+            title: "Purge Vault".to_owned(),
+        };
+        let transport = MockBlobTransport::new();
+        let db = VaultDb::open(&db_path).unwrap();
+        let (root_key, _) = initialize_new_vault(
+            &db,
+            "strong-passphrase-123",
+            Some(&channel),
+            KdfParams::fast_for_tests(),
+        )
+        .unwrap();
+
+        for ts in 1..=3 {
+            backup_index_snapshot(&db, &transport, &root_key, &channel, ts)
+                .await
+                .unwrap();
+        }
+
+        // Mode purge: seluruh 3 snapshot lama langsung dihapus tanpa 1 pun panggilan unpin.
+        let res =
+            backup_index_snapshot_with_retention(&db, &transport, &root_key, &channel, 10, true)
+                .await
+                .unwrap();
+        assert!(res.pinned);
+        assert_eq!(res.unpinned_count, 0);
+        assert_eq!(transport.unpin_call_count(), 0);
+        assert_eq!(res.deleted_old_snapshots, 3);
+        let remaining = transport
+            .list_snapshot_messages(&channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].message_id, res.outcome.message_id);
+        assert!(remaining[0].is_pinned);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_with_retention_deletes_before_unpin_to_avoid_unpin_storm() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-ret-storm-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let channel = TelegramChannelInfo {
+            channel_id: 901,
+            access_hash: 1,
+            title: "Storm Vault".to_owned(),
+        };
+        let transport = MockBlobTransport::new();
+        let db = VaultDb::open(&db_path).unwrap();
+        let (root_key, _) = initialize_new_vault(
+            &db,
+            "strong-passphrase-123",
+            Some(&channel),
+            KdfParams::fast_for_tests(),
+        )
+        .unwrap();
+
+        for ts in 1..=10 {
+            backup_index_snapshot(&db, &transport, &root_key, &channel, ts)
+                .await
+                .unwrap();
+        }
+        assert_eq!(transport.pinned_message_ids(channel.channel_id).len(), 10);
+
+        let res =
+            backup_index_snapshot_with_retention(&db, &transport, &root_key, &channel, 11, false)
+                .await
+                .unwrap();
+        assert!(res.pinned);
+        assert_eq!(res.deleted_old_snapshots, 8);
+        assert_eq!(transport.unpin_call_count(), 2);
+        assert_eq!(
+            transport.pinned_message_ids(channel.channel_id),
+            vec![res.outcome.message_id]
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_with_retention_schedules_pin_retry_on_flood_wait_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-pin-retry-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let channel = TelegramChannelInfo {
+            channel_id: 902,
+            access_hash: 1,
+            title: "Retry Vault".to_owned(),
+        };
+        let transport = MockBlobTransport::new();
+        let db = VaultDb::open(&db_path).unwrap();
+        let (root_key, _) = initialize_new_vault(
+            &db,
+            "strong-passphrase-123",
+            Some(&channel),
+            KdfParams::fast_for_tests(),
+        )
+        .unwrap();
+
+        let prev = backup_index_snapshot(&db, &transport, &root_key, &channel, 1)
+            .await
+            .unwrap();
+        transport.fail_next_pin_with_flood_wait(421);
+
+        let res =
+            backup_index_snapshot_with_retention(&db, &transport, &root_key, &channel, 2, false)
+                .await
+                .unwrap();
+        assert!(!res.pinned);
+        assert_eq!(res.pin_retry_after_secs, Some(423));
+        assert!(db.get_meta(META_PENDING_PIN_MSG_ID).unwrap().is_some());
+        // Pin lama tidak dilepas selama pin baru gagal.
+        assert_eq!(
+            transport.pinned_message_ids(channel.channel_id),
+            vec![prev.message_id]
+        );
+
+        let retry = retry_pending_snapshot_pin(&db, &transport, &channel).await;
+        assert_eq!(retry, None);
+        assert!(db.get_meta(META_PENDING_PIN_MSG_ID).unwrap().is_none());
+        assert_eq!(
+            transport.pinned_message_ids(channel.channel_id),
+            vec![res.outcome.message_id]
+        );
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

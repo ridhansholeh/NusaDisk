@@ -16,6 +16,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         dialog::DialogFooter,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -28,9 +29,11 @@ use gpui_kit::{
 };
 use nusadisk_core::{
     EngineCommand,
-    db::{NodeKind, NodeRecord},
+    db::{NodeKind, NodeRecord, TrashedNodeRecord},
 };
-use nusadisk_shared::{ExplorerFilter, TextKey, format_bytes, tr};
+use nusadisk_shared::{
+    ExplorerFilter, TextKey, current_locale, format_bytes, format_unix_timestamp, tr,
+};
 
 type CommandSink = Rc<dyn Fn(EngineCommand)>;
 type OpenInDriveSink = Rc<dyn Fn(String)>;
@@ -48,6 +51,7 @@ pub struct ExplorerPanel {
     current_parent_id: Option<String>,
     breadcrumbs: Vec<NodeRecord>,
     nodes: Vec<NodeRecord>,
+    trashed_items: Vec<TrashedNodeRecord>,
     thumbnails: HashMap<String, Arc<Image>>,
     search_input: Entity<InputState>,
     search_query: String,
@@ -78,6 +82,7 @@ impl ExplorerPanel {
             current_parent_id: None,
             breadcrumbs: Vec::new(),
             nodes: Vec::new(),
+            trashed_items: Vec::new(),
             thumbnails: HashMap::new(),
             search_input,
             search_query: String::new(),
@@ -109,6 +114,9 @@ impl ExplorerPanel {
             self.filter = filter;
             if filter == ExplorerFilter::Photos {
                 self.view_mode = ViewMode::Gallery;
+            } else if filter == ExplorerFilter::Trash {
+                self.view_mode = ViewMode::Table;
+                self.current_parent_id = None;
             }
             self.refresh(cx);
             cx.notify();
@@ -128,6 +136,7 @@ impl ExplorerPanel {
             ExplorerFilter::Photos => "photos",
             ExplorerFilter::Videos => "videos",
             ExplorerFilter::IsoArchives => "iso",
+            ExplorerFilter::Trash => "trash",
         };
         let search = if self.search_query.trim().is_empty() {
             None
@@ -135,7 +144,11 @@ impl ExplorerPanel {
             Some(self.search_query.trim().to_owned())
         };
         (self.send_command)(EngineCommand::ListNodesFiltered {
-            parent_id: self.current_parent_id.clone(),
+            parent_id: if self.filter == ExplorerFilter::Trash {
+                None
+            } else {
+                self.current_parent_id.clone()
+            },
             category: Some(category.to_owned()),
             search,
         });
@@ -146,9 +159,12 @@ impl ExplorerPanel {
         parent_id: Option<String>,
         breadcrumbs: Vec<NodeRecord>,
         nodes: Vec<NodeRecord>,
+        trashed_items: Vec<TrashedNodeRecord>,
         cx: &mut Context<Self>,
     ) {
-        self.current_parent_id = parent_id;
+        if self.filter != ExplorerFilter::Trash {
+            self.current_parent_id = parent_id;
+        }
         self.breadcrumbs = breadcrumbs;
 
         // Minta thumbnail terenkripsi yang belum di-cache untuk file gambar/video.
@@ -170,6 +186,7 @@ impl ExplorerPanel {
         }
 
         self.nodes = nodes;
+        self.trashed_items = trashed_items;
         cx.notify();
     }
 
@@ -387,22 +404,57 @@ impl ExplorerPanel {
     fn open_delete_dialog(&self, node: NodeRecord, window: &mut Window, cx: &mut Context<Self>) {
         let send = self.send_command.clone();
         let title = format!("{} “{}”?", tr(cx, TextKey::ActionDelete), node.name);
-        let body = tr(cx, TextKey::DialogDeleteConfirmBody);
-        let delete_label = tr(cx, TextKey::ActionDelete);
+        let trash_body = tr(cx, TextKey::DialogDeleteConfirmBody);
+        let perm_checkbox_label = tr(cx, TextKey::DialogDeletePermanentCheckbox);
+        let perm_warning = tr(cx, TextKey::DialogDeletePermanentWarning);
+        let move_to_trash_label = tr(cx, TextKey::ActionMoveToTrash);
+        let perm_delete_label = tr(cx, TextKey::ActionDeletePermanently);
         let cancel_label = tr(cx, TextKey::ActionCancel);
         let node_id = node.id.clone();
+        let permanent_state = cx.new(|_| false);
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let send = send.clone();
             let node_id = node_id.clone();
+            let perm_state_toggle = permanent_state.clone();
+            let is_permanent = *permanent_state.read(cx);
+            let confirm_label = if is_permanent {
+                perm_delete_label
+            } else {
+                move_to_trash_label
+            };
             dialog
                 .title(title.clone())
                 .child(
-                    div()
+                    v_flex()
+                        .gap_3()
                         .py_2()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(body),
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(if is_permanent {
+                                    cx.theme().danger
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(if is_permanent {
+                                    perm_warning
+                                } else {
+                                    trash_body
+                                }),
+                        )
+                        .child(
+                            Checkbox::new("dlg-del-permanent")
+                                .label(perm_checkbox_label)
+                                .checked(is_permanent)
+                                .on_change(move |checked, window, cx| {
+                                    perm_state_toggle.update(cx, |v, cx| {
+                                        *v = *checked;
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                }),
+                        ),
                 )
                 .footer(
                     DialogFooter::new()
@@ -414,13 +466,113 @@ impl ExplorerPanel {
                         )
                         .child(
                             Button::new("dlg-del-confirm")
+                                .when(is_permanent, |b| b.danger())
+                                .when(!is_permanent, |b| b.primary())
+                                .cursor_pointer()
+                                .label(confirm_label)
+                                .on_click(move |_, window, cx| {
+                                    if is_permanent {
+                                        (send)(EngineCommand::PurgeNodes {
+                                            node_ids: vec![node_id.clone()],
+                                        });
+                                    } else {
+                                        (send)(EngineCommand::DeleteNode {
+                                            node_id: node_id.clone(),
+                                        });
+                                    }
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn open_purge_confirm_dialog(
+        &self,
+        item: TrashedNodeRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let send = self.send_command.clone();
+        let title = format!(
+            "{} “{}”?",
+            tr(cx, TextKey::ActionDeletePermanently),
+            item.node.name
+        );
+        let body = tr(cx, TextKey::DialogDeletePermanentWarning);
+        let confirm_label = tr(cx, TextKey::ActionDeletePermanently);
+        let cancel_label = tr(cx, TextKey::ActionCancel);
+        let node_id = item.node.id;
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let send = send.clone();
+            let node_id = node_id.clone();
+            dialog
+                .title(title.clone())
+                .child(
+                    div()
+                        .py_2()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(body),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("dlg-purge-cancel")
+                                .cursor_pointer()
+                                .label(cancel_label)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("dlg-purge-confirm")
                                 .danger()
                                 .cursor_pointer()
-                                .label(delete_label)
+                                .label(confirm_label)
                                 .on_click(move |_, window, cx| {
-                                    (send)(EngineCommand::DeleteNode {
-                                        node_id: node_id.clone(),
+                                    (send)(EngineCommand::PurgeNodes {
+                                        node_ids: vec![node_id.clone()],
                                     });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn open_empty_trash_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let send = self.send_command.clone();
+        let title = tr(cx, TextKey::DialogEmptyTrashTitle);
+        let body = tr(cx, TextKey::DialogEmptyTrashBody);
+        let confirm_label = tr(cx, TextKey::ActionEmptyTrash);
+        let cancel_label = tr(cx, TextKey::ActionCancel);
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let send = send.clone();
+            dialog
+                .title(title)
+                .child(
+                    div()
+                        .py_2()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(body),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("dlg-empty-trash-cancel")
+                                .cursor_pointer()
+                                .label(cancel_label)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("dlg-empty-trash-confirm")
+                                .danger()
+                                .cursor_pointer()
+                                .label(confirm_label)
+                                .on_click(move |_, window, cx| {
+                                    (send)(EngineCommand::EmptyTrash);
                                     window.close_dialog(cx);
                                 }),
                         ),
@@ -849,15 +1001,222 @@ impl ExplorerPanel {
             .overflow_y_scrollbar()
             .child(grid)
     }
+
+    fn render_trash_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let col_name = tr(cx, TextKey::ExplorerColName);
+        let col_origin = tr(cx, TextKey::TrashColOriginalLocation);
+        let col_size = tr(cx, TextKey::ExplorerColSize);
+        let col_deleted = tr(cx, TextKey::TrashColDeletedAt);
+        let col_actions = tr(cx, TextKey::ExplorerColActions);
+        let item_unit = tr(cx, TextKey::TrashFolderSummaryItems);
+        let restore_tip = tr(cx, TextKey::ActionRestore);
+        let purge_tip = tr(cx, TextKey::ActionDeletePermanently);
+        let locale = current_locale(cx);
+
+        let mut list = v_flex().w_full().min_h_0().child(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child(div().flex_1().min_w_0().child(col_name))
+                .child(div().w(px(180.0)).child(col_origin))
+                .child(div().w(px(100.0)).child(col_size))
+                .child(div().w(px(140.0)).child(col_deleted))
+                .child(div().w(px(96.0)).child(col_actions)),
+        );
+
+        for item in &self.trashed_items {
+            let is_folder = item.node.kind == NodeKind::Folder;
+            let row_id = SharedString::from(format!("trash-row-{}", item.node.id));
+            let restore_id = SharedString::from(format!("trash-restore-{}", item.node.id));
+            let purge_id = SharedString::from(format!("trash-purge-{}", item.node.id));
+            let restore_node_id = item.node.id.clone();
+            let send_restore = self.send_command.clone();
+            let item_purge = item.clone();
+            let size_text = if is_folder && item.total_size_bytes == 0 && item.descendant_count == 0
+            {
+                "—".to_owned()
+            } else {
+                format_bytes(item.total_size_bytes)
+            };
+            let deleted_text = item
+                .node
+                .deleted_at
+                .map(|ts| format_unix_timestamp(ts, locale))
+                .unwrap_or_else(|| "—".to_owned());
+
+            list = list.child(
+                h_flex()
+                    .id(row_id)
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .hover(|s| s.bg(cx.theme().accent))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(Self::node_icon(&item.node)).small().text_color(
+                                if is_folder {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                },
+                            ))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(if is_folder {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(item.node.name.clone()),
+                                    )
+                                    .when(is_folder && item.descendant_count > 0, |this| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!(
+                                                    "{} {item_unit}",
+                                                    item.descendant_count
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .pr_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(item.original_path.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.0))
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(size_text),
+                    )
+                    .child(
+                        div()
+                            .w(px(140.0))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(deleted_text),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(96.0))
+                            .gap_1()
+                            .child(
+                                Button::new(restore_id)
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(LucideIcon::Undo2)
+                                    .tooltip(restore_tip)
+                                    .on_click(move |_, _, _| {
+                                        (send_restore)(EngineCommand::RestoreNode {
+                                            node_id: restore_node_id.clone(),
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(purge_id)
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(LucideIcon::Trash)
+                                    .tooltip(purge_tip)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_purge_confirm_dialog(
+                                            item_purge.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .child(list)
+    }
 }
 
 impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_trash = self.filter == ExplorerFilter::Trash;
         let upload_files_label = tr(cx, TextKey::ActionUploadFiles);
         let upload_folder_label = tr(cx, TextKey::ActionUploadFolder);
         let new_folder_label = tr(cx, TextKey::ActionNewFolder);
 
-        let body = if self.nodes.is_empty() {
+        let body = if is_trash {
+            if self.trashed_items.is_empty() {
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_8()
+                    .gap_3()
+                    .child(
+                        div()
+                            .p_4()
+                            .rounded(cx.theme().radius_lg)
+                            .bg(cx.theme().muted)
+                            .child(
+                                Icon::new(LucideIcon::Trash)
+                                    .large()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(cx, TextKey::TrashEmptyTitle)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(460.0))
+                            .text_sm()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(cx, TextKey::TrashEmptyBody)),
+                    )
+                    .into_any_element()
+            } else {
+                self.render_trash_view(cx).into_any_element()
+            }
+        } else if self.nodes.is_empty() {
             v_flex()
                 .flex_1()
                 .items_center()
@@ -937,75 +1296,123 @@ impl Render for ExplorerPanel {
                     .justify_between()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(self.render_breadcrumbs(cx))
+                    .child(if is_trash {
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(LucideIcon::Trash)
+                                            .small()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(tr(cx, TextKey::NavTrash)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(cx, TextKey::TrashInfoBanner)),
+                            )
+                            .into_any_element()
+                    } else {
+                        self.render_breadcrumbs(cx).into_any_element()
+                    })
                     .child(
                         h_flex()
                             .gap_2()
                             .child(div().w(px(210.0)).child(Input::new(&self.search_input)))
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("view-mode-table")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .selected(self.view_mode == ViewMode::Table)
-                                            .icon(LucideIcon::List)
-                                            .tooltip(tr(cx, TextKey::ExplorerViewTable))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.view_mode = ViewMode::Table;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("view-mode-gallery")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .selected(self.view_mode == ViewMode::Gallery)
-                                            .icon(LucideIcon::LayoutGrid)
-                                            .tooltip(tr(cx, TextKey::ExplorerViewGallery))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.view_mode = ViewMode::Gallery;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                Button::new("explorer-new-folder")
-                                    .small()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .icon(LucideIcon::FolderPlus)
-                                    .tooltip(new_folder_label)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_folder_dialog(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("explorer-upload-files")
-                                    .small()
-                                    .primary()
-                                    .disabled(!self.telegram_connected)
-                                    .when(self.telegram_connected, |b| b.cursor_pointer())
-                                    .icon(LucideIcon::Upload)
-                                    .label(upload_files_label)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.pick_upload_files(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("explorer-upload-folder")
-                                    .small()
-                                    .disabled(!self.telegram_connected)
-                                    .when(self.telegram_connected, |b| b.cursor_pointer())
-                                    .icon(LucideIcon::FolderUp)
-                                    .label(upload_folder_label)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.pick_upload_folder(cx)),
-                                    ),
-                            ),
+                            .when(is_trash, |this| {
+                                let has_items = !self.trashed_items.is_empty();
+                                this.child(
+                                    Button::new("trash-empty-all")
+                                        .small()
+                                        .danger()
+                                        .disabled(!has_items)
+                                        .when(has_items, |b| b.cursor_pointer())
+                                        .icon(LucideIcon::Trash)
+                                        .label(tr(cx, TextKey::ActionEmptyTrash))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_empty_trash_dialog(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_trash, |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("view-mode-table")
+                                                .xsmall()
+                                                .outline()
+                                                .cursor_pointer()
+                                                .selected(self.view_mode == ViewMode::Table)
+                                                .icon(LucideIcon::List)
+                                                .tooltip(tr(cx, TextKey::ExplorerViewTable))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.view_mode = ViewMode::Table;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("view-mode-gallery")
+                                                .xsmall()
+                                                .outline()
+                                                .cursor_pointer()
+                                                .selected(self.view_mode == ViewMode::Gallery)
+                                                .icon(LucideIcon::LayoutGrid)
+                                                .tooltip(tr(cx, TextKey::ExplorerViewGallery))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.view_mode = ViewMode::Gallery;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("explorer-new-folder")
+                                        .small()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::FolderPlus)
+                                        .tooltip(new_folder_label)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_folder_dialog(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("explorer-upload-files")
+                                        .small()
+                                        .primary()
+                                        .disabled(!self.telegram_connected)
+                                        .when(self.telegram_connected, |b| b.cursor_pointer())
+                                        .icon(LucideIcon::Upload)
+                                        .label(upload_files_label)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.pick_upload_files(cx)
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("explorer-upload-folder")
+                                        .small()
+                                        .disabled(!self.telegram_connected)
+                                        .when(self.telegram_connected, |b| b.cursor_pointer())
+                                        .icon(LucideIcon::FolderUp)
+                                        .label(upload_folder_label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_upload_folder(cx)
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(body)

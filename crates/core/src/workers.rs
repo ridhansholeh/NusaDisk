@@ -342,6 +342,31 @@ impl BlobTransport for BotWorkerPool {
         })
     }
 
+    fn upload_snapshot_document<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        filename: &'a str,
+        caption: &'a str,
+        ciphertext: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<UploadedBlobRef, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let fb = self.get_fallback()?;
+            fb.upload_snapshot_document(channel, filename, caption, ciphertext)
+                .await
+        })
+    }
+
+    fn pin_message<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_id: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let fb = self.get_fallback()?;
+            fb.pin_message(channel, message_id).await
+        })
+    }
+
     fn find_latest_snapshot<'a>(
         &'a self,
         channel: &'a TelegramChannelInfo,
@@ -381,6 +406,40 @@ impl BlobTransport for BotWorkerPool {
             }
             let fb = self.get_fallback()?;
             fb.download_full_blob(channel, message_id).await
+        })
+    }
+
+    fn delete_messages<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_ids: &'a [i64],
+    ) -> Pin<Box<dyn Future<Output = Result<usize, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let fb = self.get_fallback()?;
+            fb.delete_messages(channel, message_ids).await
+        })
+    }
+
+    fn unpin_message<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_id: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let fb = self.get_fallback()?;
+            fb.unpin_message(channel, message_id).await
+        })
+    }
+
+    fn list_snapshot_messages<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        caption_prefix: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SnapshotMessageRef>, TelegramError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let fb = self.get_fallback()?;
+            fb.list_snapshot_messages(channel, caption_prefix).await
         })
     }
 }
