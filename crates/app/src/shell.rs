@@ -79,6 +79,7 @@ pub struct NusaDiskShell {
     engine_status: Option<EngineStatus>,
     winfsp_available: bool,
     window_hwnd: Option<isize>,
+    window_was_maximized: Arc<AtomicBool>,
     quitting_flag: Arc<AtomicBool>,
     minimize_to_tray_flag: Arc<AtomicBool>,
     tray: Option<TrayController>,
@@ -194,12 +195,14 @@ impl NusaDiskShell {
         let unlock = cx.new(|cx| UnlockView::new(send_for_unlock, window, cx));
 
         let window_hwnd = extract_hwnd(window);
+        let window_was_maximized = Arc::new(AtomicBool::new(false));
         let quitting_flag = Arc::new(AtomicBool::new(false));
         let minimize_to_tray_flag = Arc::new(AtomicBool::new(vfs_settings.minimize_to_tray));
 
         {
             let quitting = Arc::clone(&quitting_flag);
             let min_tray = Arc::clone(&minimize_to_tray_flag);
+            let was_maximized_close = Arc::clone(&window_was_maximized);
             let vfs_close = Arc::clone(&vfs);
             let engine_close = Arc::clone(&engine);
             window.on_window_should_close(cx, move |_, _| {
@@ -207,7 +210,8 @@ impl NusaDiskShell {
                     && min_tray.load(Ordering::Acquire)
                     && let Some(hwnd) = window_hwnd
                 {
-                    hide_window_hwnd(hwnd);
+                    let was_max = hide_window_hwnd(hwnd);
+                    was_maximized_close.store(was_max, Ordering::Release);
                     return false;
                 }
                 if let Ok(mut v) = vfs_close.lock() {
@@ -293,6 +297,7 @@ impl NusaDiskShell {
             engine_status: None,
             winfsp_available,
             window_hwnd,
+            window_was_maximized,
             quitting_flag,
             minimize_to_tray_flag,
             tray,
@@ -333,7 +338,8 @@ impl NusaDiskShell {
         match action {
             TrayAction::ShowWindow => {
                 if let Some(hwnd) = self.window_hwnd {
-                    show_window_hwnd(hwnd);
+                    let was_max = self.window_was_maximized.load(Ordering::Acquire);
+                    show_window_hwnd(hwnd, was_max);
                 }
                 let _ = win_handle.update(cx, |_, window, _| {
                     window.activate_window();

@@ -663,9 +663,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Terang",
         TextKey::SettingsDriverLabel => "Status Driver WinFsp",
         TextKey::SettingsLicenseLabel => "Lisensi Open-Source",
-        TextKey::SettingsRepoNote => {
-            "NusaDisk v0.1.0 · Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater"
-        }
+        TextKey::SettingsRepoNote => "Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Gunakan akun Telegram sekunder dan terapkan prinsip backup 3-2-1."
         }
@@ -993,9 +991,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Light",
         TextKey::SettingsDriverLabel => "WinFsp Driver Status",
         TextKey::SettingsLicenseLabel => "Open-Source License",
-        TextKey::SettingsRepoNote => {
-            "NusaDisk v0.1.0 · NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater"
-        }
+        TextKey::SettingsRepoNote => "NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Use a secondary Telegram account and follow the 3-2-1 backup rule."
         }
@@ -1290,8 +1286,8 @@ mod tests {
                 "use Unicode ellipsis '…' instead of '...' in EN for {key:?}"
             );
         }
-        assert!(t(Locale::Id, TextKey::SettingsRepoNote).contains("v0.1.0"));
-        assert!(t(Locale::En, TextKey::SettingsRepoNote).contains("v0.1.0"));
+        assert!(!t(Locale::Id, TextKey::SettingsRepoNote).contains("v0.1.0"));
+        assert!(!t(Locale::En, TextKey::SettingsRepoNote).contains("v0.1.0"));
         assert!(!t(Locale::Id, TextKey::SettingsRepoNote).contains("Fase"));
         assert!(!t(Locale::En, TextKey::SettingsRepoNote).contains("Phase"));
     }

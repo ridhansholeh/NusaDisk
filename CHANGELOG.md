@@ -2,6 +2,22 @@
 
 Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 
+## [0.1.1] — 2026-12-23
+
+Perbaikan kualitas pengalaman pengguna pasca-rilis `v0.1.0` dan penguatan alur rilis publik.
+
+### Diperbaiki
+- **Installer Bilingual (Bahasa Indonesia & English)**: Menambahkan `installer/Languages/Indonesian.isl` dan memindahkan teks halaman driver WinFsp ke `[CustomMessages]` sehingga dialog pilihan bahasa tidak lagi menampilkan "English" dua kali.
+- **Nama Proses di Task Manager**: Menyematkan resource Windows `VERSIONINFO` (`FileDescription = "NusaDisk"`, `ProductName = "NusaDisk"`, dan versi sinkron otomatis dengan `Cargo.toml`) pada executable Windows agar tampil rapi sebagai `NusaDisk` di *Apps* maupun *Background processes*.
+- **Restore dari System Tray**: Memperbaiki logika Win32 `show_window_hwnd` agar tidak memanggil `SW_RESTORE` pada jendela *maximized* yang disembunyikan ke tray, sehingga ukuran *full screen / maximized* tetap terjaga.
+- **Urutan Antrean Transfer Stabil**: Mengurutkan job transfer aktif secara deterministik (`id ASC` berbasis UUIDv7) pada `VaultDb::list_transfer_jobs` agar posisi baris tidak melompat-lompat saat beberapa file diunggah bersamaan.
+- **Versi Dinamis di Pengaturan**: Menghapus teks versi `v0.1.0` statis dari `TextKey::SettingsRepoNote` dan menampilkannya langsung dari `APP_VERSION`.
+
+### Peningkatan CI/CD & Rilis
+- **Release Notes Otomatis dari `CHANGELOG.md`**: Workflow `release.yml` mengekstrak bagian `## [<versi>]` dari `CHANGELOG.md` ke `dist/RELEASE_NOTES.md` beserta ringkasan paket Installer/Portable dan verifikasi Minisign.
+- **Validasi Versi Tag vs `Cargo.toml`**: Release tag `v*` divalidasi harus cocok dengan `[workspace.package].version` di `Cargo.toml` sebelum build.
+- **Dukungan Pre-release Otomatis**: Tag yang mengandung `-` (mis. `v0.2.0-rc.1`) otomatis ditandai sebagai `prerelease: true` di GitHub Releases.
+
 ## [0.1.0] — 2026-12-23
 
 Rilis publik perdana NusaDisk untuk Windows (64-bit).

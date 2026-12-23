@@ -150,32 +150,47 @@ pub fn extract_hwnd(_window: &gpui_kit::Window) -> Option<isize> {
 }
 
 /// Menyembunyikan jendela ke System Tray tanpa menutup proses.
+///
+/// Mengembalikan `true` apabila jendela sedang dalam keadaan *maximized*
+/// sebelum disembunyikan agar dapat dipulihkan dengan ukuran semula.
 #[cfg(target_os = "windows")]
-pub fn hide_window_hwnd(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+pub fn hide_window_hwnd(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_HIDE, ShowWindow};
+    let raw = hwnd as *mut core::ffi::c_void;
     unsafe {
-        ShowWindow(hwnd as *mut core::ffi::c_void, SW_HIDE);
+        let was_maximized = IsZoomed(raw) != 0;
+        ShowWindow(raw, SW_HIDE);
+        was_maximized
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn hide_window_hwnd(_hwnd: isize) {}
+pub fn hide_window_hwnd(_hwnd: isize) -> bool {
+    false
+}
 
-/// Menampilkan kembali jendela yang disembunyikan ke System Tray dan memfokuskannya.
+/// Menampilkan kembali jendela yang disembunyikan ke System Tray dan memfokuskannya,
+/// sambil mempertahankan status *maximized* apabila sebelumnya dimaksimalkan.
 #[cfg(target_os = "windows")]
-pub fn show_window_hwnd(hwnd: isize) {
+pub fn show_window_hwnd(hwnd: isize, was_maximized: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        IsIconic, IsZoomed, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, ShowWindow,
     };
+    let raw = hwnd as *mut core::ffi::c_void;
     unsafe {
-        ShowWindow(hwnd as *mut core::ffi::c_void, SW_SHOW);
-        ShowWindow(hwnd as *mut core::ffi::c_void, SW_RESTORE);
-        SetForegroundWindow(hwnd as *mut core::ffi::c_void);
+        if IsIconic(raw) != 0 {
+            ShowWindow(raw, SW_RESTORE);
+        } else if was_maximized || IsZoomed(raw) != 0 {
+            ShowWindow(raw, SW_SHOWMAXIMIZED);
+        } else {
+            ShowWindow(raw, SW_SHOW);
+        }
+        SetForegroundWindow(raw);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn show_window_hwnd(_hwnd: isize) {}
+pub fn show_window_hwnd(_hwnd: isize, _was_maximized: bool) {}
 
 /// Membuka folder drive (`Z:\`) atau file di aplikasi default Windows (VLC/MPV/dll.).
 #[cfg(target_os = "windows")]

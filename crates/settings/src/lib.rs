@@ -537,7 +537,10 @@ impl SettingsDialogView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(cx.theme().foreground)
-                            .child(tr(cx, TextKey::SettingsRepoNote)),
+                            .child(format!(
+                                "NusaDisk v{APP_VERSION} · {}",
+                                tr(cx, TextKey::SettingsRepoNote)
+                            )),
                     )
                     .child(
                         div()
