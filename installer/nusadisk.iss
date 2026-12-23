@@ -3,7 +3,7 @@
 ; dan deteksi opsional driver WinFsp (dengan opsi unduh MSI resmi).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 #ifndef SourceDir
@@ -50,10 +50,28 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
 RestartApplications=yes
 LicenseFile=..\LICENSE-MIT
+ShowLanguageDialog=yes
 
 [Languages]
-Name: "indonesian"; MessagesFile: "compiler:Default.isl"
+Name: "indonesian"; MessagesFile: "compiler:Default.isl,Languages\Indonesian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+indonesian.WinFspPageTitle=Driver Virtual Drive (WinFsp)
+indonesian.WinFspPageDesc=WinFsp dibutuhkan agar NusaDisk dapat memasang drive virtual Z: di Windows.
+indonesian.WinFspInfoLine1=Driver WinFsp belum terdeteksi di PC ini. Tanpa WinFsp, Anda tetap dapat menggunakan NusaDisk Explorer & Galeri, tetapi fitur mount drive virtual Z: tidak aktif.
+indonesian.WinFspInfoLine2=Pemasangan WinFsp membutuhkan konfirmasi Administrator (UAC) dari Windows.
+indonesian.WinFspCheckboxLabel=Unduh dan pasang WinFsp resmi sekarang (opsional, butuh internet & UAC)
+indonesian.WinFspLaunchFailed=Gagal meluncurkan installer WinFsp. Buka halaman unduhan resmi winfsp.dev?
+indonesian.WinFspDownloadFailed=Gagal mengunduh WinFsp (%1). Buka halaman unduhan resmi winfsp.dev?
+
+english.WinFspPageTitle=Virtual Drive Driver (WinFsp)
+english.WinFspPageDesc=WinFsp is required for NusaDisk to mount the Z: virtual drive on Windows.
+english.WinFspInfoLine1=WinFsp driver was not detected on this PC. Without WinFsp, you can still use NusaDisk Explorer & Gallery, but virtual drive Z: mounting will be disabled.
+english.WinFspInfoLine2=Installing WinFsp requires Windows Administrator confirmation (UAC).
+english.WinFspCheckboxLabel=Download and install official WinFsp now (optional, requires internet & UAC)
+english.WinFspLaunchFailed=Failed to launch the WinFsp installer. Open the official winfsp.dev download page?
+english.WinFspDownloadFailed=Failed to download WinFsp (%1). Open the official winfsp.dev download page?
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -120,8 +138,8 @@ begin
   begin
     WinFspPage := CreateCustomPage(
       wpSelectTasks,
-      'Driver Virtual Drive (WinFsp)',
-      'WinFsp dibutuhkan agar NusaDisk dapat memasang drive virtual Z: di Windows.'
+      CustomMessage('WinFspPageTitle'),
+      CustomMessage('WinFspPageDesc')
     );
 
     InfoLabel := TNewStaticText.Create(WinFspPage);
@@ -131,16 +149,15 @@ begin
     InfoLabel.Height := ScaleY(60);
     InfoLabel.WordWrap := True;
     InfoLabel.Caption :=
-      'Driver WinFsp belum terdeteksi di PC ini. Tanpa WinFsp, Anda tetap dapat menggunakan ' +
-      'NusaDisk Explorer & Galeri, tetapi fitur mount drive virtual Z: tidak aktif.' + #13#10 +
-      'Pemasangan WinFsp membutuhkan konfirmasi Administrator (UAC) dari Windows.';
+      CustomMessage('WinFspInfoLine1') + #13#10 +
+      CustomMessage('WinFspInfoLine2');
 
     WinFspCheckbox := TNewCheckBox.Create(WinFspPage);
     WinFspCheckbox.Parent := WinFspPage.Surface;
     WinFspCheckbox.Top := ScaleY(76);
     WinFspCheckbox.Width := WinFspPage.SurfaceWidth;
     WinFspCheckbox.Height := ScaleY(24);
-    WinFspCheckbox.Caption := 'Unduh dan pasang WinFsp resmi sekarang (opsional, butuh internet & UAC)';
+    WinFspCheckbox.Caption := CustomMessage('WinFspCheckboxLabel');
     WinFspCheckbox.Checked := True;
   end;
 end;
@@ -165,7 +182,7 @@ begin
           MsiPath := ExpandConstant('{tmp}\winfsp-setup.msi');
           if not ShellExec('runas', 'msiexec.exe', '/i "' + MsiPath + '"', '', SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
           begin
-            if MsgBox('Gagal meluncurkan installer WinFsp. Buka halaman unduhan resmi winfsp.dev?', mbConfirmation, MB_YESNO) = IDYES then
+            if MsgBox(CustomMessage('WinFspLaunchFailed'), mbConfirmation, MB_YESNO) = IDYES then
               ShellExec('open', 'https://winfsp.dev/rel/', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
           end;
         except
@@ -173,7 +190,7 @@ begin
             Log('WinFsp download aborted by user.')
           else
           begin
-            if MsgBox('Gagal mengunduh WinFsp (' + GetExceptionMessage + '). Buka halaman unduhan resmi winfsp.dev?', mbConfirmation, MB_YESNO) = IDYES then
+            if MsgBox(FmtMessage(CustomMessage('WinFspDownloadFailed'), [GetExceptionMessage]), mbConfirmation, MB_YESNO) = IDYES then
               ShellExec('open', 'https://winfsp.dev/rel/', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
           end;
         end;

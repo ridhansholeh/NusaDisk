@@ -273,6 +273,23 @@ pub enum TextKey {
     SettingsBotStatusDisabled,
     SettingsBotStatusError,
     SettingsBotLimitReached,
+    SettingsBotsRegisteredTitle,
+    SettingsBotAddCardTitle,
+    SettingsBotNameLabel,
+    SettingsBotTokenLabel,
+    SettingsBotApiHashLabel,
+    SettingsBotAddAdminNote,
+    SettingsBotAddingStatus,
+    SettingsBotAddingHint,
+    SettingsBotTestingStatus,
+    SettingsBotStatusConnected,
+    SettingsBotStatusDisconnected,
+    SettingsBotActiveDownloads,
+    SettingsBotTokenRequired,
+    SettingsBotApiHashRequired,
+    SettingsBotAddedSuccess,
+    SettingsBotAddedChannelWarning,
+    SettingsBotTestSuccess,
     SettingsSaveDrive,
     ActionOpenInDrive,
     TrayOpenApp,
@@ -542,6 +559,23 @@ impl TextKey {
         Self::SettingsBotStatusDisabled,
         Self::SettingsBotStatusError,
         Self::SettingsBotLimitReached,
+        Self::SettingsBotsRegisteredTitle,
+        Self::SettingsBotAddCardTitle,
+        Self::SettingsBotNameLabel,
+        Self::SettingsBotTokenLabel,
+        Self::SettingsBotApiHashLabel,
+        Self::SettingsBotAddAdminNote,
+        Self::SettingsBotAddingStatus,
+        Self::SettingsBotAddingHint,
+        Self::SettingsBotTestingStatus,
+        Self::SettingsBotStatusConnected,
+        Self::SettingsBotStatusDisconnected,
+        Self::SettingsBotActiveDownloads,
+        Self::SettingsBotTokenRequired,
+        Self::SettingsBotApiHashRequired,
+        Self::SettingsBotAddedSuccess,
+        Self::SettingsBotAddedChannelWarning,
+        Self::SettingsBotTestSuccess,
         Self::SettingsSaveDrive,
         Self::ActionOpenInDrive,
         Self::TrayOpenApp,
@@ -663,9 +697,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Terang",
         TextKey::SettingsDriverLabel => "Status Driver WinFsp",
         TextKey::SettingsLicenseLabel => "Lisensi Open-Source",
-        TextKey::SettingsRepoNote => {
-            "NusaDisk v0.1.0 · Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater"
-        }
+        TextKey::SettingsRepoNote => "Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Gunakan akun Telegram sekunder dan terapkan prinsip backup 3-2-1."
         }
@@ -875,6 +907,23 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsBotStatusDisabled => "Nonaktif",
         TextKey::SettingsBotStatusError => "Gagal",
         TextKey::SettingsBotLimitReached => "Batas maksimum 8 bot tercapai.",
+        TextKey::SettingsBotsRegisteredTitle => "Bot Terdaftar",
+        TextKey::SettingsBotAddCardTitle => "Tambah Bot Baru",
+        TextKey::SettingsBotNameLabel => "Nama Bot (opsional)",
+        TextKey::SettingsBotTokenLabel => "Bot Token (@BotFather)",
+        TextKey::SettingsBotApiHashLabel => "API Hash",
+        TextKey::SettingsBotAddAdminNote => "Pastikan bot sudah menjadi admin di Private Channel.",
+        TextKey::SettingsBotAddingStatus => "Menghubungkan…",
+        TextKey::SettingsBotAddingHint => "Menghubungkan & memverifikasi bot di Telegram…",
+        TextKey::SettingsBotTestingStatus => "Menguji koneksi…",
+        TextKey::SettingsBotStatusConnected => "Terhubung · Siap",
+        TextKey::SettingsBotStatusDisconnected => "Terputus",
+        TextKey::SettingsBotActiveDownloads => "unduhan aktif",
+        TextKey::SettingsBotTokenRequired => "Bot token dari @BotFather wajib diisi.",
+        TextKey::SettingsBotApiHashRequired => "API Hash Telegram wajib diisi.",
+        TextKey::SettingsBotAddedSuccess => "Bot berhasil ditambahkan dan terhubung",
+        TextKey::SettingsBotAddedChannelWarning => "Bot tersimpan, tetapi verifikasi channel gagal",
+        TextKey::SettingsBotTestSuccess => "Koneksi bot sehat",
         TextKey::SettingsSaveDrive => "Simpan Pengaturan Drive",
         TextKey::ActionOpenInDrive => "Buka di Drive",
         TextKey::TrayOpenApp => "Buka NusaDisk",
@@ -993,9 +1042,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Light",
         TextKey::SettingsDriverLabel => "WinFsp Driver Status",
         TextKey::SettingsLicenseLabel => "Open-Source License",
-        TextKey::SettingsRepoNote => {
-            "NusaDisk v0.1.0 · NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater"
-        }
+        TextKey::SettingsRepoNote => "NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Use a secondary Telegram account and follow the 3-2-1 backup rule."
         }
@@ -1205,6 +1252,25 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsBotStatusDisabled => "Disabled",
         TextKey::SettingsBotStatusError => "Error",
         TextKey::SettingsBotLimitReached => "Maximum of 8 bot workers reached.",
+        TextKey::SettingsBotsRegisteredTitle => "Registered Bots",
+        TextKey::SettingsBotAddCardTitle => "Add New Bot",
+        TextKey::SettingsBotNameLabel => "Bot Name (optional)",
+        TextKey::SettingsBotTokenLabel => "Bot Token (@BotFather)",
+        TextKey::SettingsBotApiHashLabel => "API Hash",
+        TextKey::SettingsBotAddAdminNote => {
+            "Make sure the bot is an admin in your Private Channel."
+        }
+        TextKey::SettingsBotAddingStatus => "Connecting…",
+        TextKey::SettingsBotAddingHint => "Connecting & verifying bot with Telegram…",
+        TextKey::SettingsBotTestingStatus => "Testing connection…",
+        TextKey::SettingsBotStatusConnected => "Connected · Ready",
+        TextKey::SettingsBotStatusDisconnected => "Disconnected",
+        TextKey::SettingsBotActiveDownloads => "active downloads",
+        TextKey::SettingsBotTokenRequired => "Bot token from @BotFather is required.",
+        TextKey::SettingsBotApiHashRequired => "Telegram API Hash is required.",
+        TextKey::SettingsBotAddedSuccess => "Bot added and connected",
+        TextKey::SettingsBotAddedChannelWarning => "Bot saved, but channel verification failed",
+        TextKey::SettingsBotTestSuccess => "Bot connection healthy",
         TextKey::SettingsSaveDrive => "Save Drive Settings",
         TextKey::ActionOpenInDrive => "Open in Drive",
         TextKey::TrayOpenApp => "Open NusaDisk",
@@ -1290,8 +1356,8 @@ mod tests {
                 "use Unicode ellipsis '…' instead of '...' in EN for {key:?}"
             );
         }
-        assert!(t(Locale::Id, TextKey::SettingsRepoNote).contains("v0.1.0"));
-        assert!(t(Locale::En, TextKey::SettingsRepoNote).contains("v0.1.0"));
+        assert!(!t(Locale::Id, TextKey::SettingsRepoNote).contains("v0.1.0"));
+        assert!(!t(Locale::En, TextKey::SettingsRepoNote).contains("v0.1.0"));
         assert!(!t(Locale::Id, TextKey::SettingsRepoNote).contains("Fase"));
         assert!(!t(Locale::En, TextKey::SettingsRepoNote).contains("Phase"));
     }

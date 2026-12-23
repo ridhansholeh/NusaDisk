@@ -933,7 +933,8 @@ impl VaultDb {
             .map_err(Into::into)
     }
 
-    /// Mengembalikan daftar job transfer (aktif & terbaru di atas).
+    /// Mengembalikan daftar job transfer dengan urutan stabil untuk job aktif
+    /// (berdasarkan ID UUIDv7) dan terbaru-selesai di atas untuk job selesai/dibatalkan.
     pub fn list_transfer_jobs(&self, limit: usize) -> Result<Vec<TransferJobRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, direction, node_id, local_path, target_parent, status, bytes_total, bytes_done, resume_state, error_message, updated_at
@@ -945,7 +946,9 @@ impl VaultDb {
                  WHEN 'paused' THEN 3
                  WHEN 'failed' THEN 4
                  ELSE 5
-             END, updated_at DESC
+             END,
+             CASE WHEN status IN ('completed', 'cancelled') THEN -updated_at ELSE 0 END ASC,
+             id ASC
              LIMIT ?1",
         )?;
         let limit_i64 = i64::try_from(limit).unwrap_or(100);
@@ -1479,6 +1482,73 @@ mod tests {
         .unwrap();
         assert_eq!(db.clear_finished_transfer_jobs().unwrap(), 1);
         assert!(db.list_transfer_jobs(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn transfer_job_order_stays_stable_during_concurrent_updates() {
+        let db = VaultDb::open_in_memory().expect("open memory db");
+        let ids = ["0190-a", "0190-b", "0190-c"];
+        for (idx, id) in ids.iter().enumerate() {
+            db.insert_transfer_job(&TransferJobRecord {
+                id: (*id).to_owned(),
+                direction: TransferDirection::Upload,
+                node_id: None,
+                local_path: format!("C:\\tmp\\file-{idx}.bin"),
+                target_parent: None,
+                status: TransferStatus::Running,
+                bytes_total: 1000,
+                bytes_done: 100,
+                resume_state: None,
+                error_message: None,
+                updated_at: 10,
+            })
+            .unwrap();
+        }
+
+        // Update timestamps out of order — running job order must stay FIFO by id.
+        db.update_transfer_job("0190-c", TransferStatus::Running, 500, 1000, None, None, 30)
+            .unwrap();
+        db.update_transfer_job("0190-a", TransferStatus::Running, 200, 1000, None, None, 20)
+            .unwrap();
+        db.update_transfer_job("0190-b", TransferStatus::Running, 800, 1000, None, None, 40)
+            .unwrap();
+
+        let running_ids: Vec<String> = db
+            .list_transfer_jobs(10)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(running_ids, vec!["0190-a", "0190-b", "0190-c"]);
+
+        // Completed jobs appear after running jobs, newest-finished first.
+        for (id, done_at) in [("0190-done-1", 50), ("0190-done-2", 60)] {
+            db.insert_transfer_job(&TransferJobRecord {
+                id: id.to_owned(),
+                direction: TransferDirection::Upload,
+                node_id: None,
+                local_path: format!("C:\\tmp\\{id}.bin"),
+                target_parent: None,
+                status: TransferStatus::Completed,
+                bytes_total: 1000,
+                bytes_done: 1000,
+                resume_state: None,
+                error_message: None,
+                updated_at: done_at,
+            })
+            .unwrap();
+        }
+
+        let all_ids: Vec<String> = db
+            .list_transfer_jobs(10)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec!["0190-a", "0190-b", "0190-c", "0190-done-2", "0190-done-1"]
+        );
     }
 
     #[test]
