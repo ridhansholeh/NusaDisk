@@ -575,6 +575,28 @@ impl NusaDiskShell {
                 });
                 cx.notify();
             }
+            EngineEvent::BotWorkerAdded {
+                display_name,
+                warning,
+            } => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_bot_added(display_name, warning, cx);
+                });
+            }
+            EngineEvent::BotWorkerTested {
+                worker_id,
+                ok,
+                message,
+            } => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_bot_tested(worker_id, ok, message, cx);
+                });
+            }
+            EngineEvent::BotActionError { message } => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_bot_error(message, cx);
+                });
+            }
             EngineEvent::VfsSettingsLoaded(settings) => {
                 self.minimize_to_tray_flag
                     .store(settings.minimize_to_tray, Ordering::Release);

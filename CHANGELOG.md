@@ -12,6 +12,7 @@ Perbaikan kualitas pengalaman pengguna pasca-rilis `v0.1.0` dan penguatan alur r
 - **Restore dari System Tray**: Memperbaiki logika Win32 `show_window_hwnd` agar tidak memanggil `SW_RESTORE` pada jendela *maximized* yang disembunyikan ke tray, sehingga ukuran *full screen / maximized* tetap terjaga.
 - **Urutan Antrean Transfer Stabil**: Mengurutkan job transfer aktif secara deterministik (`id ASC` berbasis UUIDv7) pada `VaultDb::list_transfer_jobs` agar posisi baris tidak melompat-lompat saat beberapa file diunggah bersamaan.
 - **Versi Dinamis di Pengaturan**: Menghapus teks versi `v0.1.0` statis dari `TextKey::SettingsRepoNote` dan menampilkannya langsung dari `APP_VERSION`.
+- **UX & Loading Indicator Bot Pool**: Mendesain ulang tab **Bot Pool** menjadi dua kartu rapi (*Bot Terdaftar* dan *Tambah Bot Baru*) tanpa *nested scrollbar* yang memotong baris, mengganti tombol status duplikat dengan `Switch`, menampilkan indikator titik status dan label bahasa ramah pengguna (`Terhubung · Siap`), menyertakan tombol `mask_toggle` untuk token/API Hash, mempertahankan `API Hash` setelah bot berhasil ditambahkan, serta menambahkan *loading spinner*, validasi form, dan banner umpan balik sukses/peringatan/error untuk aksi **Tambah Bot** maupun **Uji Koneksi**.
 
 ### Peningkatan CI/CD & Rilis
 - **Release Notes Otomatis dari `CHANGELOG.md`**: Workflow `release.yml` mengekstrak bagian `## [<versi>]` dari `CHANGELOG.md` ke `dist/RELEASE_NOTES.md` beserta ringkasan paket Installer/Portable dan verifikasi Minisign.

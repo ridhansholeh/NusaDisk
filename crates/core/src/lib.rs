@@ -519,6 +519,19 @@ pub enum EngineEvent {
     },
     /// Pembaruan daftar Bot Worker (tanpa token).
     BotWorkersUpdated(Vec<BotWorkerView>),
+    /// Bot Worker berhasil ditambahkan dan terhubung.
+    BotWorkerAdded {
+        display_name: String,
+        warning: Option<String>,
+    },
+    /// Hasil pengujian koneksi satu Bot Worker.
+    BotWorkerTested {
+        worker_id: String,
+        ok: bool,
+        message: Option<String>,
+    },
+    /// Kesalahan saat menambahkan atau memproses Bot Worker.
+    BotActionError { message: String },
     /// Pengaturan virtual drive & cache dimuat atau disimpan.
     VfsSettingsLoaded(VfsSettings),
     /// Master Passphrase berhasil diperbarui.
@@ -624,6 +637,28 @@ impl fmt::Debug for EngineEvent {
             Self::BotWorkersUpdated(workers) => f
                 .debug_struct("BotWorkersUpdated")
                 .field("count", &workers.len())
+                .finish(),
+            Self::BotWorkerAdded {
+                display_name,
+                warning,
+            } => f
+                .debug_struct("BotWorkerAdded")
+                .field("display_name", display_name)
+                .field("warning", warning)
+                .finish(),
+            Self::BotWorkerTested {
+                worker_id,
+                ok,
+                message,
+            } => f
+                .debug_struct("BotWorkerTested")
+                .field("worker_id", worker_id)
+                .field("ok", ok)
+                .field("message", message)
+                .finish(),
+            Self::BotActionError { message } => f
+                .debug_struct("BotActionError")
+                .field("message", message)
                 .finish(),
             Self::VfsSettingsLoaded(settings) => {
                 f.debug_tuple("VfsSettingsLoaded").field(settings).finish()
@@ -802,11 +837,20 @@ enum InternalEvent {
     BotConnected {
         record: BotWorkerRecord,
         transport: Arc<GrammersTransport>,
+        source: BotConnectSource,
     },
     BotConnectFailed {
         worker_id: String,
         error: String,
+        source: BotConnectSource,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotConnectSource {
+    Add,
+    Test,
+    Reconnect,
 }
 
 struct EngineContext {
@@ -946,6 +990,7 @@ impl EngineContext {
                             .send(InternalEvent::BotConnectFailed {
                                 worker_id: rec.id,
                                 error: err.to_string(),
+                                source: BotConnectSource::Reconnect,
                             })
                             .await;
                         return;
@@ -962,6 +1007,7 @@ impl EngineContext {
                             .send(InternalEvent::BotConnected {
                                 record: rec,
                                 transport,
+                                source: BotConnectSource::Reconnect,
                             })
                             .await;
                     }
@@ -971,6 +1017,7 @@ impl EngineContext {
                             .send(InternalEvent::BotConnectFailed {
                                 worker_id: rec.id,
                                 error: "Bot session revoked; remove and re-add token".to_owned(),
+                                source: BotConnectSource::Reconnect,
                             })
                             .await;
                     }
@@ -980,6 +1027,7 @@ impl EngineContext {
                             .send(InternalEvent::BotConnectFailed {
                                 worker_id: rec.id,
                                 error: "Bot reconnect failed".to_owned(),
+                                source: BotConnectSource::Reconnect,
                             })
                             .await;
                     }
@@ -1595,9 +1643,20 @@ async fn run_engine_loop(
                                 let _ = emit(&event_tx, EngineEvent::VaultError { message }).await;
                             }
                         },
-                        InternalEvent::BotConnected { record, transport } => {
+                        InternalEvent::BotConnected {
+                            record,
+                            transport,
+                            source,
+                        } => {
+                            let warning = record.last_error.clone();
+                            let worker_id = record.id.clone();
+                            let display_name = record.display_name.clone();
                             if let Some(db) = ctx.db.as_ref() {
-                                let _ = db.update_bot_worker_status(&record.id, None, None);
+                                let _ = db.update_bot_worker_status(
+                                    &record.id,
+                                    None,
+                                    warning.as_deref(),
+                                );
                             }
                             ctx.worker_pool.upsert_worker(
                                 record.id.clone(),
@@ -1609,8 +1668,36 @@ async fn run_engine_loop(
                             ctx.bot_transports.insert(record.id, transport);
                             ctx.sync_read_handle();
                             ctx.emit_bot_workers(&event_tx).await;
+                            match source {
+                                BotConnectSource::Add => {
+                                    let _ = emit(
+                                        &event_tx,
+                                        EngineEvent::BotWorkerAdded {
+                                            display_name,
+                                            warning,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                BotConnectSource::Test => {
+                                    let _ = emit(
+                                        &event_tx,
+                                        EngineEvent::BotWorkerTested {
+                                            worker_id,
+                                            ok: warning.is_none(),
+                                            message: warning,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                BotConnectSource::Reconnect => {}
+                            }
                         }
-                        InternalEvent::BotConnectFailed { worker_id, error } => {
+                        InternalEvent::BotConnectFailed {
+                            worker_id,
+                            error,
+                            source,
+                        } => {
                             if let Some(db) = ctx.db.as_ref() {
                                 let _ = db.update_bot_worker_status(
                                     &worker_id,
@@ -1619,6 +1706,17 @@ async fn run_engine_loop(
                                 );
                             }
                             ctx.emit_bot_workers(&event_tx).await;
+                            if source == BotConnectSource::Test {
+                                let _ = emit(
+                                    &event_tx,
+                                    EngineEvent::BotWorkerTested {
+                                        worker_id,
+                                        ok: false,
+                                        message: Some(error),
+                                    },
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -2521,7 +2619,7 @@ async fn run_engine_loop(
                 let Some(api_id) = ctx.api_id.or(ctx.pending_auth_api_id) else {
                     let _ = emit(
                         &event_tx,
-                        EngineEvent::VaultError {
+                        EngineEvent::BotActionError {
                             message: "Telegram API ID is required before adding bot workers"
                                 .to_owned(),
                         },
@@ -2535,7 +2633,7 @@ async fn run_engine_loop(
                 {
                     let _ = emit(
                         &event_tx,
-                        EngineEvent::VaultError {
+                        EngineEvent::BotActionError {
                             message: format!("Maximum of {MAX_BOT_WORKERS} bot workers reached"),
                         },
                     )
@@ -2551,7 +2649,7 @@ async fn run_engine_loop(
                     Err(err) => {
                         let _ = emit(
                             &event_tx,
-                            EngineEvent::VaultError {
+                            EngineEvent::BotActionError {
                                 message: err.to_string(),
                             },
                         )
@@ -2566,7 +2664,7 @@ async fn run_engine_loop(
                         transport.shutdown().await;
                         let _ = emit(
                             &event_tx,
-                            EngineEvent::VaultError {
+                            EngineEvent::BotActionError {
                                 message: err.to_string(),
                             },
                         )
@@ -2609,13 +2707,17 @@ async fn run_engine_loop(
                                 let _ = db.insert_bot_worker(&record);
                             }
                             let _ = tx
-                                .send(InternalEvent::BotConnected { record, transport })
+                                .send(InternalEvent::BotConnected {
+                                    record,
+                                    transport,
+                                    source: BotConnectSource::Add,
+                                })
                                 .await;
                         }
                         Err(err) => {
                             transport.shutdown().await;
                             let _ = evt_tx
-                                .send(EngineEvent::VaultError {
+                                .send(EngineEvent::BotActionError {
                                     message: err.to_string(),
                                 })
                                 .await;
@@ -2647,18 +2749,154 @@ async fn run_engine_loop(
             }
             EngineCommand::TestBotWorker { worker_id } => {
                 let Some(bot) = ctx.bot_transports.get(&worker_id).cloned() else {
-                    if let Some(db) = ctx.db.as_ref()
-                        && let Ok(Some(rec)) = db.get_bot_worker(&worker_id)
-                        && decrypt_bot_token(&rec.token_dpapi).is_err()
-                    {
-                        let _ = db.update_bot_worker_status(
-                            &worker_id,
-                            None,
-                            Some("DPAPI token unreadable"),
-                        );
+                    let rec_opt = ctx
+                        .db
+                        .as_ref()
+                        .and_then(|db| db.get_bot_worker(&worker_id).ok().flatten());
+                    let Some(mut rec) = rec_opt else {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::BotWorkerTested {
+                                worker_id,
+                                ok: false,
+                                message: Some("Bot worker not found".to_owned()),
+                            },
+                        )
+                        .await;
+                        continue;
+                    };
+                    if !rec.enabled {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::BotWorkerTested {
+                                worker_id,
+                                ok: false,
+                                message: Some("Bot is disabled".to_owned()),
+                            },
+                        )
+                        .await;
+                        continue;
                     }
-                    ctx.spawn_reconnect_bots(&internal_tx);
-                    ctx.emit_bot_workers(&event_tx).await;
+                    if decrypt_bot_token(&rec.token_dpapi).is_err() {
+                        let msg = "DPAPI token unreadable".to_owned();
+                        if let Some(db) = ctx.db.as_ref() {
+                            let _ = db.update_bot_worker_status(&worker_id, None, Some(&msg));
+                        }
+                        ctx.emit_bot_workers(&event_tx).await;
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::BotWorkerTested {
+                                worker_id,
+                                ok: false,
+                                message: Some(msg),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    let session_path = ctx.bot_session_path(&worker_id);
+                    let Some(api_id) = ctx.api_id else {
+                        let msg = "Bot session unavailable; remove and re-add token".to_owned();
+                        if let Some(db) = ctx.db.as_ref() {
+                            let _ = db.update_bot_worker_status(&worker_id, None, Some(&msg));
+                        }
+                        ctx.emit_bot_workers(&event_tx).await;
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::BotWorkerTested {
+                                worker_id,
+                                ok: false,
+                                message: Some(msg),
+                            },
+                        )
+                        .await;
+                        continue;
+                    };
+                    if !session_path.exists() {
+                        let msg = "Bot session unavailable; remove and re-add token".to_owned();
+                        if let Some(db) = ctx.db.as_ref() {
+                            let _ = db.update_bot_worker_status(&worker_id, None, Some(&msg));
+                        }
+                        ctx.emit_bot_workers(&event_tx).await;
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::BotWorkerTested {
+                                worker_id,
+                                ok: false,
+                                message: Some(msg),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    let tx = internal_tx.clone();
+                    let ch_opt = ctx.channel.clone();
+                    tokio::spawn(async move {
+                        let transport = match GrammersTransport::connect(api_id, session_path) {
+                            Ok(t) => Arc::new(t),
+                            Err(err) => {
+                                let _ = tx
+                                    .send(InternalEvent::BotConnectFailed {
+                                        worker_id: rec.id,
+                                        error: err.to_string(),
+                                        source: BotConnectSource::Test,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        };
+                        match transport.verify_session().await {
+                            Ok(TelegramSessionState::Connected { .. }) => {
+                                rec.last_error = if let Some(ref ch) = ch_opt {
+                                    transport
+                                        .verify_channel_access(ch)
+                                        .await
+                                        .err()
+                                        .map(|e| e.to_string())
+                                } else {
+                                    None
+                                };
+                                let _ = tx
+                                    .send(InternalEvent::BotConnected {
+                                        record: rec,
+                                        transport,
+                                        source: BotConnectSource::Test,
+                                    })
+                                    .await;
+                            }
+                            Ok(TelegramSessionState::SessionRevoked) => {
+                                transport.shutdown().await;
+                                let _ = tx
+                                    .send(InternalEvent::BotConnectFailed {
+                                        worker_id: rec.id,
+                                        error: "Bot session revoked; remove and re-add token"
+                                            .to_owned(),
+                                        source: BotConnectSource::Test,
+                                    })
+                                    .await;
+                            }
+                            Ok(_) => {
+                                transport.shutdown().await;
+                                let _ = tx
+                                    .send(InternalEvent::BotConnectFailed {
+                                        worker_id: rec.id,
+                                        error: "Bot disconnected".to_owned(),
+                                        source: BotConnectSource::Test,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                transport.shutdown().await;
+                                let _ = tx
+                                    .send(InternalEvent::BotConnectFailed {
+                                        worker_id: rec.id,
+                                        error: err.to_string(),
+                                        source: BotConnectSource::Test,
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
                     continue;
                 };
                 let tx = internal_tx.clone();
@@ -2690,15 +2928,26 @@ async fn run_engine_loop(
                             .send(InternalEvent::BotConnectFailed {
                                 worker_id,
                                 error: err_msg,
+                                source: BotConnectSource::Test,
                             })
                             .await;
                     } else if let Ok(db) = VaultDb::open(&db_path)
-                        && let Ok(Some(record)) = db.get_bot_worker(&worker_id)
+                        && let Ok(Some(mut record)) = db.get_bot_worker(&worker_id)
                     {
+                        record.last_error = None;
                         let _ = tx
                             .send(InternalEvent::BotConnected {
                                 record,
                                 transport: bot,
+                                source: BotConnectSource::Test,
+                            })
+                            .await;
+                    } else {
+                        let _ = tx
+                            .send(InternalEvent::BotConnectFailed {
+                                worker_id,
+                                error: "Bot worker record not found".to_owned(),
+                                source: BotConnectSource::Test,
                             })
                             .await;
                     }
