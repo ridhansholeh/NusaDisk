@@ -78,8 +78,6 @@ pub struct NusaDiskShell {
     auto_update_triggered: bool,
     engine_status: Option<EngineStatus>,
     winfsp_available: bool,
-    window_hwnd: Option<isize>,
-    window_was_maximized: Arc<AtomicBool>,
     quitting_flag: Arc<AtomicBool>,
     minimize_to_tray_flag: Arc<AtomicBool>,
     tray: Option<TrayController>,
@@ -233,10 +231,25 @@ impl NusaDiskShell {
             tr(cx, TextKey::TrayQuit),
         ) {
             let win_handle = window.window_handle();
+            let tray_hwnd = window_hwnd;
+            let tray_was_maximized = Arc::clone(&window_was_maximized);
             let task = cx.spawn(async move |this, cx| {
                 while let Ok(action) = rx.recv().await {
+                    if matches!(action, TrayAction::ShowWindow) {
+                        if this.upgrade().is_none() {
+                            break;
+                        }
+                        if let Some(hwnd) = tray_hwnd {
+                            let was_max = tray_was_maximized.load(Ordering::Acquire);
+                            show_window_hwnd(hwnd, was_max);
+                        }
+                        let _ = win_handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                        continue;
+                    }
                     let updated = this.update(cx, |shell, cx| {
-                        shell.handle_tray_action(action, win_handle, cx);
+                        shell.handle_tray_action(action, cx);
                     });
                     if updated.is_err() {
                         break;
@@ -296,8 +309,6 @@ impl NusaDiskShell {
             auto_update_triggered: false,
             engine_status: None,
             winfsp_available,
-            window_hwnd,
-            window_was_maximized,
             quitting_flag,
             minimize_to_tray_flag,
             tray,
@@ -329,21 +340,10 @@ impl NusaDiskShell {
         tray.update_labels(tr(cx, TextKey::TrayOpenApp), &mount_label, pause_label);
     }
 
-    fn handle_tray_action(
-        &mut self,
-        action: TrayAction,
-        win_handle: gpui_kit::AnyWindowHandle,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
         match action {
             TrayAction::ShowWindow => {
-                if let Some(hwnd) = self.window_hwnd {
-                    let was_max = self.window_was_maximized.load(Ordering::Acquire);
-                    show_window_hwnd(hwnd, was_max);
-                }
-                let _ = win_handle.update(cx, |_, window, _| {
-                    window.activate_window();
-                });
+                // Ditangani langsung di `tray_task` di luar borrow GPUI `App`.
             }
             TrayAction::ToggleMount => {
                 self.toggle_mount_drive(cx);

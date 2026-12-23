@@ -155,11 +155,13 @@ pub fn extract_hwnd(_window: &gpui_kit::Window) -> Option<isize> {
 /// sebelum disembunyikan agar dapat dipulihkan dengan ukuran semula.
 #[cfg(target_os = "windows")]
 pub fn hide_window_hwnd(hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_HIDE, ShowWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_HIDE, ShowWindowAsync};
     let raw = hwnd as *mut core::ffi::c_void;
     unsafe {
         let was_maximized = IsZoomed(raw) != 0;
-        ShowWindow(raw, SW_HIDE);
+        // Gunakan `ShowWindowAsync` agar tidak memicu dispatch WndProc sinkron
+        // saat dipanggil dari dalam callback GPUI (mis. `on_window_should_close`).
+        ShowWindowAsync(raw, SW_HIDE);
         was_maximized
     }
 }
@@ -171,6 +173,10 @@ pub fn hide_window_hwnd(_hwnd: isize) -> bool {
 
 /// Menampilkan kembali jendela yang disembunyikan ke System Tray dan memfokuskannya,
 /// sambil mempertahankan status *maximized* apabila sebelumnya dimaksimalkan.
+///
+/// **Penting**: harus dipanggil di luar borrow aktif GPUI `App` karena
+/// `ShowWindow` dan `SetForegroundWindow` memicu dispatch `WndProc` sinkron
+/// yang dapat menyebabkan error `RefCell already borrowed`.
 #[cfg(target_os = "windows")]
 pub fn show_window_hwnd(hwnd: isize, was_maximized: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
