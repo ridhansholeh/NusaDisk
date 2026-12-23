@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{
     CryptoError, KdfParams, RootKey, WrappedRootKey, format_recovery_key, parse_recovery_key,
-    unwrap_root_key, wrap_root_key,
+    rewrap_root_key, unwrap_root_key, wrap_root_key,
 };
 use crate::db::{DbError, VaultDb};
 use crate::telegram::TelegramChannelInfo;
@@ -32,9 +32,13 @@ fn default_upload_connections() -> usize {
     DEFAULT_UPLOAD_CONNECTIONS
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 const ROOT_COMMITMENT_CONTEXT: &str = "nusadisk-root-commitment-v1";
 
-/// Preferensi virtual drive Windows, cache LRU, koneksi upload, dan perilaku System Tray.
+/// Preferensi virtual drive Windows, cache LRU, koneksi upload, updater, dan perilaku System Tray.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VfsSettings {
     pub drive_letter: char,
@@ -45,6 +49,12 @@ pub struct VfsSettings {
     pub launch_at_startup: bool,
     #[serde(default = "default_upload_connections")]
     pub upload_connections: usize,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub last_update_check_at: Option<i64>,
 }
 
 impl Default for VfsSettings {
@@ -57,6 +67,9 @@ impl Default for VfsSettings {
             minimize_to_tray: true,
             launch_at_startup: false,
             upload_connections: DEFAULT_UPLOAD_CONNECTIONS,
+            auto_check_updates: true,
+            skipped_update_version: None,
+            last_update_check_at: None,
         }
     }
 }
@@ -236,6 +249,38 @@ pub fn unlock_vault_with_recovery_key(
     Ok(candidate)
 }
 
+/// Mengganti Master Passphrase vault dengan me-rewrap `RootKey` tanpa
+/// mengenkripsi ulang seluruh blob di Telegram.
+pub fn change_vault_passphrase(
+    db: &VaultDb,
+    old_passphrase: &str,
+    new_passphrase: &str,
+    params: KdfParams,
+) -> Result<(), VaultError> {
+    if new_passphrase.chars().count() < 8 {
+        return Err(VaultError::PassphraseTooShort);
+    }
+    let wrapped = load_wrapped_root_key(db)?.ok_or(VaultError::NotInitialized)?;
+    let rewrapped = rewrap_root_key(
+        &wrapped,
+        old_passphrase.as_bytes(),
+        new_passphrase.as_bytes(),
+        params,
+    )?;
+    save_wrapped_root_key(db, &rewrapped)?;
+    Ok(())
+}
+
+/// Memverifikasi Master Passphrase lalu mengembalikan Recovery Key Base32
+/// untuk dicadangkan oleh pengguna.
+pub fn export_vault_recovery_key(
+    db: &VaultDb,
+    passphrase: &str,
+) -> Result<Zeroizing<String>, VaultError> {
+    let root_key = unlock_vault_with_passphrase(db, passphrase)?;
+    Ok(format_recovery_key(&root_key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +309,9 @@ mod tests {
             minimize_to_tray: false,
             launch_at_startup: true,
             upload_connections: 6,
+            auto_check_updates: false,
+            skipped_update_version: Some("0.2.0".to_owned()),
+            last_update_check_at: Some(1_700_000_000),
         };
         save_vfs_settings(&db, &custom).unwrap();
         assert_eq!(load_vfs_settings(&db), custom);
@@ -285,5 +333,51 @@ mod tests {
         assert_eq!(loaded.drive_letter, 'X');
         assert_eq!(loaded.upload_connections, DEFAULT_UPLOAD_CONNECTIONS);
         assert_eq!(loaded.normalized_upload_connections(), 4);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
+        assert_eq!(loaded.last_update_check_at, None);
+    }
+
+    #[test]
+    fn change_passphrase_rewraps_without_changing_root_key() {
+        let db = VaultDb::open_in_memory().expect("in-memory db should open");
+        let fast = KdfParams::fast_for_tests();
+        let (orig_root, orig_rk) =
+            initialize_new_vault(&db, "old-passphrase-2026", None, fast).expect("init ok");
+
+        // Passphrase baru terlalu pendek ditolak.
+        assert!(matches!(
+            change_vault_passphrase(&db, "old-passphrase-2026", "short", fast),
+            Err(VaultError::PassphraseTooShort)
+        ));
+        // Passphrase lama salah ditolak.
+        assert!(
+            change_vault_passphrase(&db, "wrong-old-pass", "new-passphrase-2026", fast).is_err()
+        );
+
+        change_vault_passphrase(&db, "old-passphrase-2026", "new-passphrase-2026", fast)
+            .expect("change passphrase ok");
+
+        // Passphrase lama tidak lagi berlaku, passphrase baru menghasilkan RootKey identik.
+        assert!(unlock_vault_with_passphrase(&db, "old-passphrase-2026").is_err());
+        let unlocked =
+            unlock_vault_with_passphrase(&db, "new-passphrase-2026").expect("new unlock ok");
+        assert_eq!(unlocked.as_bytes(), orig_root.as_bytes());
+
+        // Recovery key tetap sama.
+        let rk_after = export_vault_recovery_key(&db, "new-passphrase-2026").expect("export ok");
+        assert_eq!(rk_after.as_str(), orig_rk.as_str());
+    }
+
+    #[test]
+    fn export_recovery_key_requires_valid_passphrase() {
+        let db = VaultDb::open_in_memory().expect("in-memory db should open");
+        let fast = KdfParams::fast_for_tests();
+        let (_, expected_rk) =
+            initialize_new_vault(&db, "correct-passphrase", None, fast).expect("init ok");
+
+        assert!(export_vault_recovery_key(&db, "wrong-passphrase").is_err());
+        let exported = export_vault_recovery_key(&db, "correct-passphrase").expect("export ok");
+        assert_eq!(exported.as_str(), expected_rk.as_str());
     }
 }

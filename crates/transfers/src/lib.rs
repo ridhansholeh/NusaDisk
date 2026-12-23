@@ -2,7 +2,7 @@
 //!
 //! Menampilkan antrean upload/download persisten (`transfer_jobs`) lengkap
 //! dengan progress bar, status `FLOOD_WAIT`, kontrol jeda/lanjut/batal,
-//! tombol bersihkan selesai, serta feedback live ping Tokio ↔ GPUI.
+//! serta tombol bersihkan selesai.
 
 use std::rc::Rc;
 
@@ -33,7 +33,6 @@ type CommandSink = Rc<dyn Fn(EngineCommand)>;
 
 /// Panel antrean transfer yang ditempatkan di bagian bawah workspace.
 pub struct TransferPanel {
-    last_pong: Option<(u64, u64)>,
     jobs: Vec<TransferJobView>,
     send_command: CommandSink,
 }
@@ -41,15 +40,9 @@ pub struct TransferPanel {
 impl TransferPanel {
     pub fn new(send_command: CommandSink, _cx: &mut Context<Self>) -> Self {
         Self {
-            last_pong: None,
             jobs: Vec::new(),
             send_command,
         }
-    }
-
-    pub fn record_pong(&mut self, seq: u64, uptime_ms: u64, cx: &mut Context<Self>) {
-        self.last_pong = Some((seq, uptime_ms));
-        cx.notify();
     }
 
     pub fn on_queue_updated(&mut self, jobs: Vec<TransferJobView>, cx: &mut Context<Self>) {
@@ -74,35 +67,8 @@ impl Render for TransferPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = tr(cx, TextKey::TransferQueueTitle);
         let empty = tr(cx, TextKey::TransferQueueEmpty);
-        let waiting = tr(cx, TextKey::TransferPingWaiting);
 
-        let active_count = self
-            .jobs
-            .iter()
-            .filter(|j| {
-                matches!(
-                    j.status,
-                    TransferStatus::Queued | TransferStatus::Running | TransferStatus::WaitingFlood
-                )
-            })
-            .count();
-        let total_speed_bps: u64 = self
-            .jobs
-            .iter()
-            .filter(|j| j.status == TransferStatus::Running)
-            .map(|j| j.speed_bps)
-            .sum();
-        let has_finished = self.jobs.iter().any(|j| {
-            matches!(
-                j.status,
-                TransferStatus::Completed | TransferStatus::Cancelled | TransferStatus::Failed
-            )
-        });
-
-        let bridge_feedback = match self.last_pong {
-            Some((seq, uptime_ms)) => format!("Pong #{seq} · {uptime_ms} ms"),
-            None => waiting.to_string(),
-        };
+        let (active_count, total_speed_bps, has_finished) = summarize_jobs(&self.jobs);
 
         let content = if self.jobs.is_empty() {
             div()
@@ -364,36 +330,78 @@ impl Render for TransferPanel {
                                 )
                             }),
                     )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .when(has_finished, |this| {
-                                this.child(
-                                    Button::new("tx-clear-finished")
-                                        .xsmall()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .label(tr(cx, TextKey::ActionClearFinished))
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            (this.send_command)(
-                                                EngineCommand::ClearFinishedTransfers,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(if self.last_pong.is_some() {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .child(bridge_feedback),
-                            ),
-                    ),
+                    .child(h_flex().gap_3().when(has_finished, |this| {
+                        this.child(
+                            Button::new("tx-clear-finished")
+                                .xsmall()
+                                .ghost()
+                                .cursor_pointer()
+                                .label(tr(cx, TextKey::ActionClearFinished))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    (this.send_command)(EngineCommand::ClearFinishedTransfers);
+                                })),
+                        )
+                    })),
             )
             .child(content)
+    }
+}
+
+fn summarize_jobs(jobs: &[TransferJobView]) -> (usize, u64, bool) {
+    let active_count = jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.status,
+                TransferStatus::Queued | TransferStatus::Running | TransferStatus::WaitingFlood
+            )
+        })
+        .count();
+    let total_speed_bps = jobs
+        .iter()
+        .filter(|j| j.status == TransferStatus::Running)
+        .map(|j| j.speed_bps)
+        .sum();
+    let has_finished = jobs.iter().any(|j| {
+        matches!(
+            j.status,
+            TransferStatus::Completed | TransferStatus::Cancelled | TransferStatus::Failed
+        )
+    });
+    (active_count, total_speed_bps, has_finished)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(id: &str, status: TransferStatus, speed_bps: u64) -> TransferJobView {
+        TransferJobView {
+            id: id.to_owned(),
+            direction: TransferDirection::Upload,
+            name: format!("{id}.bin"),
+            status,
+            bytes_total: 1000,
+            bytes_done: 500,
+            speed_bps,
+            flood_wait_secs: None,
+            error_message: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn summarizes_active_speed_and_finished_jobs() {
+        let empty: Vec<TransferJobView> = Vec::new();
+        assert_eq!(summarize_jobs(&empty), (0, 0, false));
+
+        let jobs = vec![
+            sample_job("a", TransferStatus::Running, 2_000_000),
+            sample_job("b", TransferStatus::Running, 1_500_000),
+            sample_job("c", TransferStatus::Queued, 500_000),
+            sample_job("d", TransferStatus::Paused, 900_000),
+            sample_job("e", TransferStatus::Completed, 0),
+        ];
+        assert_eq!(summarize_jobs(&jobs), (3, 3_500_000, true));
     }
 }

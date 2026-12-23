@@ -1,4 +1,4 @@
-//! Dialog pengaturan bertab (Umum, Drive & Cache, Bot Pool, Keamanan),
+//! Dialog pengaturan bertab (Umum, Drive & Cache, Bot Pool, Keamanan, Tentang),
 //! Onboarding Wizard, dan Unlock Screen untuk NusaDisk.
 
 pub mod onboarding;
@@ -10,8 +10,8 @@ pub use unlock::UnlockView;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window,
+    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window,
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, ThemeMode,
@@ -20,16 +20,22 @@ use gpui_kit::{
         dialog::DialogFooter,
         h_flex,
         input::{Input, InputState},
+        progress::Progress,
         scroll::ScrollableElement as _,
+        switch::Switch,
         v_flex,
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
-use nusadisk_core::{BotWorkerView, EngineCommand, VfsSettings};
+use nusadisk_core::{
+    APP_VERSION, BotWorkerView, EngineCommand, InstallMode, UpdateState, VfsSettings, Zeroizing,
+    detect_install_mode,
+};
 use nusadisk_shared::{
-    Locale, TextKey, apply_nusadisk_theme, current_locale, format_bytes, set_locale, tr,
+    Locale, TextKey, apply_nusadisk_theme, current_locale, format_bytes, format_unix_timestamp,
+    set_locale, tr,
 };
 use nusadisk_vfs::{available_drive_letters, is_winfsp_installed};
 
@@ -37,16 +43,20 @@ const MAX_BOT_WORKERS: usize = 8;
 const CACHE_PRESETS_GIB: &[u64] = &[1, 2, 5, 10, 20];
 const UPLOAD_CONN_PRESETS: &[usize] = &[1, 2, 3, 4, 6];
 
+type InstallUpdateCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
     Drive,
     Bots,
     Security,
+    About,
 }
 
 /// View stateful untuk dialog Pengaturan bertab sehingga status Bot Pool,
-/// cache LRU, backup indeks, dan pengaturan VFS selalu terbarui secara langsung.
+/// cache LRU, backup indeks, pembaruan aplikasi, keamanan, dan pengaturan VFS
+/// selalu terbarui secara langsung.
 pub struct SettingsDialogView {
     active_tab: SettingsTab,
     vfs_settings: VfsSettings,
@@ -56,13 +66,25 @@ pub struct SettingsDialogView {
     bot_workers: Vec<BotWorkerView>,
     last_snapshot_at: Option<i64>,
     backup_in_progress: bool,
+    install_mode: InstallMode,
+    update_state: UpdateState,
     volume_label_input: Entity<InputState>,
     bot_name_input: Entity<InputState>,
     bot_token_input: Entity<InputState>,
     bot_api_hash_input: Entity<InputState>,
+    old_passphrase_input: Entity<InputState>,
+    new_passphrase_input: Entity<InputState>,
+    confirm_passphrase_input: Entity<InputState>,
+    export_passphrase_input: Entity<InputState>,
+    security_feedback: Option<(bool, String)>,
+    security_busy: bool,
+    revealed_recovery_key: Option<Zeroizing<String>>,
+    recovery_copied: bool,
     send_command: Rc<dyn Fn(EngineCommand)>,
     on_clear_cache: Rc<dyn Fn()>,
     on_save_vfs: Rc<dyn Fn(VfsSettings)>,
+    on_open_url: Rc<dyn Fn(String)>,
+    on_install_ready_update: InstallUpdateCallback,
 }
 
 impl SettingsDialogView {
@@ -72,6 +94,8 @@ impl SettingsDialogView {
         send_command: Rc<dyn Fn(EngineCommand)>,
         on_clear_cache: Rc<dyn Fn()>,
         on_save_vfs: Rc<dyn Fn(VfsSettings)>,
+        on_open_url: Rc<dyn Fn(String)>,
+        on_install_ready_update: InstallUpdateCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -92,6 +116,30 @@ impl SettingsDialogView {
                 .masked(true)
                 .placeholder(bot_hash_ph)
         });
+        let old_pw_ph = tr(cx, TextKey::SecurityOldPassphraseLabel);
+        let new_pw_ph = tr(cx, TextKey::SecurityNewPassphraseLabel);
+        let confirm_pw_ph = tr(cx, TextKey::SecurityConfirmPassphraseLabel);
+        let export_pw_ph = tr(cx, TextKey::SecurityExportRecoveryPassphraseLabel);
+        let old_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(old_pw_ph)
+        });
+        let new_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(new_pw_ph)
+        });
+        let confirm_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(confirm_pw_ph)
+        });
+        let export_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(export_pw_ph)
+        });
 
         let mut drives = available_drive_letters();
         if !drives.contains(&initial_vfs.drive_letter) {
@@ -107,13 +155,25 @@ impl SettingsDialogView {
             bot_workers: Vec::new(),
             last_snapshot_at: None,
             backup_in_progress: false,
+            install_mode: detect_install_mode(),
+            update_state: UpdateState::Idle,
             volume_label_input,
             bot_name_input,
             bot_token_input,
             bot_api_hash_input,
+            old_passphrase_input,
+            new_passphrase_input,
+            confirm_passphrase_input,
+            export_passphrase_input,
+            security_feedback: None,
+            security_busy: false,
+            revealed_recovery_key: None,
+            recovery_copied: false,
             send_command,
             on_clear_cache,
             on_save_vfs,
+            on_open_url,
+            on_install_ready_update,
         }
     }
 
@@ -145,6 +205,100 @@ impl SettingsDialogView {
     ) {
         self.last_snapshot_at = last_snapshot_at;
         self.backup_in_progress = in_progress;
+        cx.notify();
+    }
+
+    pub fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update_state = state;
+        cx.notify();
+    }
+
+    pub fn select_about_tab(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab == SettingsTab::Security {
+            self.revealed_recovery_key = None;
+            self.recovery_copied = false;
+            self.security_feedback = None;
+        }
+        self.active_tab = SettingsTab::About;
+        cx.notify();
+    }
+
+    pub fn clear_sensitive_state(&mut self, cx: &mut Context<Self>) {
+        self.revealed_recovery_key = None;
+        self.recovery_copied = false;
+        self.security_feedback = None;
+        self.security_busy = false;
+        cx.notify();
+    }
+
+    pub fn on_passphrase_changed(&mut self, cx: &mut Context<Self>) {
+        self.security_busy = false;
+        let msg = tr(cx, TextKey::SecurityPassphraseChanged).to_owned();
+        self.security_feedback = Some((true, msg));
+        cx.notify();
+    }
+
+    pub fn on_recovery_key_exported(
+        &mut self,
+        recovery_key: Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.security_busy = false;
+        self.security_feedback = None;
+        self.revealed_recovery_key = Some(recovery_key);
+        self.recovery_copied = false;
+        cx.notify();
+    }
+
+    pub fn on_security_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.security_busy = false;
+        self.security_feedback = Some((false, message));
+        cx.notify();
+    }
+
+    fn submit_change_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.old_passphrase_input.read(cx).value().to_string();
+        let new = self.new_passphrase_input.read(cx).value().to_string();
+        let confirm = self.confirm_passphrase_input.read(cx).value().to_string();
+        if let Err(err_key) = validate_passphrase_change(&old, &new, &confirm) {
+            self.security_feedback = Some((false, tr(cx, err_key).to_owned()));
+            cx.notify();
+            return;
+        }
+        self.security_busy = true;
+        self.security_feedback = None;
+        (self.send_command)(EngineCommand::ChangePassphrase {
+            old_passphrase: Zeroizing::new(old),
+            new_passphrase: Zeroizing::new(new),
+        });
+        self.old_passphrase_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_passphrase_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.confirm_passphrase_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn submit_export_recovery_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pw = self.export_passphrase_input.read(cx).value().to_string();
+        if pw.is_empty() {
+            self.security_feedback = Some((
+                false,
+                tr(cx, TextKey::SecurityPassphraseRequired).to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        self.security_busy = true;
+        self.security_feedback = None;
+        self.revealed_recovery_key = None;
+        self.recovery_copied = false;
+        (self.send_command)(EngineCommand::ExportRecoveryKey {
+            passphrase: Zeroizing::new(pw),
+        });
+        self.export_passphrase_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -200,9 +354,15 @@ impl SettingsDialogView {
                 LucideIcon::ShieldCheck,
                 tr(cx, TextKey::SettingsTabSecurity),
             ),
+            (
+                SettingsTab::About,
+                LucideIcon::Info,
+                tr(cx, TextKey::SettingsTabAbout),
+            ),
         ];
         let mut row = h_flex()
             .w_full()
+            .flex_none()
             .gap_1p5()
             .pb_3()
             .border_b_1()
@@ -217,6 +377,12 @@ impl SettingsDialogView {
                     .icon(icon)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active_tab == SettingsTab::Security && tab != SettingsTab::Security
+                        {
+                            this.revealed_recovery_key = None;
+                            this.recovery_copied = false;
+                            this.security_feedback = None;
+                        }
                         this.active_tab = tab;
                         cx.notify();
                     })),
@@ -249,109 +415,381 @@ impl SettingsDialogView {
         }
 
         v_flex()
-            .gap_3p5()
+            .w_full()
+            .gap_3()
             .pt_3()
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr(cx, TextKey::SettingsDescription)),
-            )
-            .child(settings_row(
-                tr(cx, TextKey::SettingsLanguageLabel),
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("settings-lang-id")
-                            .small()
-                            .cursor_pointer()
-                            .selected(locale == Locale::Id)
-                            .label(Locale::Id.display_name())
-                            .on_click(|_, _, cx| set_locale(Locale::Id, cx)),
-                    )
-                    .child(
-                        Button::new("settings-lang-en")
-                            .small()
-                            .cursor_pointer()
-                            .selected(locale == Locale::En)
-                            .label(Locale::En.display_name())
-                            .on_click(|_, _, cx| set_locale(Locale::En, cx)),
-                    ),
-                cx,
-            ))
-            .child(settings_row(
-                tr(cx, TextKey::SettingsThemeLabel),
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("settings-theme-dark")
-                            .small()
-                            .cursor_pointer()
-                            .selected(is_dark)
-                            .icon(LucideIcon::Moon)
-                            .label(tr(cx, TextKey::SettingsThemeDark))
-                            .on_click(|_, _, cx| apply_nusadisk_theme(ThemeMode::Dark, cx)),
-                    )
-                    .child(
-                        Button::new("settings-theme-light")
-                            .small()
-                            .cursor_pointer()
-                            .selected(!is_dark)
-                            .icon(LucideIcon::Sun)
-                            .label(tr(cx, TextKey::SettingsThemeLight))
-                            .on_click(|_, _, cx| apply_nusadisk_theme(ThemeMode::Light, cx)),
-                    ),
-                cx,
-            ))
-            .child(settings_row(
-                tr(cx, TextKey::SettingsMinimizeToTrayLabel),
-                Button::new("settings-toggle-tray")
-                    .small()
-                    .cursor_pointer()
-                    .selected(tray_on)
-                    .label(if tray_on {
-                        tr(cx, TextKey::SettingsEnabled)
-                    } else {
-                        tr(cx, TextKey::SettingsDisabled)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.vfs_settings.minimize_to_tray = !this.vfs_settings.minimize_to_tray;
-                        this.save_vfs(cx);
-                    })),
-                cx,
-            ))
-            .child(settings_row(
-                tr(cx, TextKey::SettingsLaunchAtStartupLabel),
-                Button::new("settings-toggle-startup")
-                    .small()
-                    .cursor_pointer()
-                    .selected(startup_on)
-                    .label(if startup_on {
-                        tr(cx, TextKey::SettingsEnabled)
-                    } else {
-                        tr(cx, TextKey::SettingsDisabled)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.vfs_settings.launch_at_startup = !this.vfs_settings.launch_at_startup;
-                        this.save_vfs(cx);
-                    })),
-                cx,
-            ))
-            .child(
-                v_flex()
-                    .gap_1()
+                settings_section_card(tr(cx, TextKey::SettingsGroupAppearance), cx)
                     .child(settings_row(
-                        tr(cx, TextKey::SettingsUploadConnectionsLabel),
-                        upload_conn_row,
+                        tr(cx, TextKey::SettingsLanguageLabel),
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("settings-lang-id")
+                                    .small()
+                                    .cursor_pointer()
+                                    .selected(locale == Locale::Id)
+                                    .label(Locale::Id.display_name())
+                                    .on_click(|_, _, cx| set_locale(Locale::Id, cx)),
+                            )
+                            .child(
+                                Button::new("settings-lang-en")
+                                    .small()
+                                    .cursor_pointer()
+                                    .selected(locale == Locale::En)
+                                    .label(Locale::En.display_name())
+                                    .on_click(|_, _, cx| set_locale(Locale::En, cx)),
+                            ),
                         cx,
                     ))
+                    .child(settings_divider(cx))
+                    .child(settings_row(
+                        tr(cx, TextKey::SettingsThemeLabel),
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("settings-theme-dark")
+                                    .small()
+                                    .cursor_pointer()
+                                    .selected(is_dark)
+                                    .icon(LucideIcon::Moon)
+                                    .label(tr(cx, TextKey::SettingsThemeDark))
+                                    .on_click(|_, _, cx| apply_nusadisk_theme(ThemeMode::Dark, cx)),
+                            )
+                            .child(
+                                Button::new("settings-theme-light")
+                                    .small()
+                                    .cursor_pointer()
+                                    .selected(!is_dark)
+                                    .icon(LucideIcon::Sun)
+                                    .label(tr(cx, TextKey::SettingsThemeLight))
+                                    .on_click(|_, _, cx| {
+                                        apply_nusadisk_theme(ThemeMode::Light, cx)
+                                    }),
+                            ),
+                        cx,
+                    )),
+            )
+            .child(
+                settings_section_card(tr(cx, TextKey::SettingsGroupSystem), cx)
+                    .child(settings_row(
+                        tr(cx, TextKey::SettingsMinimizeToTrayLabel),
+                        Switch::new("settings-toggle-tray")
+                            .checked(tray_on)
+                            .accessibility_label(tr(cx, TextKey::SettingsMinimizeToTrayLabel))
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.vfs_settings.minimize_to_tray = *checked;
+                                this.save_vfs(cx);
+                            })),
+                        cx,
+                    ))
+                    .child(settings_divider(cx))
+                    .child(settings_row(
+                        tr(cx, TextKey::SettingsLaunchAtStartupLabel),
+                        Switch::new("settings-toggle-startup")
+                            .checked(startup_on)
+                            .accessibility_label(tr(cx, TextKey::SettingsLaunchAtStartupLabel))
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.vfs_settings.launch_at_startup = *checked;
+                                this.save_vfs(cx);
+                            })),
+                        cx,
+                    ))
+                    .child(settings_divider(cx))
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(settings_row(
+                                tr(cx, TextKey::SettingsUploadConnectionsLabel),
+                                upload_conn_row,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(cx, TextKey::SettingsUploadConnectionsHint)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_about_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_3()
+            .pt_3()
+            .child(self.render_updates_section(cx))
+            .child(
+                settings_section_card(tr(cx, TextKey::SettingsGroupAboutInfo), cx)
+                    .child(settings_row(
+                        tr(cx, TextKey::SettingsLicenseLabel),
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().foreground)
+                            .child("MIT OR Apache-2.0"),
+                        cx,
+                    ))
+                    .child(settings_divider(cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(cx, TextKey::SettingsRepoNote)),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(tr(cx, TextKey::SettingsUploadConnectionsHint)),
+                            .child(tr(cx, TextKey::SettingsWarningNote)),
                     ),
             )
+    }
+
+    fn render_updates_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let auto_check = self.vfs_settings.auto_check_updates;
+        let is_checking = matches!(self.update_state, UpdateState::Checking);
+        let send_check = self.send_command.clone();
+
+        let mut card = v_flex()
+            .w_full()
+            .gap_2p5()
+            .p_3p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(cx, TextKey::UpdateSectionTitle)),
+                    )
+                    .child(
+                        Button::new("settings-check-updates")
+                            .xsmall()
+                            .outline()
+                            .loading(is_checking)
+                            .disabled(is_checking)
+                            .when(!is_checking, |b| b.cursor_pointer())
+                            .icon(LucideIcon::RefreshCw)
+                            .label(tr(cx, TextKey::UpdateCheckNowAction))
+                            .on_click(move |_, _, _| {
+                                (send_check)(EngineCommand::CheckForUpdates { force: true });
+                            }),
+                    ),
+            )
+            .child(settings_row(
+                tr(cx, TextKey::UpdateCurrentVersionLabel),
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().foreground)
+                    .child(format!("NusaDisk v{APP_VERSION}")),
+                cx,
+            ))
+            .child(settings_row(
+                tr(cx, TextKey::UpdateInstallModeLabel),
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.install_mode.as_label()),
+                cx,
+            ))
+            .child(settings_row(
+                tr(cx, TextKey::UpdateAutoCheckLabel),
+                Switch::new("settings-toggle-autoupdate")
+                    .checked(auto_check)
+                    .accessibility_label(tr(cx, TextKey::UpdateAutoCheckLabel))
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.vfs_settings.auto_check_updates = *checked;
+                        this.save_vfs(cx);
+                    })),
+                cx,
+            ));
+
+        match &self.update_state {
+            UpdateState::Idle => {}
+            UpdateState::Checking => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(cx, TextKey::UpdateCheckingStatus)),
+                );
+            }
+            UpdateState::UpToDate { checked_at } => {
+                let ts = format_unix_timestamp(*checked_at, current_locale(cx));
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().success)
+                        .child(format!("{} ({ts})", tr(cx, TextKey::UpdateUpToDateStatus))),
+                );
+            }
+            UpdateState::Available(release) => {
+                let notes = if release.release_notes.is_empty() {
+                    tr(cx, TextKey::UpdateNoReleaseNotes).to_owned()
+                } else {
+                    truncate_release_notes(&release.release_notes, 240)
+                };
+                let release_clone = release.clone();
+                let skip_ver = release.version.clone();
+                let html_url = release.html_url.clone();
+                let send_dl = self.send_command.clone();
+                let send_skip = self.send_command.clone();
+                let open_url = self.on_open_url.clone();
+
+                card = card.child(
+                    v_flex()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().background)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().primary)
+                                .child(format!(
+                                    "{}: {}",
+                                    tr(cx, TextKey::UpdateAvailableTitle),
+                                    release.tag_name
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(notes),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("settings-update-install")
+                                        .xsmall()
+                                        .primary()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::Download)
+                                        .label(tr(cx, TextKey::UpdateDownloadInstallAction))
+                                        .on_click(move |_, _, _| {
+                                            (send_dl)(EngineCommand::DownloadAndVerifyUpdate {
+                                                release: release_clone.clone(),
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("settings-update-notes")
+                                        .xsmall()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .icon(LucideIcon::ExternalLink)
+                                        .label(tr(cx, TextKey::UpdateOpenReleaseAction))
+                                        .on_click(move |_, _, _| {
+                                            (open_url)(html_url.clone());
+                                        }),
+                                )
+                                .child(
+                                    Button::new("settings-update-skip")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label(tr(cx, TextKey::UpdateSkipVersionAction))
+                                        .on_click(move |_, _, _| {
+                                            (send_skip)(EngineCommand::SkipUpdateVersion {
+                                                version: skip_ver.clone(),
+                                            });
+                                        }),
+                                ),
+                        ),
+                );
+            }
+            UpdateState::Downloading {
+                version,
+                bytes_done,
+                bytes_total,
+            } => {
+                let pct = if *bytes_total > 0 {
+                    ((*bytes_done as f64 / *bytes_total as f64) * 100.0) as f32
+                } else {
+                    0.0
+                };
+                card =
+                    card.child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(cx.theme().foreground).child(
+                                format!(
+                                    "{} v{version} ({} / {})",
+                                    tr(cx, TextKey::UpdateDownloadingStatus),
+                                    format_bytes(*bytes_done),
+                                    format_bytes(*bytes_total)
+                                ),
+                            ))
+                            .child(Progress::new("settings-update-progress").value(pct)),
+                    );
+            }
+            UpdateState::Verifying { version } => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().primary)
+                        .child(format!(
+                            "{} (v{version})",
+                            tr(cx, TextKey::UpdateVerifyingStatus)
+                        )),
+                );
+            }
+            UpdateState::ReadyToInstall { version, .. } => {
+                let on_install = self.on_install_ready_update.clone();
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().success)
+                                .child(format!("v{version} ✓")),
+                        )
+                        .child(
+                            Button::new("settings-update-restart")
+                                .xsmall()
+                                .primary()
+                                .cursor_pointer()
+                                .label(tr(cx, TextKey::UpdateReadyRestartAction))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    (on_install)(window, cx);
+                                }),
+                        ),
+                );
+            }
+            UpdateState::Error { message } => {
+                card = card.child(settings_feedback_box(
+                    false,
+                    format!("{}: {message}", tr(cx, TextKey::UpdateErrorPrefix)),
+                    cx,
+                ));
+            }
+        }
+
+        card
     }
 
     fn render_drive_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -479,17 +917,11 @@ impl SettingsDialogView {
             ))
             .child(settings_row(
                 tr(cx, TextKey::SettingsAutoMountLabel),
-                Button::new("settings-toggle-automount")
-                    .small()
-                    .cursor_pointer()
-                    .selected(auto_mount)
-                    .label(if auto_mount {
-                        tr(cx, TextKey::SettingsEnabled)
-                    } else {
-                        tr(cx, TextKey::SettingsDisabled)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.vfs_settings.auto_mount = !this.vfs_settings.auto_mount;
+                Switch::new("settings-toggle-automount")
+                    .checked(auto_mount)
+                    .accessibility_label(tr(cx, TextKey::SettingsAutoMountLabel))
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.vfs_settings.auto_mount = *checked;
                         cx.notify();
                     })),
                 cx,
@@ -677,18 +1109,20 @@ impl SettingsDialogView {
     }
 
     fn render_security_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = current_locale(cx);
         let backup_status = if self.backup_in_progress {
             tr(cx, TextKey::SettingsBackupInProgress).to_owned()
         } else if let Some(ts) = self.last_snapshot_at {
-            format!("Unix {ts}")
+            format_unix_timestamp(ts, locale)
         } else {
             tr(cx, TextKey::SettingsBackupNever).to_owned()
         };
         let send_cmd = self.send_command.clone();
         let backup_in_progress = self.backup_in_progress;
+        let busy = self.security_busy;
 
         v_flex()
-            .gap_3p5()
+            .gap_3()
             .pt_3()
             .child(settings_row(
                 tr(cx, TextKey::SettingsBackupLabel),
@@ -714,18 +1148,12 @@ impl SettingsDialogView {
                     ),
                 cx,
             ))
-            .child(settings_row(
-                tr(cx, TextKey::SettingsLicenseLabel),
-                div()
-                    .text_sm()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().foreground)
-                    .child("MIT OR Apache-2.0"),
-                cx,
-            ))
+            .when_some(self.security_feedback.as_ref(), |this, (ok, msg)| {
+                this.child(settings_feedback_box(*ok, msg.clone(), cx))
+            })
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .p_3()
                     .rounded(cx.theme().radius)
                     .border_1()
@@ -734,16 +1162,141 @@ impl SettingsDialogView {
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
-                            .child(tr(cx, TextKey::SettingsRepoNote)),
+                            .child(tr(cx, TextKey::SecurityChangePassphraseTitle)),
+                    )
+                    .child(Input::new(&self.old_passphrase_input).small())
+                    .child(Input::new(&self.new_passphrase_input).small())
+                    .child(Input::new(&self.confirm_passphrase_input).small())
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("settings-change-passphrase")
+                                .small()
+                                .primary()
+                                .loading(busy)
+                                .disabled(busy)
+                                .when(!busy, |b| b.cursor_pointer())
+                                .icon(LucideIcon::KeyRound)
+                                .label(tr(cx, TextKey::SecurityChangePassphraseAction))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_change_passphrase(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(cx, TextKey::SecurityExportRecoveryTitle)),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(tr(cx, TextKey::SettingsWarningNote)),
-                    ),
+                            .child(tr(cx, TextKey::SecurityExportRecoveryHint)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.export_passphrase_input).small()),
+                            )
+                            .child(
+                                Button::new("settings-export-recovery")
+                                    .small()
+                                    .outline()
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
+                                    .icon(LucideIcon::Eye)
+                                    .label(tr(cx, TextKey::SecurityRevealRecoveryAction))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_export_recovery_key(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.revealed_recovery_key.as_ref(), |this, rk| {
+                        let rk_text = rk.as_str().to_owned();
+                        let rk_for_copy = rk_text.clone();
+                        let recovery_copied = self.recovery_copied;
+                        this.child(
+                            v_flex()
+                                .gap_2()
+                                .p_2p5()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().warning)
+                                .bg(cx.theme().background)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().foreground)
+                                        .child(rk_text),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(cx, TextKey::SecurityRecoveryKeyWarning)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("settings-copy-recovery")
+                                                .xsmall()
+                                                .primary()
+                                                .cursor_pointer()
+                                                .icon(if recovery_copied {
+                                                    LucideIcon::Check
+                                                } else {
+                                                    LucideIcon::Copy
+                                                })
+                                                .label(if recovery_copied {
+                                                    tr(cx, TextKey::ActionCopied)
+                                                } else {
+                                                    tr(cx, TextKey::ActionCopyRecoveryKey)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            rk_for_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.recovery_copied = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("settings-hide-recovery")
+                                                .xsmall()
+                                                .ghost()
+                                                .cursor_pointer()
+                                                .label(tr(cx, TextKey::SecurityHideRecoveryAction))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.revealed_recovery_key = None;
+                                                    this.recovery_copied = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    }),
             )
     }
 }
@@ -755,32 +1308,90 @@ impl Render for SettingsDialogView {
             SettingsTab::Drive => self.render_drive_tab(cx).into_any_element(),
             SettingsTab::Bots => self.render_bots_tab(cx).into_any_element(),
             SettingsTab::Security => self.render_security_tab(cx).into_any_element(),
+            SettingsTab::About => self.render_about_tab(cx).into_any_element(),
         };
 
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(self.render_tabs(cx))
-            .child(body)
+        v_flex().w_full().gap_1().child(self.render_tabs(cx)).child(
+            v_flex()
+                .w_full()
+                .max_h(px(460.0))
+                .overflow_y_scrollbar()
+                .pr_4()
+                .pb_1()
+                .child(body),
+        )
     }
 }
 
 /// Membuka dialog Pengaturan NusaDisk bertab pada `window` aktif.
 pub fn open_settings_dialog(view: Entity<SettingsDialogView>, window: &mut Window, cx: &mut App) {
+    let view_on_close = view.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let title = tr(cx, TextKey::SettingsDialogTitle);
         let close_label = tr(cx, TextKey::ActionClose);
         let view = view.clone();
+        let view_close = view_on_close.clone();
 
-        dialog.w(px(560.0)).title(title).child(view).footer(
+        dialog.w(px(640.0)).title(title).child(view).footer(
             DialogFooter::new().child(
                 Button::new("settings-close")
                     .cursor_pointer()
                     .label(close_label)
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                    .on_click(move |_, window, cx| {
+                        view_close.update(cx, |v, cx| v.clear_sensitive_state(cx));
+                        window.close_dialog(cx);
+                    }),
             ),
         )
     });
+}
+
+fn settings_section_card(title: &'static str, cx: &App) -> gpui_kit::Div {
+    v_flex()
+        .w_full()
+        .gap_3()
+        .p_3p5()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child(title),
+        )
+}
+
+fn settings_divider(cx: &App) -> impl IntoElement {
+    div().w_full().h(px(1.0)).bg(cx.theme().border)
+}
+
+fn settings_feedback_box(is_success: bool, message: String, cx: &App) -> impl IntoElement {
+    let (accent, icon) = if is_success {
+        (cx.theme().success, LucideIcon::Check)
+    } else {
+        (cx.theme().danger, LucideIcon::Info)
+    };
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .p_2p5()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(accent)
+        .bg(cx.theme().background)
+        .child(Icon::new(icon).small().text_color(accent).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(accent)
+                .child(message),
+        )
 }
 
 fn settings_row(label: &'static str, control: impl IntoElement, cx: &App) -> impl IntoElement {
@@ -791,10 +1402,68 @@ fn settings_row(label: &'static str, control: impl IntoElement, cx: &App) -> imp
         .gap_4()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().foreground)
                 .child(label),
         )
-        .child(control)
+        .child(div().flex_none().child(control))
+}
+
+fn validate_passphrase_change(old: &str, new: &str, confirm: &str) -> Result<(), TextKey> {
+    if old.is_empty() {
+        return Err(TextKey::SecurityPassphraseRequired);
+    }
+    if new.chars().count() < 8 {
+        return Err(TextKey::SecurityPassphraseTooShort);
+    }
+    if new != confirm {
+        return Err(TextKey::SecurityPassphraseMismatch);
+    }
+    Ok(())
+}
+
+fn truncate_release_notes(notes: &str, max_chars: usize) -> String {
+    let mut preview: String = notes.chars().take(max_chars).collect();
+    if notes.chars().count() > max_chars {
+        preview.push('…');
+    }
+    preview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_change_passphrase_inputs() {
+        assert_eq!(
+            validate_passphrase_change("", "newpass123", "newpass123"),
+            Err(TextKey::SecurityPassphraseRequired)
+        );
+        assert_eq!(
+            validate_passphrase_change("oldpass123", "short", "short"),
+            Err(TextKey::SecurityPassphraseTooShort)
+        );
+        assert_eq!(
+            validate_passphrase_change("oldpass123", "newpass123", "different123"),
+            Err(TextKey::SecurityPassphraseMismatch)
+        );
+        assert_eq!(
+            validate_passphrase_change("oldpass123", "newpass123", "newpass123"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn truncates_release_notes_with_unicode_ellipsis() {
+        assert_eq!(truncate_release_notes("Short note", 20), "Short note");
+        let long = "a".repeat(250);
+        let truncated = truncate_release_notes(&long, 240);
+        assert_eq!(truncated.chars().count(), 241);
+        assert!(truncated.ends_with('…'));
+        assert!(!truncated.contains("..."));
+    }
 }

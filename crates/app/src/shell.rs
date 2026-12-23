@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -13,8 +14,10 @@ use gpui_kit::{
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, ThemeMode,
+        WindowExt as _,
         alert::Alert,
         button::{Button, ButtonVariants as _},
+        dialog::DialogFooter,
         h_flex,
         resizable::{ResizableState, resizable_panel, v_resizable},
         status_bar::StatusBar,
@@ -25,8 +28,12 @@ use gpui_kit::{
     px,
 };
 use nusadisk_core::{
-    EngineCommand, EngineEvent, EngineHandle, EngineStatus, VfsSettings, db::VaultDb,
-    telegram::TelegramSessionState, vault::VaultState,
+    APP_VERSION, EngineCommand, EngineEvent, EngineHandle, EngineStatus, InstallMode, UpdateState,
+    VfsSettings,
+    db::{TransferStatus, VaultDb},
+    launch_verified_update,
+    telegram::TelegramSessionState,
+    vault::VaultState,
 };
 use nusadisk_explorer::ExplorerPanel;
 use nusadisk_settings::{OnboardingView, SettingsDialogView, UnlockView, open_settings_dialog};
@@ -37,12 +44,12 @@ use nusadisk_transfers::TransferPanel;
 use nusadisk_vfs::{
     MountConfig, MountState, VfsController, build_virtual_path_for_node, is_winfsp_installed,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::assets::{BRAND_MARK_DARK_PATH, BRAND_MARK_LIGHT_PATH};
 use crate::tray::{
     TrayAction, TrayController, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
-    open_path_in_windows, show_window_hwnd,
+    open_https_url_in_browser, open_path_in_windows, show_window_hwnd,
 };
 
 /// Root view aplikasi desktop NusaDisk (dibungkus otomatis oleh `Root` lewat
@@ -65,8 +72,11 @@ pub struct NusaDiskShell {
     last_snapshot_at: Option<i64>,
     backup_in_progress: bool,
     transfers_paused: bool,
+    active_transfer_count: usize,
+    update_state: UpdateState,
+    update_banner_dismissed: bool,
+    auto_update_triggered: bool,
     engine_status: Option<EngineStatus>,
-    ping_seq: u64,
     winfsp_available: bool,
     window_hwnd: Option<isize>,
     quitting_flag: Arc<AtomicBool>,
@@ -74,6 +84,7 @@ pub struct NusaDiskShell {
     tray: Option<TrayController>,
     _event_task: Task<()>,
     _tray_task: Option<Task<()>>,
+    _update_check_task: Option<Task<()>>,
 }
 
 impl NusaDiskShell {
@@ -136,12 +147,25 @@ impl NusaDiskShell {
                 }
             })
         };
+        let on_open_url = Rc::new(|url: String| {
+            open_https_url_in_browser(&url);
+        });
+        let on_install_ready_update = {
+            let shell_entity = cx.entity();
+            Rc::new(move |window: &mut Window, cx: &mut gpui_kit::App| {
+                shell_entity.update(cx, |shell, cx| {
+                    shell.prompt_or_install_ready_update(window, cx);
+                });
+            })
+        };
         let settings_view = cx.new(|cx| {
             SettingsDialogView::new(
                 vfs_settings.clone(),
                 send_for_settings,
                 on_clear_cache,
                 on_save_vfs,
+                on_open_url,
+                on_install_ready_update,
                 window,
                 cx,
             )
@@ -231,6 +255,19 @@ impl NusaDiskShell {
             }
         });
 
+        let update_check_task = {
+            let engine_ref = Arc::clone(&engine);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let _ = this.update(cx, |shell, _cx| {
+                    if !shell.auto_update_triggered && shell.vfs_settings.auto_check_updates {
+                        shell.auto_update_triggered = true;
+                        let _ = engine_ref.send(EngineCommand::CheckForUpdates { force: false });
+                    }
+                });
+            })
+        };
+
         Self {
             engine,
             vfs,
@@ -249,8 +286,11 @@ impl NusaDiskShell {
             last_snapshot_at: None,
             backup_in_progress: false,
             transfers_paused: false,
+            active_transfer_count: 0,
+            update_state: UpdateState::Idle,
+            update_banner_dismissed: false,
+            auto_update_triggered: false,
             engine_status: None,
-            ping_seq: 0,
             winfsp_available,
             window_hwnd,
             quitting_flag,
@@ -258,6 +298,7 @@ impl NusaDiskShell {
             tray,
             _event_task: event_task,
             _tray_task: tray_task,
+            _update_check_task: Some(update_check_task),
         }
     }
 
@@ -385,10 +426,7 @@ impl NusaDiskShell {
                 cx.notify();
             }
             EngineEvent::Pong { seq, uptime_ms } => {
-                info!(seq, uptime_ms, "Tokio <-> GPUI ping round-trip ok");
-                self.transfers.update(cx, |panel, cx| {
-                    panel.record_pong(seq, uptime_ms, cx);
-                });
+                debug!(seq, uptime_ms, "Tokio <-> GPUI ping round-trip ok");
             }
             EngineEvent::VaultStateChanged(state) => {
                 match &state {
@@ -498,6 +536,17 @@ impl NusaDiskShell {
                 });
             }
             EngineEvent::TransferQueueUpdated { jobs } => {
+                self.active_transfer_count = jobs
+                    .iter()
+                    .filter(|j| {
+                        matches!(
+                            j.status,
+                            TransferStatus::Queued
+                                | TransferStatus::Running
+                                | TransferStatus::WaitingFlood
+                        )
+                    })
+                    .count();
                 self.transfers.update(cx, |panel, cx| {
                     panel.on_queue_updated(jobs, cx);
                 });
@@ -550,18 +599,278 @@ impl NusaDiskShell {
                 });
                 cx.notify();
             }
+            EngineEvent::PassphraseChanged => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_passphrase_changed(cx);
+                });
+            }
+            EngineEvent::RecoveryKeyExported { recovery_key } => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_recovery_key_exported(recovery_key, cx);
+                });
+            }
+            EngineEvent::SecurityActionError { message } => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_security_error(message, cx);
+                });
+            }
+            EngineEvent::UpdateStateChanged(state) => {
+                if matches!(state, UpdateState::Available(_)) {
+                    self.update_banner_dismissed = false;
+                }
+                self.update_state = state.clone();
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_update_state(state, cx);
+                });
+                cx.notify();
+            }
             EngineEvent::ShutdownComplete => {
                 info!("engine shutdown event received by shell");
             }
         }
     }
 
-    fn send_ping(&mut self, cx: &mut Context<Self>) {
-        self.ping_seq += 1;
-        if let Err(err) = self.engine.send(EngineCommand::Ping { seq: self.ping_seq }) {
-            error!(?err, "failed to send ping to core engine");
+    fn execute_verified_update_install(
+        &mut self,
+        verified_path: PathBuf,
+        mode: InstallMode,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.engine.send(EngineCommand::PauseAllTransfers);
+        if let Ok(mut v) = self.vfs.lock() {
+            v.unmount();
         }
-        cx.notify();
+        self.explorer.update(cx, |panel, cx| {
+            panel.set_mounted_drive(None, cx);
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        match launch_verified_update(&verified_path, mode) {
+            Ok(()) => {
+                self.quitting_flag.store(true, Ordering::Release);
+                let _ = self.engine.send(EngineCommand::Shutdown);
+                cx.quit();
+            }
+            Err(err) => {
+                error!(?err, "failed to launch verified update");
+                let err_state = UpdateState::Error {
+                    message: err.to_string(),
+                };
+                self.update_state = err_state.clone();
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_update_state(err_state, cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn prompt_or_install_ready_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let UpdateState::ReadyToInstall {
+            version,
+            mode,
+            verified_path,
+        } = self.update_state.clone()
+        else {
+            return;
+        };
+
+        if self.active_transfer_count == 0 {
+            self.execute_verified_update_install(verified_path, mode, cx);
+            return;
+        }
+
+        let shell_entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let title = format!(
+                "{} (v{version})",
+                tr(cx, TextKey::UpdateConfirmInstallTitle)
+            );
+            let body = tr(cx, TextKey::UpdateActiveTransfersWarning);
+            let confirm = tr(cx, TextKey::UpdateConfirmInstallAction);
+            let cancel = tr(cx, TextKey::UpdateCancelAction);
+            let shell = shell_entity.clone();
+            let path = verified_path.clone();
+
+            dialog
+                .w(px(460.0))
+                .title(title)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(body),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("update-confirm-cancel")
+                                .ghost()
+                                .cursor_pointer()
+                                .label(cancel)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("update-confirm-proceed")
+                                .primary()
+                                .cursor_pointer()
+                                .label(confirm)
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let shell = shell.clone();
+                                    let path = path.clone();
+                                    shell.update(cx, |s, cx| {
+                                        s.execute_verified_update_install(path, mode, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if self.update_banner_dismissed {
+            return None;
+        }
+        match &self.update_state {
+            UpdateState::Available(release) => {
+                let rel_dl = release.clone();
+                let title = format!(
+                    "{}: {}",
+                    tr(cx, TextKey::UpdateAvailableTitle),
+                    release.tag_name
+                );
+                Some(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(LucideIcon::Download)
+                                        .small()
+                                        .text_color(cx.theme().primary),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("banner-update-install")
+                                        .xsmall()
+                                        .primary()
+                                        .cursor_pointer()
+                                        .label(tr(cx, TextKey::UpdateDownloadInstallAction))
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.engine.send(
+                                                EngineCommand::DownloadAndVerifyUpdate {
+                                                    release: rel_dl.clone(),
+                                                },
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("banner-update-details")
+                                        .xsmall()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .label(tr(cx, TextKey::UpdateBannerViewDetails))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let stats = this
+                                                .vfs
+                                                .lock()
+                                                .map(|v| v.cache_stats())
+                                                .unwrap_or_default();
+                                            this.settings_view.update(cx, |view, cx| {
+                                                view.clear_sensitive_state(cx);
+                                                view.select_about_tab(cx);
+                                                view.set_cache_stats(
+                                                    stats.used_bytes,
+                                                    stats.max_bytes,
+                                                    cx,
+                                                );
+                                                view.set_backup_status(
+                                                    this.last_snapshot_at,
+                                                    this.backup_in_progress,
+                                                    cx,
+                                                );
+                                                view.set_update_state(
+                                                    this.update_state.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                            open_settings_dialog(
+                                                this.settings_view.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("banner-update-dismiss")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label(tr(cx, TextKey::UpdateDismissAction))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_banner_dismissed = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdateState::ReadyToInstall { version, .. } => Some(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().success)
+                            .child(format!(
+                                "v{version} · {}",
+                                tr(cx, TextKey::UpdateReadyRestartAction)
+                            )),
+                    )
+                    .child(
+                        Button::new("banner-update-restart")
+                            .xsmall()
+                            .primary()
+                            .cursor_pointer()
+                            .label(tr(cx, TextKey::UpdateReadyRestartAction))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prompt_or_install_ready_update(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
     }
 
     fn lock_vault(&mut self, cx: &mut Context<Self>) {
@@ -753,14 +1062,6 @@ impl NusaDiskShell {
                         )
                     })
                     .child(
-                        Button::new("topbar-ping-engine")
-                            .small()
-                            .cursor_pointer()
-                            .icon(LucideIcon::RefreshCw)
-                            .label(tr(cx, TextKey::ActionTestEngine))
-                            .on_click(cx.listener(|this, _, _, cx| this.send_ping(cx))),
-                    )
-                    .child(
                         Button::new("topbar-toggle-locale")
                             .small()
                             .ghost()
@@ -801,12 +1102,14 @@ impl NusaDiskShell {
                                 let stats =
                                     this.vfs.lock().map(|v| v.cache_stats()).unwrap_or_default();
                                 this.settings_view.update(cx, |view, cx| {
+                                    view.clear_sensitive_state(cx);
                                     view.set_cache_stats(stats.used_bytes, stats.max_bytes, cx);
                                     view.set_backup_status(
                                         this.last_snapshot_at,
                                         this.backup_in_progress,
                                         cx,
                                     );
+                                    view.set_update_state(this.update_state.clone(), cx);
                                 });
                                 let _ = this.engine.send(EngineCommand::ListBotWorkers);
                                 open_settings_dialog(this.settings_view.clone(), window, cx);
@@ -1043,6 +1346,7 @@ impl NusaDiskShell {
             tr(cx, TextKey::StatusEngineStarting)
         };
 
+        let item_unit = tr(cx, TextKey::StatusItemUnit);
         let (channel_status, index_status) = match &self.vault_state {
             VaultState::Unlocked {
                 channel: Some(ch),
@@ -1067,9 +1371,15 @@ impl NusaDiskShell {
                 let index_text = if self.backup_in_progress {
                     tr(cx, TextKey::LoadingBackingUpIndex).to_owned()
                 } else if self.last_snapshot_at.is_some() {
-                    format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexSynced))
+                    format!(
+                        "{} ({node_count} {item_unit})",
+                        tr(cx, TextKey::StatusIndexSynced)
+                    )
                 } else {
-                    format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexReady))
+                    format!(
+                        "{} ({node_count} {item_unit})",
+                        tr(cx, TextKey::StatusIndexReady)
+                    )
                 };
                 (channel_text, index_text)
             }
@@ -1078,7 +1388,10 @@ impl NusaDiskShell {
                 node_count,
             } => (
                 tr(cx, TextKey::StatusChannelLocalOnly).to_owned(),
-                format!("{} ({node_count} item)", tr(cx, TextKey::StatusIndexReady)),
+                format!(
+                    "{} ({node_count} {item_unit})",
+                    tr(cx, TextKey::StatusIndexReady)
+                ),
             ),
             _ => {
                 let channel_text = match &self.telegram_session {
@@ -1094,6 +1407,13 @@ impl NusaDiskShell {
             }
         };
 
+        let version_text = match &self.update_state {
+            UpdateState::Available(_) => {
+                format!("v{APP_VERSION} · {}", tr(cx, TextKey::UpdateBadgeAvailable))
+            }
+            _ => format!("v{APP_VERSION}"),
+        };
+
         StatusBar::new()
             .left(channel_status)
             .left(format!(
@@ -1101,6 +1421,7 @@ impl NusaDiskShell {
                 tr(cx, TextKey::StatusBotPoolCount)
             ))
             .left(index_status)
+            .right(version_text)
             .right(engine_text)
     }
 }
@@ -1146,11 +1467,13 @@ impl Render for NusaDiskShell {
                 .into_any_element()
         };
 
+        let update_banner = self.render_update_banner(cx);
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_top_bar(cx))
+            .when_some(update_banner, |this, el| this.child(el))
             .child(v_flex().flex_1().min_h_0().w_full().child(content))
             .child(self.render_status_bar(cx))
     }

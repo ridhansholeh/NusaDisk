@@ -192,6 +192,23 @@ pub fn open_path_in_windows(path: &Path) {
 #[cfg(not(target_os = "windows"))]
 pub fn open_path_in_windows(_path: &Path) {}
 
+/// Membuka URL HTTPS di browser default Windows (divalidasi skema `https://`).
+#[cfg(target_os = "windows")]
+pub fn open_https_url_in_browser(url: &str) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !url.starts_with("https://") {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_https_url_in_browser(_url: &str) {}
+
 /// Menulis atau menghapus entri auto-start `NusaDisk` di `HKCU\...\Run`.
 #[cfg(target_os = "windows")]
 pub fn apply_launch_at_startup(enabled: bool) -> Result<(), String> {

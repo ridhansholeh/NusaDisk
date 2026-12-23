@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi rilis (tanpa awalan 'v', mis. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
+  WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
+  FFMPEG_LGPL_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip
+
+jobs:
+  release-windows:
+    name: Build, Bundle FFmpeg LGPL & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $version = "${{ github.event.inputs.version }}".TrimStart('v')
+          } else {
+            $version = "${{ github.ref_name }}".TrimStart('v')
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building NusaDisk v$version"
+
+      - name: Install WinFsp driver and SDK
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP "winfsp.msi"
+          Invoke-WebRequest -Uri $env:WINFSP_MSI_URL -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -NoNewWindow
+
+      - name: Ensure LLVM libclang is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) {
+            choco install llvm -y --no-progress
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        env:
+          NUSADISK_UPDATE_PUBKEY: ${{ vars.NUSADISK_UPDATE_PUBKEY }}
+        run: cargo build --release -p nusadisk
+
+      - name: Download & extract LGPL ffmpeg.exe sidecar
+        shell: pwsh
+        run: |
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl"
+          Invoke-WebRequest -Uri $env:FFMPEG_LGPL_URL -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe tidak ditemukan dalam arsip BtbN LGPL."
+          }
+          $licenseFile = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
+
+          $staging = Join-Path $env:GITHUB_WORKSPACE "dist\staging"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item "target\release\nusadisk.exe" -Destination $staging -Force
+          Copy-Item $ffmpegExe.FullName -Destination (Join-Path $staging "ffmpeg.exe") -Force
+          if ($licenseFile) {
+            Copy-Item $licenseFile.FullName -Destination (Join-Path $staging "FFMPEG-LICENSE.txt") -Force
+          }
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "README.md", "README.en.md" -Destination $staging -Force
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $zipOut = "dist\NusaDisk-v$ver-windows-x64-portable.zip"
+          if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
+          Compress-Archive -Path "dist\staging\*" -DestinationPath $zipOut -CompressionLevel Optimal
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $isccPath = $candidate
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          $ver = "${{ steps.ver.outputs.version }}"
+          & $isccPath "/DAppVersion=$ver" "/DSourceDir=..\dist\staging" "/DOutputDir=..\dist" "installer\nusadisk.iss"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $files = @(
+            "NusaDisk-v$ver-windows-x64-setup.exe",
+            "NusaDisk-v$ver-windows-x64-portable.zip"
+          )
+          $lines = foreach ($name in $files) {
+            $full = Join-Path "dist" $name
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines -join "`n" | Set-Content -Path "dist\SHA256SUMS.txt" -NoNewline -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Sign SHA256SUMS.txt with Minisign
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.NUSADISK_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.NUSADISK_SIGNING_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            if ("${{ github.event_name }}" -eq "push") {
+              throw "Secret NUSADISK_SIGNING_KEY belum dikonfigurasi! Jalankan scripts/generate-signing-key.ps1 lalu tambahkan ke GitHub Secrets sebelum push tag rilis."
+            }
+            Write-Warning "NUSADISK_SIGNING_KEY tidak diset; melewati penandatanganan pada dry-run workflow_dispatch."
+            exit 0
+          }
+
+          $minisignZip = Join-Path $env:RUNNER_TEMP "minisign.zip"
+          $minisignDir = Join-Path $env:RUNNER_TEMP "minisign"
+          Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip" -OutFile $minisignZip
+          Expand-Archive -Path $minisignZip -DestinationPath $minisignDir -Force
+          $minisignExe = (Get-ChildItem -Path $minisignDir -Recurse -Filter "minisign.exe" | Select-Object -First 1).FullName
+
+          $keyFile = Join-Path $env:RUNNER_TEMP "nusadisk-release.key"
+          [System.IO.File]::WriteAllText($keyFile, $env:SIGNING_KEY)
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:SIGNING_PASSWORD)) {
+              & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig"
+            } else {
+              $env:SIGNING_PASSWORD | & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig"
+            }
+          } finally {
+            if (Test-Path $keyFile) { Remove-Item -Force $keyFile }
+          }
+
+      - name: Upload release artifacts (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nusadisk-windows-release
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.minisig
+          if-no-files-found: warn
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: NusaDisk ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/NusaDisk-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+            dist/NusaDisk-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.minisig

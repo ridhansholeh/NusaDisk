@@ -1,0 +1,43 @@
+name: Laporan Bug / Bug Report
+description: Laporkan bug atau masalah teknis pada NusaDisk
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Peringatan keamanan**: Jangan pernah menempelkan `api_hash`, kode OTP, password 2FA, bot token, Master Passphrase, atau Recovery Key ke laporan ini!
+  - type: input
+    id: version
+    attributes:
+      label: Versi NusaDisk / Version
+      placeholder: v0.1.0 (Installer / Portable)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Versi Windows & WinFsp
+      placeholder: Windows 11 24H2, WinFsp 2.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Langkah Reproduksi / Steps to Reproduce
+      placeholder: |
+        1. Buka NusaDisk…
+        2. Klik…
+        3. Error muncul…
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Hasil yang Diharapkan / Expected Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log (tanpa rahasia) / Logs (redacted)
+      render: text

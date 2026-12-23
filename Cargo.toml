@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/nusadisk/nusadisk"
+repository = "https://github.com/ridhansholeh/NusaDisk"
 authors = ["NusaDisk Contributors"]
 
 [workspace.dependencies]
@@ -28,8 +28,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 argon2 = "0.6"
 base64 = "0.23"
+blake2 = "0.11"
 blake3 = "1.8"
 chacha20poly1305 = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
 grammers-client = "0.12"
 grammers-mtproto = "0.12"
 grammers-mtsender = "0.12"
@@ -40,10 +43,15 @@ md5 = "0.8"
 mime_guess = "2"
 qrcodegen = "1.8"
 rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
 rfd = "0.15"
 raw-window-handle = "0.6"
+ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled"] }
+semver = "1.0"
+sha2 = "0.11"
 tray-icon = "0.21"
+url = "2"
 uuid = { version = "1", features = ["v7"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 winfsp = "0.13"
@@ -63,3 +71,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

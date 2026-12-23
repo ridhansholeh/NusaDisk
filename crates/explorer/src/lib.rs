@@ -1043,3 +1043,26 @@ fn blake3_hex(bytes: &[u8; 32]) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_blake3_digest_as_lowercase_64_hex() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0xab;
+        bytes[31] = 0x0f;
+        let hex = blake3_hex(&bytes);
+        assert_eq!(hex.len(), 64);
+        assert!(hex.starts_with("ab"));
+        assert!(hex.ends_with("0f"));
+    }
+
+    #[test]
+    fn explorer_filters_have_unique_element_ids() {
+        let ids: std::collections::HashSet<&str> =
+            ExplorerFilter::ALL.iter().map(|f| f.element_id()).collect();
+        assert_eq!(ids.len(), ExplorerFilter::ALL.len());
+    }
+}

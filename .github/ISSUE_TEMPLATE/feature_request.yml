@@ -1,0 +1,21 @@
+name: Permintaan Fitur / Feature Request
+description: Usulkan peningkatan atau fitur baru untuk NusaDisk
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Masalah / Kebutuhan
+      description: Ceritakan masalah atau alur kerja yang ingin diperbaiki.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Usulan Solusi
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatif yang Pernah Dipertimbangkan

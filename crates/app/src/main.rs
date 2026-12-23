@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Entry point aplikasi desktop native **NusaDisk**.
 
 mod assets;
@@ -8,12 +9,10 @@ use gpui_kit::{
     AppContext as _, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions, component::ThemeMode,
     px, size,
 };
-use nusadisk_shared::{AppLocale, Locale, apply_nusadisk_theme};
+use nusadisk_shared::{AppLocale, Locale, TextKey, apply_nusadisk_theme, t};
 use tracing_subscriber::EnvFilter;
 
 use crate::shell::NusaDiskShell;
-
-const WINDOW_TITLE: &str = "NusaDisk — Virtual Disk Terenkripsi Berbasis Telegram";
 
 fn main() {
     tracing_subscriber::fmt()
@@ -22,10 +21,12 @@ fn main() {
         )
         .init();
 
+    let window_title = t(Locale::Id, TextKey::AppWindowTitle);
+
     gpui_kit::application()
         // NusaDiskAssets menyajikan logo brand Origami Vault sekaligus katalog Lucide lengkap.
         .with_assets(assets::NusaDiskAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_global(AppLocale(Locale::Id));
             apply_nusadisk_theme(ThemeMode::Dark, cx);
@@ -38,7 +39,7 @@ fn main() {
                     height: px(600.0),
                 }),
                 titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some(WINDOW_TITLE.into()),
+                    title: Some(window_title.into()),
                     ..Default::default()
                 }),
                 ..Default::default()

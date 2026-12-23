@@ -14,6 +14,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use image::ImageFormat;
 use thiserror::Error;
 use tracing::debug;
+use zeroize::Zeroizing;
 
 use crate::crypto::RootKey;
 use crate::db::{ThumbnailRecord, VaultDb};
@@ -119,11 +120,11 @@ pub fn generate_video_thumbnail_webp(
     Ok(Some((width, height, bytes)))
 }
 
-fn derive_thumbnail_key(root_key: &RootKey, node_id: &str) -> [u8; 32] {
+fn derive_thumbnail_key(root_key: &RootKey, node_id: &str) -> Zeroizing<[u8; 32]> {
     let mut hasher = blake3::Hasher::new_derive_key(THUMBNAIL_KEY_CONTEXT);
     hasher.update(root_key.as_bytes());
     hasher.update(node_id.as_bytes());
-    *hasher.finalize().as_bytes()
+    Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 /// Mengenkripsi bytes thumbnail WebP menggunakan XChaCha20-Poly1305 dengan
@@ -134,7 +135,7 @@ pub fn encrypt_thumbnail(
     webp_bytes: &[u8],
 ) -> Result<Vec<u8>, ThumbnailError> {
     let key = derive_thumbnail_key(root_key, node_id);
-    let cipher = XChaCha20Poly1305::new((&key).into());
+    let cipher = XChaCha20Poly1305::new((&*key).into());
     let mut nonce = [0u8; NONCE_LEN];
     rand::fill(&mut nonce);
     let ct = cipher
@@ -166,7 +167,7 @@ pub fn decrypt_thumbnail(
         .try_into()
         .map_err(|_| ThumbnailError::InvalidPayload)?;
     let key = derive_thumbnail_key(root_key, node_id);
-    let cipher = XChaCha20Poly1305::new((&key).into());
+    let cipher = XChaCha20Poly1305::new((&*key).into());
     cipher
         .decrypt(
             (&nonce_arr).into(),

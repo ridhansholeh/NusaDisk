@@ -15,6 +15,7 @@ pub mod storage;
 pub mod telegram;
 pub mod thumbnail;
 pub mod transfer;
+pub mod updater;
 pub mod vault;
 pub mod workers;
 
@@ -29,6 +30,7 @@ use async_channel::{Receiver, Sender, bounded, unbounded};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
+pub use zeroize::Zeroizing;
 
 use crate::crypto::{KdfParams, RootKey};
 use crate::db::{BotWorkerRecord, NodeRecord, TransferDirection, TransferStatus, VaultDb};
@@ -53,14 +55,19 @@ use crate::thumbnail::decrypt_thumbnail;
 use crate::transfer::{
     TransferControl, TransferJobView, expand_upload_paths, new_download_job, new_upload_job,
 };
+pub use crate::updater::{
+    APP_VERSION, AUTO_CHECK_COOLDOWN_SECS, InstallMode, UpdateReleaseInfo, UpdateState,
+    detect_install_mode, effective_signing_pubkey, launch_verified_update,
+};
 pub use crate::vault::{
     DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS,
     MIN_UPLOAD_CONNECTIONS, VfsSettings,
 };
 use crate::vault::{
-    VaultState, default_data_dir, initialize_new_vault, load_channel_info, load_telegram_api_id,
-    load_vfs_settings, load_wrapped_root_key, save_channel_info, save_telegram_api_id,
-    save_vfs_settings, unlock_vault_with_passphrase, unlock_vault_with_recovery_key,
+    VaultState, change_vault_passphrase, default_data_dir, export_vault_recovery_key,
+    initialize_new_vault, load_channel_info, load_telegram_api_id, load_vfs_settings,
+    load_wrapped_root_key, save_channel_info, save_telegram_api_id, save_vfs_settings,
+    unlock_vault_with_passphrase, unlock_vault_with_recovery_key,
 };
 pub use crate::workers::BotWorkerView;
 use crate::workers::{BotWorkerPool, MAX_BOT_WORKERS, decrypt_bot_token, encrypt_bot_token};
@@ -226,6 +233,19 @@ pub enum EngineCommand {
     PauseAllTransfers,
     /// Lanjutkan seluruh job transfer yang dijeda.
     ResumeAllTransfers,
+    /// Ganti Master Passphrase dengan me-rewrap `RootKey`.
+    ChangePassphrase {
+        old_passphrase: Zeroizing<String>,
+        new_passphrase: Zeroizing<String>,
+    },
+    /// Verifikasi Master Passphrase lalu tampilkan Recovery Key.
+    ExportRecoveryKey { passphrase: Zeroizing<String> },
+    /// Periksa rilis terbaru di GitHub (`force = true` mengabaikan cooldown & skip).
+    CheckForUpdates { force: bool },
+    /// Unduh dan verifikasi (Minisign Ed25519 + SHA-256) rilis yang dipilih.
+    DownloadAndVerifyUpdate { release: UpdateReleaseInfo },
+    /// Lewati notifikasi otomatis untuk versi tertentu.
+    SkipUpdateVersion { version: String },
     /// Hentikan loop engine secara rapi.
     Shutdown,
 }
@@ -388,6 +408,27 @@ impl fmt::Debug for EngineCommand {
             }
             Self::PauseAllTransfers => f.write_str("PauseAllTransfers"),
             Self::ResumeAllTransfers => f.write_str("ResumeAllTransfers"),
+            Self::ChangePassphrase { .. } => f
+                .debug_struct("ChangePassphrase")
+                .field("old_passphrase", &"[REDACTED]")
+                .field("new_passphrase", &"[REDACTED]")
+                .finish(),
+            Self::ExportRecoveryKey { .. } => f
+                .debug_struct("ExportRecoveryKey")
+                .field("passphrase", &"[REDACTED]")
+                .finish(),
+            Self::CheckForUpdates { force } => f
+                .debug_struct("CheckForUpdates")
+                .field("force", force)
+                .finish(),
+            Self::DownloadAndVerifyUpdate { release } => f
+                .debug_struct("DownloadAndVerifyUpdate")
+                .field("version", &release.version)
+                .finish(),
+            Self::SkipUpdateVersion { version } => f
+                .debug_struct("SkipUpdateVersion")
+                .field("version", version)
+                .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -480,6 +521,14 @@ pub enum EngineEvent {
     BotWorkersUpdated(Vec<BotWorkerView>),
     /// Pengaturan virtual drive & cache dimuat atau disimpan.
     VfsSettingsLoaded(VfsSettings),
+    /// Master Passphrase berhasil diperbarui.
+    PassphraseChanged,
+    /// Recovery Key berhasil diverifikasi & dibuka untuk ditampilkan.
+    RecoveryKeyExported { recovery_key: Zeroizing<String> },
+    /// Kesalahan pada operasi keamanan (ganti passphrase / ekspor Recovery Key).
+    SecurityActionError { message: String },
+    /// Pembaruan status checker/downloader auto-updater.
+    UpdateStateChanged(UpdateState),
     /// Menandakan loop engine telah berhenti dengan rapi.
     ShutdownComplete,
 }
@@ -578,6 +627,18 @@ impl fmt::Debug for EngineEvent {
                 .finish(),
             Self::VfsSettingsLoaded(settings) => {
                 f.debug_tuple("VfsSettingsLoaded").field(settings).finish()
+            }
+            Self::PassphraseChanged => f.write_str("PassphraseChanged"),
+            Self::RecoveryKeyExported { .. } => f
+                .debug_struct("RecoveryKeyExported")
+                .field("recovery_key", &"[REDACTED]")
+                .finish(),
+            Self::SecurityActionError { message } => f
+                .debug_struct("SecurityActionError")
+                .field("message", message)
+                .finish(),
+            Self::UpdateStateChanged(state) => {
+                f.debug_tuple("UpdateStateChanged").field(state).finish()
             }
             Self::ShutdownComplete => f.write_str("ShutdownComplete"),
         }
@@ -2708,6 +2769,206 @@ async fn run_engine_loop(
                 ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                     .await;
             }
+            EngineCommand::ChangePassphrase {
+                old_passphrase,
+                new_passphrase,
+            } => {
+                let db_path = ctx.db_path.clone();
+                let params = ctx.kdf_params;
+                let res = tokio::task::spawn_blocking(move || {
+                    let db = VaultDb::open_existing(&db_path)?;
+                    change_vault_passphrase(&db, &old_passphrase, &new_passphrase, params)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = emit(&event_tx, EngineEvent::PassphraseChanged).await;
+                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::SecurityActionError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::SecurityActionError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::ExportRecoveryKey { passphrase } => {
+                let db_path = ctx.db_path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let db = VaultDb::open_existing(&db_path)?;
+                    export_vault_recovery_key(&db, &passphrase)
+                })
+                .await;
+                match res {
+                    Ok(Ok(recovery_key)) => {
+                        let _ = emit(&event_tx, EngineEvent::RecoveryKeyExported { recovery_key })
+                            .await;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::SecurityActionError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::SecurityActionError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::CheckForUpdates { force } => {
+                let now = unix_now();
+                if !force
+                    && let Some(last) = ctx.vfs_settings.last_update_check_at
+                    && now.saturating_sub(last) < AUTO_CHECK_COOLDOWN_SECS
+                {
+                    continue;
+                }
+                let _ = emit(
+                    &event_tx,
+                    EngineEvent::UpdateStateChanged(UpdateState::Checking),
+                )
+                .await;
+                ctx.vfs_settings.last_update_check_at = Some(now);
+                if let Some(db) = ctx.db.as_ref() {
+                    let _ = save_vfs_settings(db, &ctx.vfs_settings);
+                }
+                let skipped = if force {
+                    None
+                } else {
+                    ctx.vfs_settings.skipped_update_version.clone()
+                };
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let mode = detect_install_mode();
+                    match crate::updater::check_latest_release(mode).await {
+                        Ok(Some(release)) => {
+                            if skipped.as_deref() == Some(release.version.as_str()) {
+                                let _ = tx
+                                    .send(EngineEvent::UpdateStateChanged(UpdateState::UpToDate {
+                                        checked_at: now,
+                                    }))
+                                    .await;
+                            } else {
+                                let _ = tx
+                                    .send(EngineEvent::UpdateStateChanged(UpdateState::Available(
+                                        release,
+                                    )))
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = tx
+                                .send(EngineEvent::UpdateStateChanged(UpdateState::UpToDate {
+                                    checked_at: now,
+                                }))
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(EngineEvent::UpdateStateChanged(UpdateState::Error {
+                                    message: err.to_string(),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+            }
+            EngineCommand::DownloadAndVerifyUpdate { release } => {
+                let version = release.version.clone();
+                let mode = release.install_mode;
+                let tx = event_tx.clone();
+                let _ = emit(
+                    &event_tx,
+                    EngineEvent::UpdateStateChanged(UpdateState::Downloading {
+                        version: version.clone(),
+                        bytes_done: 0,
+                        bytes_total: release.asset_size,
+                    }),
+                )
+                .await;
+                tokio::spawn(async move {
+                    let pubkey = effective_signing_pubkey();
+                    let progress_tx = tx.clone();
+                    let progress_ver = version.clone();
+                    let result = crate::updater::download_and_verify_update(
+                        &release,
+                        pubkey,
+                        move |done, total| {
+                            let _ = progress_tx.try_send(EngineEvent::UpdateStateChanged(
+                                UpdateState::Downloading {
+                                    version: progress_ver.clone(),
+                                    bytes_done: done,
+                                    bytes_total: total,
+                                },
+                            ));
+                        },
+                    )
+                    .await;
+                    match result {
+                        Ok(verified_path) => {
+                            let _ = tx
+                                .send(EngineEvent::UpdateStateChanged(UpdateState::Verifying {
+                                    version: version.clone(),
+                                }))
+                                .await;
+                            let _ = tx
+                                .send(EngineEvent::UpdateStateChanged(
+                                    UpdateState::ReadyToInstall {
+                                        version,
+                                        mode,
+                                        verified_path,
+                                    },
+                                ))
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(EngineEvent::UpdateStateChanged(UpdateState::Error {
+                                    message: err.to_string(),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+            }
+            EngineCommand::SkipUpdateVersion { version } => {
+                ctx.vfs_settings.skipped_update_version = Some(version);
+                if let Some(db) = ctx.db.as_ref() {
+                    let _ = save_vfs_settings(db, &ctx.vfs_settings);
+                }
+                let _ = emit(
+                    &event_tx,
+                    EngineEvent::VfsSettingsLoaded(ctx.vfs_settings.clone()),
+                )
+                .await;
+                let _ = emit(
+                    &event_tx,
+                    EngineEvent::UpdateStateChanged(UpdateState::Idle),
+                )
+                .await;
+            }
             EngineCommand::Shutdown => {
                 info!("nusadisk-core Tokio engine shutting down");
                 ctx.cancel_transfer_worker();
@@ -3659,6 +3920,22 @@ mod tests {
             channel: None,
         };
         assert!(!format!("{init_cmd:?}").contains("super-secret-passphrase"));
+        let change_pw_cmd = EngineCommand::ChangePassphrase {
+            old_passphrase: Zeroizing::new("old-secret-pw".to_owned()),
+            new_passphrase: Zeroizing::new("new-secret-pw".to_owned()),
+        };
+        let change_pw_dbg = format!("{change_pw_cmd:?}");
+        assert!(!change_pw_dbg.contains("old-secret-pw"));
+        assert!(!change_pw_dbg.contains("new-secret-pw"));
+        assert!(change_pw_dbg.contains("[REDACTED]"));
+        let export_rk_cmd = EngineCommand::ExportRecoveryKey {
+            passphrase: Zeroizing::new("export-secret-pw".to_owned()),
+        };
+        assert!(!format!("{export_rk_cmd:?}").contains("export-secret-pw"));
+        let exported_ev = EngineEvent::RecoveryKeyExported {
+            recovery_key: Zeroizing::new("SECRET-RECOVERY-KEY".to_owned()),
+        };
+        assert!(!format!("{exported_ev:?}").contains("SECRET-RECOVERY-KEY"));
         engine.send(init_cmd).unwrap();
 
         let recovery_key = recv_matching(&events, |ev| match ev {

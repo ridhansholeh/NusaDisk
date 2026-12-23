@@ -77,7 +77,6 @@ pub enum TextKey {
     ActionUploadFiles,
     ActionUploadFolder,
     ActionSettings,
-    ActionTestEngine,
     ActionSwitchLanguage,
     ActionToggleTheme,
     ActionClose,
@@ -91,7 +90,6 @@ pub enum TextKey {
     ExplorerPhaseNote,
     TransferQueueTitle,
     TransferQueueEmpty,
-    TransferPingWaiting,
     StatusChannelDisconnected,
     StatusBotPoolCount,
     StatusIndexPending,
@@ -252,6 +250,10 @@ pub enum TextKey {
     SettingsTabDrive,
     SettingsTabBots,
     SettingsTabSecurity,
+    SettingsTabAbout,
+    SettingsGroupAppearance,
+    SettingsGroupSystem,
+    SettingsGroupAboutInfo,
     SettingsDriveLetterLabel,
     SettingsVolumeLabel,
     SettingsCacheLimitLabel,
@@ -283,6 +285,46 @@ pub enum TextKey {
     SettingsDisabled,
     SettingsUploadConnectionsLabel,
     SettingsUploadConnectionsHint,
+    AppWindowTitle,
+    StatusItemUnit,
+    SecurityChangePassphraseTitle,
+    SecurityOldPassphraseLabel,
+    SecurityNewPassphraseLabel,
+    SecurityConfirmPassphraseLabel,
+    SecurityChangePassphraseAction,
+    SecurityPassphraseChanged,
+    SecurityPassphraseTooShort,
+    SecurityPassphraseMismatch,
+    SecurityPassphraseRequired,
+    SecurityExportRecoveryTitle,
+    SecurityExportRecoveryHint,
+    SecurityExportRecoveryPassphraseLabel,
+    SecurityRevealRecoveryAction,
+    SecurityHideRecoveryAction,
+    SecurityRecoveryKeyWarning,
+    UpdateSectionTitle,
+    UpdateCurrentVersionLabel,
+    UpdateInstallModeLabel,
+    UpdateAutoCheckLabel,
+    UpdateCheckNowAction,
+    UpdateCheckingStatus,
+    UpdateUpToDateStatus,
+    UpdateAvailableTitle,
+    UpdateBadgeAvailable,
+    UpdateDownloadInstallAction,
+    UpdateDownloadingStatus,
+    UpdateVerifyingStatus,
+    UpdateReadyRestartAction,
+    UpdateSkipVersionAction,
+    UpdateOpenReleaseAction,
+    UpdateActiveTransfersWarning,
+    UpdateConfirmInstallTitle,
+    UpdateConfirmInstallAction,
+    UpdateCancelAction,
+    UpdateBannerViewDetails,
+    UpdateDismissAction,
+    UpdateErrorPrefix,
+    UpdateNoReleaseNotes,
 }
 
 impl TextKey {
@@ -304,7 +346,6 @@ impl TextKey {
         Self::ActionUploadFiles,
         Self::ActionUploadFolder,
         Self::ActionSettings,
-        Self::ActionTestEngine,
         Self::ActionSwitchLanguage,
         Self::ActionToggleTheme,
         Self::ActionClose,
@@ -318,7 +359,6 @@ impl TextKey {
         Self::ExplorerPhaseNote,
         Self::TransferQueueTitle,
         Self::TransferQueueEmpty,
-        Self::TransferPingWaiting,
         Self::StatusChannelDisconnected,
         Self::StatusBotPoolCount,
         Self::StatusIndexPending,
@@ -479,6 +519,10 @@ impl TextKey {
         Self::SettingsTabDrive,
         Self::SettingsTabBots,
         Self::SettingsTabSecurity,
+        Self::SettingsTabAbout,
+        Self::SettingsGroupAppearance,
+        Self::SettingsGroupSystem,
+        Self::SettingsGroupAboutInfo,
         Self::SettingsDriveLetterLabel,
         Self::SettingsVolumeLabel,
         Self::SettingsCacheLimitLabel,
@@ -510,6 +554,46 @@ impl TextKey {
         Self::SettingsDisabled,
         Self::SettingsUploadConnectionsLabel,
         Self::SettingsUploadConnectionsHint,
+        Self::AppWindowTitle,
+        Self::StatusItemUnit,
+        Self::SecurityChangePassphraseTitle,
+        Self::SecurityOldPassphraseLabel,
+        Self::SecurityNewPassphraseLabel,
+        Self::SecurityConfirmPassphraseLabel,
+        Self::SecurityChangePassphraseAction,
+        Self::SecurityPassphraseChanged,
+        Self::SecurityPassphraseTooShort,
+        Self::SecurityPassphraseMismatch,
+        Self::SecurityPassphraseRequired,
+        Self::SecurityExportRecoveryTitle,
+        Self::SecurityExportRecoveryHint,
+        Self::SecurityExportRecoveryPassphraseLabel,
+        Self::SecurityRevealRecoveryAction,
+        Self::SecurityHideRecoveryAction,
+        Self::SecurityRecoveryKeyWarning,
+        Self::UpdateSectionTitle,
+        Self::UpdateCurrentVersionLabel,
+        Self::UpdateInstallModeLabel,
+        Self::UpdateAutoCheckLabel,
+        Self::UpdateCheckNowAction,
+        Self::UpdateCheckingStatus,
+        Self::UpdateUpToDateStatus,
+        Self::UpdateAvailableTitle,
+        Self::UpdateBadgeAvailable,
+        Self::UpdateDownloadInstallAction,
+        Self::UpdateDownloadingStatus,
+        Self::UpdateVerifyingStatus,
+        Self::UpdateReadyRestartAction,
+        Self::UpdateSkipVersionAction,
+        Self::UpdateOpenReleaseAction,
+        Self::UpdateActiveTransfersWarning,
+        Self::UpdateConfirmInstallTitle,
+        Self::UpdateConfirmInstallAction,
+        Self::UpdateCancelAction,
+        Self::UpdateBannerViewDetails,
+        Self::UpdateDismissAction,
+        Self::UpdateErrorPrefix,
+        Self::UpdateNoReleaseNotes,
     ];
 }
 
@@ -545,7 +629,6 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::ActionUploadFiles => "Unggah File",
         TextKey::ActionUploadFolder => "Unggah Folder",
         TextKey::ActionSettings => "Pengaturan",
-        TextKey::ActionTestEngine => "Uji Engine",
         TextKey::ActionSwitchLanguage => "Ganti Bahasa",
         TextKey::ActionToggleTheme => "Ubah Tema",
         TextKey::ActionClose => "Tutup",
@@ -565,9 +648,6 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::ExplorerPhaseNote => "Mode fondasi Fase 0",
         TextKey::TransferQueueTitle => "Antrean Transfer",
         TextKey::TransferQueueEmpty => "Belum ada unggahan atau unduhan yang berjalan.",
-        TextKey::TransferPingWaiting => {
-            "Tekan “Uji Engine” untuk memverifikasi bridge Tokio ↔ GPUI."
-        }
         TextKey::StatusChannelDisconnected => "Channel: Belum terhubung",
         TextKey::StatusBotPoolCount => "Bot Pool",
         TextKey::StatusIndexPending => "Indeks: Menunggu onboarding",
@@ -584,7 +664,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsDriverLabel => "Status Driver WinFsp",
         TextKey::SettingsLicenseLabel => "Lisensi Open-Source",
         TextKey::SettingsRepoNote => {
-            "Build Fase 3 · WinFsp Readonly, LRU Cache, Bot Pool & System Tray"
+            "NusaDisk v0.1.0 · Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater"
         }
         TextKey::SettingsWarningNote => {
             "Gunakan akun Telegram sekunder dan terapkan prinsip backup 3-2-1."
@@ -770,6 +850,10 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsTabDrive => "Drive & Cache",
         TextKey::SettingsTabBots => "Bot Pool",
         TextKey::SettingsTabSecurity => "Keamanan",
+        TextKey::SettingsTabAbout => "Tentang",
+        TextKey::SettingsGroupAppearance => "Tampilan",
+        TextKey::SettingsGroupSystem => "Sistem & Koneksi",
+        TextKey::SettingsGroupAboutInfo => "Informasi & Lisensi",
         TextKey::SettingsDriveLetterLabel => "Huruf Drive",
         TextKey::SettingsVolumeLabel => "Label Volume",
         TextKey::SettingsCacheLimitLabel => "Batas Cache LRU Terenkripsi",
@@ -805,6 +889,54 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsUploadConnectionsHint => {
             "Jumlah koneksi MTProto paralel untuk unggahan (default 4; lebih tinggi lebih cepat tetapi lebih berisiko FLOOD_WAIT)."
         }
+        TextKey::AppWindowTitle => "NusaDisk — Virtual Disk Terenkripsi Berbasis Telegram",
+        TextKey::StatusItemUnit => "item",
+        TextKey::SecurityChangePassphraseTitle => "Ganti Master Passphrase",
+        TextKey::SecurityOldPassphraseLabel => "Passphrase saat ini",
+        TextKey::SecurityNewPassphraseLabel => "Passphrase baru (min. 8 karakter)",
+        TextKey::SecurityConfirmPassphraseLabel => "Konfirmasi passphrase baru",
+        TextKey::SecurityChangePassphraseAction => "Perbarui Passphrase",
+        TextKey::SecurityPassphraseChanged => {
+            "Master Passphrase berhasil diperbarui tanpa mengenkripsi ulang arsip."
+        }
+        TextKey::SecurityPassphraseTooShort => "Passphrase baru minimal 8 karakter.",
+        TextKey::SecurityPassphraseMismatch => "Konfirmasi passphrase baru tidak cocok.",
+        TextKey::SecurityPassphraseRequired => "Masukkan passphrase saat ini terlebih dahulu.",
+        TextKey::SecurityExportRecoveryTitle => "Lihat / Ekspor Recovery Key",
+        TextKey::SecurityExportRecoveryHint => {
+            "Verifikasi Master Passphrase untuk menampilkan Recovery Key Anda. Jangan bagikan kunci ini kepada siapa pun."
+        }
+        TextKey::SecurityExportRecoveryPassphraseLabel => "Master Passphrase saat ini",
+        TextKey::SecurityRevealRecoveryAction => "Tampilkan Recovery Key",
+        TextKey::SecurityHideRecoveryAction => "Sembunyikan",
+        TextKey::SecurityRecoveryKeyWarning => {
+            "Recovery Key otomatis disembunyikan saat Anda berpindah tab atau menutup pengaturan."
+        }
+        TextKey::UpdateSectionTitle => "Tentang & Pembaruan",
+        TextKey::UpdateCurrentVersionLabel => "Versi Terpasang",
+        TextKey::UpdateInstallModeLabel => "Mode Distribusi",
+        TextKey::UpdateAutoCheckLabel => "Periksa pembaruan otomatis saat dibuka",
+        TextKey::UpdateCheckNowAction => "Periksa Pembaruan",
+        TextKey::UpdateCheckingStatus => "Memeriksa pembaruan…",
+        TextKey::UpdateUpToDateStatus => "Anda sudah menggunakan versi terbaru.",
+        TextKey::UpdateAvailableTitle => "Pembaruan tersedia",
+        TextKey::UpdateBadgeAvailable => "Update tersedia",
+        TextKey::UpdateDownloadInstallAction => "Unduh & Pasang",
+        TextKey::UpdateDownloadingStatus => "Mengunduh pembaruan…",
+        TextKey::UpdateVerifyingStatus => "Memverifikasi tanda tangan Ed25519 & SHA-256…",
+        TextKey::UpdateReadyRestartAction => "Pasang & Mulai Ulang",
+        TextKey::UpdateSkipVersionAction => "Lewati Versi Ini",
+        TextKey::UpdateOpenReleaseAction => "Catatan Rilis",
+        TextKey::UpdateActiveTransfersWarning => {
+            "Ada transfer yang sedang berjalan. Transfer akan dijeda dengan aman dan drive virtual akan dilepas sebelum aplikasi dimulai ulang untuk memasang pembaruan."
+        }
+        TextKey::UpdateConfirmInstallTitle => "Pasang pembaruan sekarang?",
+        TextKey::UpdateConfirmInstallAction => "Jeda & Pasang",
+        TextKey::UpdateCancelAction => "Batal",
+        TextKey::UpdateBannerViewDetails => "Detail",
+        TextKey::UpdateDismissAction => "Tutup",
+        TextKey::UpdateErrorPrefix => "Gagal memeriksa/memasang pembaruan",
+        TextKey::UpdateNoReleaseNotes => "Tidak ada catatan rilis tambahan.",
     }
 }
 
@@ -827,7 +959,6 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::ActionUploadFiles => "Upload Files",
         TextKey::ActionUploadFolder => "Upload Folder",
         TextKey::ActionSettings => "Settings",
-        TextKey::ActionTestEngine => "Ping Engine",
         TextKey::ActionSwitchLanguage => "Switch Language",
         TextKey::ActionToggleTheme => "Toggle Theme",
         TextKey::ActionClose => "Close",
@@ -847,7 +978,6 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::ExplorerPhaseNote => "Phase 0 foundation mode",
         TextKey::TransferQueueTitle => "Transfer Queue",
         TextKey::TransferQueueEmpty => "No active uploads or downloads.",
-        TextKey::TransferPingWaiting => "Click “Ping Engine” to verify the Tokio ↔ GPUI bridge.",
         TextKey::StatusChannelDisconnected => "Channel: Disconnected",
         TextKey::StatusBotPoolCount => "Bot Pool",
         TextKey::StatusIndexPending => "Index: Awaiting onboarding",
@@ -864,7 +994,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsDriverLabel => "WinFsp Driver Status",
         TextKey::SettingsLicenseLabel => "Open-Source License",
         TextKey::SettingsRepoNote => {
-            "Phase 3 Build · WinFsp Readonly, LRU Cache, Bot Pool & System Tray"
+            "NusaDisk v0.1.0 · NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater"
         }
         TextKey::SettingsWarningNote => {
             "Use a secondary Telegram account and follow the 3-2-1 backup rule."
@@ -1050,6 +1180,10 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsTabDrive => "Drive & Cache",
         TextKey::SettingsTabBots => "Bot Pool",
         TextKey::SettingsTabSecurity => "Security",
+        TextKey::SettingsTabAbout => "About",
+        TextKey::SettingsGroupAppearance => "Appearance",
+        TextKey::SettingsGroupSystem => "System & Connections",
+        TextKey::SettingsGroupAboutInfo => "Information & License",
         TextKey::SettingsDriveLetterLabel => "Drive Letter",
         TextKey::SettingsVolumeLabel => "Volume Label",
         TextKey::SettingsCacheLimitLabel => "Encrypted LRU Cache Limit",
@@ -1085,6 +1219,54 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsUploadConnectionsHint => {
             "Parallel MTProto connections for uploads (default 4; higher is faster but increases FLOOD_WAIT risk)."
         }
+        TextKey::AppWindowTitle => "NusaDisk — Encrypted Virtual Disk Backed by Telegram",
+        TextKey::StatusItemUnit => "items",
+        TextKey::SecurityChangePassphraseTitle => "Change Master Passphrase",
+        TextKey::SecurityOldPassphraseLabel => "Current passphrase",
+        TextKey::SecurityNewPassphraseLabel => "New passphrase (min. 8 characters)",
+        TextKey::SecurityConfirmPassphraseLabel => "Confirm new passphrase",
+        TextKey::SecurityChangePassphraseAction => "Update Passphrase",
+        TextKey::SecurityPassphraseChanged => {
+            "Master Passphrase updated without re-encrypting your archive."
+        }
+        TextKey::SecurityPassphraseTooShort => "New passphrase must be at least 8 characters.",
+        TextKey::SecurityPassphraseMismatch => "New passphrase confirmation does not match.",
+        TextKey::SecurityPassphraseRequired => "Enter your current passphrase first.",
+        TextKey::SecurityExportRecoveryTitle => "View / Export Recovery Key",
+        TextKey::SecurityExportRecoveryHint => {
+            "Verify your Master Passphrase to reveal your Recovery Key. Never share this key with anyone."
+        }
+        TextKey::SecurityExportRecoveryPassphraseLabel => "Current Master Passphrase",
+        TextKey::SecurityRevealRecoveryAction => "Reveal Recovery Key",
+        TextKey::SecurityHideRecoveryAction => "Hide",
+        TextKey::SecurityRecoveryKeyWarning => {
+            "The Recovery Key is automatically hidden when you switch tabs or close settings."
+        }
+        TextKey::UpdateSectionTitle => "About & Updates",
+        TextKey::UpdateCurrentVersionLabel => "Installed Version",
+        TextKey::UpdateInstallModeLabel => "Distribution Mode",
+        TextKey::UpdateAutoCheckLabel => "Check for updates automatically on launch",
+        TextKey::UpdateCheckNowAction => "Check for Updates",
+        TextKey::UpdateCheckingStatus => "Checking for updates…",
+        TextKey::UpdateUpToDateStatus => "You are on the latest version.",
+        TextKey::UpdateAvailableTitle => "Update available",
+        TextKey::UpdateBadgeAvailable => "Update available",
+        TextKey::UpdateDownloadInstallAction => "Download & Install",
+        TextKey::UpdateDownloadingStatus => "Downloading update…",
+        TextKey::UpdateVerifyingStatus => "Verifying Ed25519 signature & SHA-256…",
+        TextKey::UpdateReadyRestartAction => "Install & Restart",
+        TextKey::UpdateSkipVersionAction => "Skip This Version",
+        TextKey::UpdateOpenReleaseAction => "Release Notes",
+        TextKey::UpdateActiveTransfersWarning => {
+            "Transfers are currently active. They will be paused safely and the virtual drive will be unmounted before restarting to install the update."
+        }
+        TextKey::UpdateConfirmInstallTitle => "Install update now?",
+        TextKey::UpdateConfirmInstallAction => "Pause & Install",
+        TextKey::UpdateCancelAction => "Cancel",
+        TextKey::UpdateBannerViewDetails => "Details",
+        TextKey::UpdateDismissAction => "Dismiss",
+        TextKey::UpdateErrorPrefix => "Update check/install failed",
+        TextKey::UpdateNoReleaseNotes => "No additional release notes.",
     }
 }
 
@@ -1108,6 +1290,10 @@ mod tests {
                 "use Unicode ellipsis '…' instead of '...' in EN for {key:?}"
             );
         }
+        assert!(t(Locale::Id, TextKey::SettingsRepoNote).contains("v0.1.0"));
+        assert!(t(Locale::En, TextKey::SettingsRepoNote).contains("v0.1.0"));
+        assert!(!t(Locale::Id, TextKey::SettingsRepoNote).contains("Fase"));
+        assert!(!t(Locale::En, TextKey::SettingsRepoNote).contains("Phase"));
     }
 
     #[test]

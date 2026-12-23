@@ -7,5 +7,6 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+chrono.workspace = true
 gpui-kit.workspace = true
 serde.workspace = true

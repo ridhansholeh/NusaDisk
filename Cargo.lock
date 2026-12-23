@@ -5267,8 +5267,10 @@ dependencies = [
  "argon2",
  "async-channel",
  "base64 0.23.1",
+ "blake2",
  "blake3",
  "chacha20poly1305",
+ "futures-util",
  "grammers-client",
  "grammers-mtproto",
  "grammers-mtsender",
@@ -5278,12 +5280,17 @@ dependencies = [
  "md5",
  "mime_guess",
  "rand 0.9.5",
+ "reqwest",
+ "ring",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
  "zeroize",
@@ -5316,6 +5323,7 @@ dependencies = [
 name = "nusadisk-shared"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui-kit",
  "serde",
 ]

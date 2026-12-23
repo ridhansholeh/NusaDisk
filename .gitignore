@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build & release artifacts
 /target
+/dist
 
 # Local vault databases & Telegram sessions (never commit!)
 *.db
@@ -7,7 +8,10 @@
 *.db-shm
 *.session
 
-# Environment files & local secrets
+# Signing keys & local secrets (never commit!)
+*.key
+nusadisk-release.key
+nusadisk-release.pub
 .env
 .env.*
 
