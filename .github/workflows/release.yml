@@ -177,6 +177,7 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.NUSADISK_SIGNING_KEY }}
           SIGNING_PASSWORD: ${{ secrets.NUSADISK_SIGNING_PASSWORD }}
+          UPDATE_PUBKEY: ${{ vars.NUSADISK_UPDATE_PUBKEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
             if ("${{ github.event_name }}" -eq "push") {
@@ -194,18 +195,52 @@ jobs:
             throw "SHA-256 minisign-0.12-win64.zip tidak cocok: $minisignHash"
           }
           Expand-Archive -Path $minisignZip -DestinationPath $minisignDir -Force
-          $minisignExe = (Get-ChildItem -Path $minisignDir -Recurse -Filter "minisign.exe" | Select-Object -First 1).FullName
+          $minisignExeItem = Get-ChildItem -Path $minisignDir -Recurse -Filter "minisign.exe" |
+            Where-Object { $_.FullName -match 'x86_64' } |
+            Select-Object -First 1
+          if (-not $minisignExeItem) {
+            throw "Binary minisign.exe x86_64 tidak ditemukan dalam arsip minisign-0.12-win64.zip."
+          }
+          $minisignExe = $minisignExeItem.FullName
+          Write-Host "Using Minisign binary: $minisignExe"
 
           $keyFile = Join-Path $env:RUNNER_TEMP "nusadisk-release.key"
           [System.IO.File]::WriteAllText($keyFile, $env:SIGNING_KEY)
           try {
             if ([string]::IsNullOrWhiteSpace($env:SIGNING_PASSWORD)) {
               & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig"
+              $signExit = $LASTEXITCODE
             } else {
-              $env:SIGNING_PASSWORD | & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig"
+              $psi = [System.Diagnostics.ProcessStartInfo]::new($minisignExe)
+              $psi.ArgumentList.Add("-S")
+              $psi.ArgumentList.Add("-s")
+              $psi.ArgumentList.Add($keyFile)
+              $psi.ArgumentList.Add("-m")
+              $psi.ArgumentList.Add("dist\SHA256SUMS.txt")
+              $psi.ArgumentList.Add("-x")
+              $psi.ArgumentList.Add("dist\SHA256SUMS.txt.minisig")
+              $psi.WorkingDirectory = (Get-Location).Path
+              $psi.RedirectStandardInput = $true
+              $psi.UseShellExecute = $false
+              $proc = [System.Diagnostics.Process]::Start($psi)
+              $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+              $writer = [System.IO.StreamWriter]::new($proc.StandardInput.BaseStream, $utf8NoBom)
+              $writer.NewLine = "`n"
+              $writer.WriteLine($env:SIGNING_PASSWORD)
+              $writer.Flush()
+              $writer.Dispose()
+              $proc.WaitForExit()
+              $signExit = $proc.ExitCode
             }
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\SHA256SUMS.txt.minisig")) {
-              throw "Penandatanganan Minisign gagal (exit code $LASTEXITCODE)."
+            if ($signExit -ne 0 -or -not (Test-Path "dist\SHA256SUMS.txt.minisig")) {
+              throw "Penandatanganan Minisign gagal (exit code $signExit)."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:UPDATE_PUBKEY)) {
+              & $minisignExe -V -m "dist\SHA256SUMS.txt" -x "dist\SHA256SUMS.txt.minisig" -P $env:UPDATE_PUBKEY
+              if ($LASTEXITCODE -ne 0) {
+                throw "Verifikasi mandiri tanda tangan Minisign terhadap NUSADISK_UPDATE_PUBKEY gagal (exit code $LASTEXITCODE)."
+              }
+              Write-Host "Minisign signature self-verified against NUSADISK_UPDATE_PUBKEY."
             }
           } finally {
             if (Test-Path $keyFile) { Remove-Item -Force $keyFile }
