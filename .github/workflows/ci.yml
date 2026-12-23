@@ -19,6 +19,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   LIBCLANG_PATH: C:\Program Files\LLVM\bin
   WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
 
@@ -30,6 +31,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Exclude Cargo and workspace from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
 
       - name: Install WinFsp driver and SDK
         shell: pwsh
@@ -60,7 +66,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: cargo clippy --config 'profile.dev.package."*".opt-level=0' --workspace --all-targets --no-deps -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        shell: bash
+        run: cargo test --config 'profile.dev.package."*".opt-level=0' --workspace
