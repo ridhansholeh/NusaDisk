@@ -341,6 +341,10 @@ pub enum TextKey {
     ViewerRotate,
     ViewerPrev,
     ViewerNext,
+    ViewerPrevPage,
+    ViewerNextPage,
+    ViewerPage,
+    ViewerPdfLocked,
     ViewerNotUtf8,
     ViewerUnsupportedHint,
     ViewerTooLargeHint,
@@ -683,6 +687,10 @@ impl TextKey {
         Self::ViewerRotate,
         Self::ViewerPrev,
         Self::ViewerNext,
+        Self::ViewerPrevPage,
+        Self::ViewerNextPage,
+        Self::ViewerPage,
+        Self::ViewerPdfLocked,
         Self::ViewerNotUtf8,
         Self::ViewerUnsupportedHint,
         Self::ViewerTooLargeHint,
@@ -1101,6 +1109,12 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::ViewerRotate => "Putar 90°",
         TextKey::ViewerPrev => "Gambar Sebelumnya",
         TextKey::ViewerNext => "Gambar Berikutnya",
+        TextKey::ViewerPrevPage => "Halaman Sebelumnya",
+        TextKey::ViewerNextPage => "Halaman Berikutnya",
+        TextKey::ViewerPage => "Nomor Halaman",
+        TextKey::ViewerPdfLocked => {
+            "PDF ini dilindungi kata sandi dan belum bisa ditampilkan di dalam NusaDisk."
+        }
         TextKey::ViewerNotUtf8 => {
             "File ini bukan teks UTF-8 sepenuhnya; sebagian karakter mungkin tampil keliru."
         }
@@ -1526,6 +1540,12 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::ViewerRotate => "Rotate 90°",
         TextKey::ViewerPrev => "Previous Image",
         TextKey::ViewerNext => "Next Image",
+        TextKey::ViewerPrevPage => "Previous Page",
+        TextKey::ViewerNextPage => "Next Page",
+        TextKey::ViewerPage => "Page Number",
+        TextKey::ViewerPdfLocked => {
+            "This PDF is password-protected and cannot be shown inside NusaDisk yet."
+        }
         TextKey::ViewerNotUtf8 => {
             "This file is not entirely UTF-8 text; some characters may look wrong."
         }
