@@ -20,6 +20,7 @@ use gpui_kit::{
         dialog::DialogFooter,
         h_flex,
         resizable::{ResizableState, resizable_panel, v_resizable},
+        scroll::ScrollableElement as _,
         status_bar::StatusBar,
         v_flex,
     },
@@ -29,7 +30,7 @@ use gpui_kit::{
 };
 use nusadisk_core::{
     APP_VERSION, EngineCommand, EngineEvent, EngineHandle, EngineStatus, InstallMode, UpdateState,
-    VfsSettings,
+    VaultStats, VfsSettings,
     db::{TransferStatus, VaultDb},
     launch_verified_update,
     telegram::TelegramSessionState,
@@ -526,15 +527,12 @@ impl NusaDiskShell {
                 breadcrumbs,
                 nodes,
                 trashed_items,
-                total_active_nodes,
+                vault_stats,
                 trash_count,
             } => {
                 self.trash_count = trash_count;
-                if let VaultState::Unlocked { channel, .. } = &self.vault_state {
-                    self.vault_state = VaultState::Unlocked {
-                        channel: channel.clone(),
-                        node_count: total_active_nodes,
-                    };
+                if let VaultState::Unlocked { stats, .. } = &mut self.vault_state {
+                    *stats = vault_stats;
                 }
                 self.explorer.update(cx, |panel, cx| {
                     panel.on_explorer_snapshot(parent_id, breadcrumbs, nodes, trashed_items, cx);
@@ -1157,6 +1155,73 @@ impl NusaDiskShell {
             )
     }
 
+    /// Kartu ringkasan vault di sidebar (hanya saat vault terbuka).
+    fn render_vault_summary(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let VaultState::Unlocked { stats, .. } = &self.vault_state else {
+            return None;
+        };
+        let row = |label: &'static str, value: String| {
+            h_flex()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(div().text_color(cx.theme().muted_foreground).child(label))
+                .child(div().text_color(cx.theme().foreground).child(value))
+        };
+        let count_and_size =
+            |count: usize, bytes: u64| format!("{count} · {}", format_bytes(bytes));
+
+        Some(
+            v_flex()
+                .gap_1()
+                .p_3()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(tr(cx, TextKey::VaultSummaryTitle)),
+                )
+                .child(row(
+                    tr(cx, TextKey::VaultStatActiveFiles),
+                    count_and_size(stats.active_file_count, stats.active_logical_bytes),
+                ))
+                .child(row(
+                    tr(cx, TextKey::VaultStatFolders),
+                    stats.active_folder_count.to_string(),
+                ))
+                .child(row(
+                    tr(cx, TextKey::VaultStatTelegramStored),
+                    format_bytes(stats.telegram_stored_bytes),
+                ))
+                .when(stats.dedup_saved_bytes > 0, |this| {
+                    this.child(div().pl_2().text_xs().text_color(cx.theme().success).child(
+                        format!(
+                            "{} {} (dedup)",
+                            tr(cx, TextKey::VaultStatDedupSaved),
+                            format_bytes(stats.dedup_saved_bytes)
+                        ),
+                    ))
+                })
+                .when(stats.trash_file_count > 0, |this| {
+                    this.child(row(
+                        tr(cx, TextKey::VaultStatTrash),
+                        count_and_size(stats.trash_file_count, stats.trash_logical_bytes),
+                    ))
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(cx, TextKey::VaultStatCloudNote)),
+                ),
+        )
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_filter = self.explorer.read(cx).filter();
         let nav_title = tr(cx, TextKey::NavSectionTitle);
@@ -1243,26 +1308,34 @@ impl NusaDiskShell {
             .w(px(236.0))
             .flex_shrink_0()
             .h_full()
-            .justify_between()
+            .gap_3()
             .p_3()
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .bg(cx.theme().sidebar)
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(nav_title),
-                    )
-                    .child(nav_list),
+                // Bagian ini yang di-scroll saat jendela pendek, agar kartu
+                // Virtual Drive di bawahnya selalu terlihat.
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .size_full()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(nav_title),
+                        )
+                        .child(nav_list)
+                        .children(self.render_vault_summary(cx))
+                        .overflow_y_scrollbar(),
+                ),
             )
             .child(
                 v_flex()
+                    .flex_shrink_0()
                     .gap_2()
                     .p_3()
                     .rounded(cx.theme().radius_lg)
@@ -1394,11 +1467,21 @@ impl NusaDiskShell {
             tr(cx, TextKey::StatusEngineStarting)
         };
 
-        let item_unit = tr(cx, TextKey::StatusItemUnit);
+        let index_summary = |prefix: TextKey, stats: &VaultStats| {
+            format!(
+                "{} ({} {} · {} {} · {})",
+                tr(cx, prefix),
+                stats.active_file_count,
+                tr(cx, TextKey::StatusFileUnit),
+                stats.active_folder_count,
+                tr(cx, TextKey::StatusFolderUnit),
+                format_bytes(stats.active_logical_bytes)
+            )
+        };
         let (channel_status, index_status) = match &self.vault_state {
             VaultState::Unlocked {
                 channel: Some(ch),
-                node_count,
+                stats,
             } => {
                 let channel_text = match &self.telegram_session {
                     TelegramSessionState::Connecting => {
@@ -1419,27 +1502,18 @@ impl NusaDiskShell {
                 let index_text = if self.backup_in_progress {
                     tr(cx, TextKey::LoadingBackingUpIndex).to_owned()
                 } else if self.last_snapshot_at.is_some() {
-                    format!(
-                        "{} ({node_count} {item_unit})",
-                        tr(cx, TextKey::StatusIndexSynced)
-                    )
+                    index_summary(TextKey::StatusIndexSynced, stats)
                 } else {
-                    format!(
-                        "{} ({node_count} {item_unit})",
-                        tr(cx, TextKey::StatusIndexReady)
-                    )
+                    index_summary(TextKey::StatusIndexReady, stats)
                 };
                 (channel_text, index_text)
             }
             VaultState::Unlocked {
                 channel: None,
-                node_count,
+                stats,
             } => (
                 tr(cx, TextKey::StatusChannelLocalOnly).to_owned(),
-                format!(
-                    "{} ({node_count} {item_unit})",
-                    tr(cx, TextKey::StatusIndexReady)
-                ),
+                index_summary(TextKey::StatusIndexReady, stats),
             ),
             _ => {
                 let channel_text = match &self.telegram_session {

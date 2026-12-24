@@ -7,8 +7,10 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ### Ditambahkan
 - **Menu Sampah & Hapus Permanen (Telegram GC)**: Menambahkan menu **Sampah** di sidebar (dengan counter jumlah item), opsi *Pulihkan* (beserta resolusi bentrok nama & fallback ke root Vault), *Hapus Permanen* (baik dari Sampah maupun checkbox opsi sekunder di dialog hapus Explorer), *Kosongkan Sampah*, antrean persisten `pending_telegram_deletes` untuk penghapusan pesan Telegram saat kembali online, serta eviction cache lokal VFS untuk blob orphan.
 - **Estimasi Waktu (ETA) & Countdown `FLOOD_WAIT` di Antrean Transfer**: Menambahkan kolom estimasi sisa waktu per item aktif (`~3m 12d` / `~1j 25m`), total ETA antrean di header panel Transfer Queue, serta hitung mundur *live* per detik untuk job berstatus `FLOOD_WAIT`.
+- **Statistik Vault**: Menambahkan kartu **Ringkasan Vault** di sidebar (file & folder aktif, ukuran tersimpan di Telegram, penghematan deduplikasi, dan isi Sampah) serta ringkasan jumlah dan ukuran item yang sedang tampil di Explorer.
 
 ### Diubah
+- **Status Bar**: Mengganti `(N item)` dengan jumlah file, jumlah folder, dan total ukuran vault.
 
 ### Diperbaiki
 - **Soft-Delete Folder Rekursif**: Memperbaiki `soft_delete_node` agar menandai seluruh subtree aktif secara konsisten tanpa menimpa timestamp anak yang lebih dulu ada di Sampah.
