@@ -10,6 +10,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Statistik Vault**: Menambahkan kartu **Ringkasan Vault** di sidebar (file & folder aktif, ukuran tersimpan di Telegram, penghematan deduplikasi, dan isi Sampah) serta ringkasan jumlah dan ukuran item yang sedang tampil di Explorer.
 - **Drop Zone Upload**: File dan folder bisa ditarik dari Windows Explorer langsung ke NusaDisk, termasuk tepat ke baris/kartu folder atau breadcrumb. Drop ditolak saat Telegram offline, di menu Sampah, dan untuk file dari drive virtual NusaDisk sendiri.
 - **Pindah File & Folder**: File dan folder di vault bisa dipindahkan dengan menariknya ke folder atau breadcrumb, atau lewat tombol **Pindahkan ke…** yang membuka daftar folder dengan pencarian. Pemindahan tidak mengunggah ulang apa pun ke Telegram. Nama yang bentrok otomatis diberi akhiran seperti `foto (2).jpg`, dan folder tidak bisa dipindahkan ke dalam subfoldernya sendiri.
+- **Pilih Banyak Item**: Beberapa file dan folder bisa dipilih sekaligus di Tabel maupun Galeri dengan kotak centang, **Ctrl+Klik**, **Shift+Klik**, atau **Ctrl+A**, lalu dipindahkan bersama dengan menariknya atau lewat **Pindahkan ke…**. **Esc** membatalkan pilihan. Judul kolom Tabel kini tetap terlihat saat daftar digulir.
 
 ### Diubah
 - **Status Bar**: Mengganti `(N item)` dengan jumlah file, jumlah folder, dan total ukuran vault.

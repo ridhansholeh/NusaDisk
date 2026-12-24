@@ -7,14 +7,15 @@
 
 mod move_picker;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString,
+    AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
     assets::IconName as LucideIcon,
     component::{
@@ -73,6 +74,11 @@ pub struct ExplorerPanel {
     current_parent_id: Option<String>,
     breadcrumbs: Vec<NodeRecord>,
     nodes: Vec<NodeRecord>,
+    /// Item terpilih; selalu bagian dari `nodes`.
+    selected_ids: HashSet<String>,
+    /// Item yang terakhir dipilih tanpa Shift: ujung tetap untuk Shift+Klik.
+    selection_anchor_id: Option<String>,
+    focus_handle: FocusHandle,
     trashed_items: Vec<TrashedNodeRecord>,
     thumbnails: HashMap<String, Arc<Image>>,
     search_input: Entity<InputState>,
@@ -98,6 +104,7 @@ impl ExplorerPanel {
                 let next = input.read(cx).value().to_string();
                 if next != this.search_query {
                     this.search_query = next;
+                    this.clear_selection(cx);
                     this.refresh(cx);
                 }
             }
@@ -109,6 +116,9 @@ impl ExplorerPanel {
             current_parent_id: None,
             breadcrumbs: Vec::new(),
             nodes: Vec::new(),
+            selected_ids: HashSet::new(),
+            selection_anchor_id: None,
+            focus_handle: cx.focus_handle(),
             trashed_items: Vec::new(),
             thumbnails: HashMap::new(),
             search_input,
@@ -144,6 +154,7 @@ impl ExplorerPanel {
         if self.filter != filter {
             self.filter = filter;
             self.move_notice = None;
+            self.clear_selection(cx);
             if filter == ExplorerFilter::Photos {
                 self.view_mode = ViewMode::Gallery;
             } else if filter == ExplorerFilter::Trash {
@@ -218,6 +229,8 @@ impl ExplorerPanel {
         }
 
         self.nodes = nodes;
+        // Item yang sudah tidak tampil tidak boleh ikut dipindahkan diam-diam.
+        self.selected_ids = self.selected_nodes().into_iter().map(|n| n.id).collect();
         self.trashed_items = trashed_items;
         cx.notify();
     }
@@ -236,7 +249,7 @@ impl ExplorerPanel {
 
     pub fn on_nodes_moved(&mut self, renamed: Vec<String>, cx: &mut Context<Self>) {
         self.move_notice = (!renamed.is_empty()).then_some(MoveNotice::Renamed(renamed));
-        cx.notify();
+        self.clear_selection(cx);
     }
 
     pub fn on_move_failed(
@@ -273,8 +286,89 @@ impl ExplorerPanel {
         });
     }
 
+    /// Item terpilih menurut urutan tampilan.
+    fn selected_nodes(&self) -> Vec<NodeRecord> {
+        self.nodes
+            .iter()
+            .filter(|n| self.selected_ids.contains(&n.id))
+            .cloned()
+            .collect()
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_ids = self.nodes.iter().map(|n| n.id.clone()).collect();
+        cx.notify();
+    }
+
+    /// Memilih rentang dari jangkar bila Shift ditekan (Ctrl+Shift menambahkannya
+    /// ke pilihan yang ada); selain itu membalik pilihan satu item.
+    fn select_node(&mut self, id: &str, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if modifiers.shift {
+            if !modifiers.secondary(cx) {
+                self.selected_ids.clear();
+            }
+            let range = nodes_between(&self.nodes, self.selection_anchor_id.as_deref(), id);
+            self.selected_ids.extend(range.iter().map(|n| n.id.clone()));
+            self.selection_anchor_id
+                .get_or_insert_with(|| id.to_owned());
+        } else {
+            if !self.selected_ids.remove(id) {
+                self.selected_ids.insert(id.to_owned());
+            }
+            self.selection_anchor_id = Some(id.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Klik pada baris atau kartu: memilih bila Ctrl/Shift ditekan, selain itu membuka.
+    fn click_node(
+        &mut self,
+        node: &NodeRecord,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if modifiers.shift || modifiers.secondary(cx) {
+            self.select_node(&node.id, modifiers, cx);
+        } else if node.kind == NodeKind::Folder {
+            self.navigate_to(Some(node.id.clone()), cx);
+        } else {
+            self.open_details_dialog(node.clone(), window, cx);
+        }
+    }
+
+    /// Checkbox tidak mengambil fokus saat diklik; tanpa ini Ctrl+A tetap menuju
+    /// kolom pencarian yang terakhir dipakai.
+    fn take_focus(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Ctrl+A dan Esc selama fokus berada di panel; dialog dan kolom pencarian
+    /// menangani tombolnya sendiri lebih dulu.
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.key == "escape" && !self.selected_ids.is_empty() {
+            self.clear_selection(cx);
+        } else if key.key == "a"
+            && key.modifiers == Modifiers::secondary_key(cx)
+            && self.filter != ExplorerFilter::Trash
+        {
+            self.select_all(cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
     fn navigate_to(&mut self, parent_id: Option<String>, cx: &mut Context<Self>) {
         self.move_notice = None;
+        self.clear_selection(cx);
         self.current_parent_id = parent_id;
         self.filter = ExplorerFilter::All;
         self.refresh(cx);
@@ -989,28 +1083,120 @@ impl ExplorerPanel {
         )
     }
 
-    fn render_table_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let col_name = tr(cx, TextKey::ExplorerColName);
-        let col_size = tr(cx, TextKey::ExplorerColSize);
-        let col_type = tr(cx, TextKey::ExplorerColType);
-        let col_actions = tr(cx, TextKey::ExplorerColActions);
-
-        let mut list = v_flex().w_full().min_h_0().child(
-            h_flex()
-                .w_full()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+    /// Baris tetap di atas daftar: aksi massal selama ada item terpilih, selain
+    /// itu judul kolom Tabel. Tingginya sama agar baris Tabel tidak bergeser.
+    fn render_list_header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let count = self.selected_ids.len();
+        if count == 0 && self.view_mode == ViewMode::Gallery {
+            return None;
+        }
+        let all = count > 0 && count == self.nodes.len();
+        let select_all_label = tr(cx, TextKey::ActionSelectAll);
+        let header = h_flex()
+            .w_full()
+            .h(px(36.0))
+            .flex_none()
+            .px_4()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(
+                div().w(px(28.0)).flex_none().child(
+                    Checkbox::new("pick-all")
+                        .debug_selector(|| "pick-all".to_owned())
+                        .small()
+                        .cursor_pointer()
+                        .checked(all)
+                        .indeterminate(count > 0 && !all)
+                        .tooltip(select_all_label)
+                        .accessibility_label(select_all_label)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::take_focus))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if *checked {
+                                this.select_all(cx);
+                            } else {
+                                this.clear_selection(cx);
+                            }
+                        })),
+                ),
+            );
+        Some(if count == 0 {
+            header
                 .text_color(cx.theme().muted_foreground)
-                .child(div().flex_1().min_w_0().child(col_name))
-                .child(div().w(px(110.0)).child(col_size))
-                .child(div().w(px(100.0)).child(col_type))
-                .child(div().w(px(148.0)).child(col_actions)),
-        );
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(tr(cx, TextKey::ExplorerColName)),
+                )
+                .child(div().w(px(110.0)).child(tr(cx, TextKey::ExplorerColSize)))
+                .child(div().w(px(100.0)).child(tr(cx, TextKey::ExplorerColType)))
+                .child(
+                    div()
+                        .w(px(178.0))
+                        .child(tr(cx, TextKey::ExplorerColActions)),
+                )
+        } else {
+            header
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{count} {}",
+                    tr(cx, TextKey::ExplorerSelectedCount)
+                )))
+                .child(
+                    Button::new("bulk-move")
+                        .debug_selector(|| "bulk-move".to_owned())
+                        .xsmall()
+                        .primary()
+                        .cursor_pointer()
+                        .icon(LucideIcon::FolderInput)
+                        .label(tr(cx, TextKey::ActionMoveTo))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_move_dialog(this.selected_nodes(), window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("bulk-clear")
+                        .xsmall()
+                        .ghost()
+                        .cursor_pointer()
+                        .icon(LucideIcon::X)
+                        .label(tr(cx, TextKey::ActionClearSelection))
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
+                )
+        })
+    }
+
+    /// Kotak centang satu item. Shift+Klik di sini juga memilih rentang.
+    fn render_node_checkbox(&self, node: &NodeRecord, cx: &mut Context<Self>) -> Checkbox {
+        let id = node.id.clone();
+        Checkbox::new(SharedString::from(format!("pick-{}", node.id)))
+            .debug_selector(|| format!("pick-{}", node.id))
+            .small()
+            .cursor_pointer()
+            .checked(self.selected_ids.contains(&node.id))
+            .accessibility_label(node.name.clone())
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::take_focus))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_node(&id, window.modifiers(), cx);
+            }))
+    }
+
+    /// Yang ikut terbawa saat `node` ditarik: seluruh pilihan bila `node` terpilih.
+    fn dragged_with(&self, node: &NodeRecord, selected: &Rc<[NodeRecord]>) -> DraggedNodes {
+        DraggedNodes(if self.selected_ids.contains(&node.id) {
+            selected.clone()
+        } else {
+            Rc::new([node.clone()])
+        })
+    }
+
+    fn render_table_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected: Rc<[NodeRecord]> = self.selected_nodes().into();
+        let mut list = v_flex().w_full().min_h_0();
 
         for node in &self.nodes {
             let is_folder = node.kind == NodeKind::Folder;
@@ -1045,6 +1231,9 @@ impl ExplorerPanel {
                     .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .when(self.selected_ids.contains(&node.id), |row| {
+                        row.bg(cx.theme().primary.opacity(0.1))
+                    })
                     .hover(|s| s.bg(cx.theme().accent))
                     .map(|row| {
                         if is_folder {
@@ -1059,20 +1248,22 @@ impl ExplorerPanel {
                         }
                     })
                     .child(
+                        div()
+                            .w(px(28.0))
+                            .flex_none()
+                            .child(self.render_node_checkbox(node, cx)),
+                    )
+                    .child(
                         h_flex()
                             .id(SharedString::from(format!("node-main-{}", node.id)))
                             .debug_selector(|| format!("drag-{}", node.id))
-                            .on_drag(DraggedNodes(vec![node.clone()]), new_drag_preview)
+                            .on_drag(self.dragged_with(node, &selected), new_drag_preview)
                             .flex_1()
                             .min_w_0()
                             .items_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if is_folder {
-                                    this.navigate_to(Some(node_main.id.clone()), cx);
-                                } else {
-                                    this.open_details_dialog(node_main.clone(), window, cx);
-                                }
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.click_node(&node_main, event.modifiers(), window, cx);
                             }))
                             .child(
                                 h_flex()
@@ -1209,10 +1400,12 @@ impl ExplorerPanel {
     }
 
     fn render_gallery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected: Rc<[NodeRecord]> = self.selected_nodes().into();
         let mut grid = h_flex().w_full().p_4().gap_3().flex_wrap().items_start();
         for node in &self.nodes {
             let is_folder = node.kind == NodeKind::Folder;
             let card_id = SharedString::from(format!("gal-{}", node.id));
+            let is_selected = self.selected_ids.contains(&node.id);
             let node_open = node.clone();
             let node_mv = node.clone();
             let node_rn = node.clone();
@@ -1257,7 +1450,9 @@ impl ExplorerPanel {
 
             grid = grid.child(
                 v_flex()
-                    .id(card_id)
+                    .id(card_id.clone())
+                    .group(card_id.clone())
+                    .relative()
                     .w(px(164.0))
                     .gap_2()
                     .p_2()
@@ -1265,6 +1460,10 @@ impl ExplorerPanel {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
+                    .when(is_selected, |card| {
+                        card.border_color(cx.theme().primary)
+                            .bg(cx.theme().primary.opacity(0.1))
+                    })
                     .hover(|s| s.border_color(cx.theme().primary))
                     .map(|card| {
                         if is_folder {
@@ -1282,16 +1481,12 @@ impl ExplorerPanel {
                         v_flex()
                             .id(SharedString::from(format!("gal-open-{}", node.id)))
                             .debug_selector(|| format!("drag-{}", node.id))
-                            .on_drag(DraggedNodes(vec![node.clone()]), new_drag_preview)
+                            .on_drag(self.dragged_with(node, &selected), new_drag_preview)
                             .w_full()
                             .gap_2()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if is_folder {
-                                    this.navigate_to(Some(node_open.id.clone()), cx);
-                                } else {
-                                    this.open_details_dialog(node_open.clone(), window, cx);
-                                }
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.click_node(&node_open, event.modifiers(), window, cx);
                             }))
                             .child(preview)
                             .child(
@@ -1301,6 +1496,23 @@ impl ExplorerPanel {
                                     .text_color(cx.theme().foreground)
                                     .truncate()
                                     .child(node.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(12.0))
+                            .left(px(12.0))
+                            .when(self.selected_ids.is_empty(), |corner| {
+                                corner.invisible().group_hover(card_id, |s| s.visible())
+                            })
+                            // Kartu di bawahnya tidak boleh ikut terklik atau tertarik.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                self.render_node_checkbox(node, cx)
+                                    .p_1()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().popover),
                             ),
                     )
                     .child(
@@ -1700,14 +1912,24 @@ impl Render for ExplorerPanel {
                         ),
                 )
                 .into_any_element()
-        } else if self.view_mode == ViewMode::Gallery {
-            self.render_gallery_view(cx).into_any_element()
         } else {
-            self.render_table_view(cx).into_any_element()
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .children(self.render_list_header(cx))
+                .child(if self.view_mode == ViewMode::Gallery {
+                    self.render_gallery_view(cx).into_any_element()
+                } else {
+                    self.render_table_view(cx).into_any_element()
+                })
+                .into_any_element()
         };
 
         v_flex()
             .debug_selector(|| "explorer-panel".to_owned())
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .flex_1()
             .min_w_0()
@@ -1893,8 +2115,8 @@ fn new_drag_preview(
     _: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> Entity<DragPreview> {
-    let node = dragged.0[0].clone();
-    cx.new(|_| DragPreview { node, cursor })
+    let nodes = dragged.0.clone();
+    cx.new(|_| DragPreview { nodes, cursor })
 }
 
 fn detail_row(label: &str, value: String, cx: &gpui_kit::App) -> impl IntoElement {
@@ -1943,6 +2165,21 @@ fn filter_dropped_paths(paths: &[PathBuf], mounted_drive: Option<char>) -> Filte
         valid_paths: other.into_iter().filter(|p| p.exists()).collect(),
         rejected_self_drive_count: own.len(),
     }
+}
+
+/// Item dari `anchor` sampai `clicked` menurut urutan tampilan, ke arah mana pun.
+/// Tanpa jangkar yang masih tampil, hanya `clicked`.
+fn nodes_between<'a>(
+    nodes: &'a [NodeRecord],
+    anchor: Option<&str>,
+    clicked: &str,
+) -> &'a [NodeRecord] {
+    let position = |id: &str| nodes.iter().position(|n| n.id == id);
+    let Some(clicked) = position(clicked) else {
+        return &[];
+    };
+    let anchor = anchor.and_then(position).unwrap_or(clicked);
+    &nodes[anchor.min(clicked)..=anchor.max(clicked)]
 }
 
 /// Menghitung `(folder, file, total byte file)` dari node yang sedang tampil.
@@ -2043,6 +2280,14 @@ mod tests {
         }
     }
 
+    /// Item di dalam folder aktif milik `test_panel`.
+    fn child_node(id: &str, kind: NodeKind) -> NodeRecord {
+        NodeRecord {
+            parent_id: Some("aktif".to_owned()),
+            ..test_node(id, kind)
+        }
+    }
+
     type SentCommands = Rc<std::cell::RefCell<Vec<EngineCommand>>>;
 
     /// Panel online dalam window headless: folder aktif berisi `sub` dan `berkas`.
@@ -2064,18 +2309,14 @@ mod tests {
             gpui_kit::component::Root::new(view, window, cx)
         });
         let panel = panel.unwrap();
-        let in_active = |id, kind| NodeRecord {
-            parent_id: Some("aktif".to_owned()),
-            ..test_node(id, kind)
-        };
         panel.update(cx, |p, cx| {
             p.set_telegram_connected(true, cx);
             p.on_explorer_snapshot(
                 Some("aktif".to_owned()),
                 vec![test_node("aktif", NodeKind::Folder)],
                 vec![
-                    in_active("sub", NodeKind::Folder),
-                    in_active("berkas", NodeKind::File),
+                    child_node("sub", NodeKind::Folder),
+                    child_node("berkas", NodeKind::File),
                 ],
                 Vec::new(),
                 cx,
@@ -2086,35 +2327,44 @@ mod tests {
         (panel, sent, cx)
     }
 
+    /// Menarik `from` ke `to`, lalu mengembalikan setiap `MoveNodes` yang terkirim.
+    fn drag(
+        cx: &mut gpui_kit::VisualTestContext,
+        sent: &SentCommands,
+        from: &'static str,
+        to: &'static str,
+    ) -> Vec<(String, Option<String>)> {
+        use gpui_kit::point;
+
+        let start = cx.debug_bounds(from).expect(from).center();
+        let end = cx.debug_bounds(to).expect(to).center();
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(start, None, none);
+        cx.simulate_mouse_down(start, left, none);
+        cx.simulate_mouse_move(start + point(px(8.0), px(0.0)), left, none);
+        cx.simulate_mouse_move(end, left, none);
+        cx.simulate_mouse_up(end, left, none);
+        // Drag bukan klik: tidak membuka folder maupun dialog detail.
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        sent.borrow_mut().drain(..).map(expect_move).collect()
+    }
+
+    fn expect_move(cmd: EngineCommand) -> (String, Option<String>) {
+        match cmd {
+            EngineCommand::MoveNodes {
+                node_ids,
+                target_parent_id,
+            } => (node_ids.join(","), target_parent_id),
+            other => panic!("perintah tak terduga: {other:?}"),
+        }
+    }
+
     #[gpui_kit::test]
     fn dragging_an_item_moves_it_once_into_the_folder_under_the_cursor(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use gpui_kit::{Modifiers, MouseButton, point};
-
         let (panel, sent, cx) = test_panel(cx);
-        let drag = |cx: &mut gpui_kit::VisualTestContext, from: &'static str, to: &'static str| {
-            let start = cx.debug_bounds(from).expect(from).center();
-            let end = cx.debug_bounds(to).expect(to).center();
-            let (left, none) = (MouseButton::Left, Modifiers::default());
-            cx.simulate_mouse_move(start, None, none);
-            cx.simulate_mouse_down(start, left, none);
-            cx.simulate_mouse_move(start + point(px(8.0), px(0.0)), left, none);
-            cx.simulate_mouse_move(end, left, none);
-            cx.simulate_mouse_up(end, left, none);
-            // Drag bukan klik: tidak membuka folder maupun dialog detail.
-            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
-            sent.borrow_mut()
-                .drain(..)
-                .map(|cmd| match cmd {
-                    EngineCommand::MoveNodes {
-                        node_ids,
-                        target_parent_id,
-                    } => (node_ids.join(","), target_parent_id),
-                    other => panic!("perintah tak terduga: {other:?}"),
-                })
-                .collect::<Vec<_>>()
-        };
+        let drag = |cx: &mut gpui_kit::VisualTestContext, from, to| drag(cx, &sent, from, to);
         let moved = |id: &str, to: Option<&str>| vec![(id.to_owned(), to.map(str::to_owned))];
 
         for mode in [ViewMode::Table, ViewMode::Gallery] {
@@ -2137,8 +2387,183 @@ mod tests {
 
         // Klik biasa tetap berfungsi.
         let berkas = cx.debug_bounds("drag-berkas").unwrap().center();
-        cx.simulate_click(berkas, Modifiers::default());
+        cx.simulate_click(berkas, Default::default());
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[test]
+    fn range_selection_follows_the_visible_order_in_both_directions() {
+        let nodes = ["a", "b", "c", "d"].map(|id| test_node(id, NodeKind::File));
+        let range = |anchor, clicked| {
+            nodes_between(&nodes, anchor, clicked)
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(range(Some("b"), "d"), "bcd");
+        assert_eq!(range(Some("c"), "a"), "abc");
+        assert_eq!(range(Some("b"), "b"), "b");
+        // Tanpa jangkar, atau jangkarnya sudah tidak tampil.
+        assert_eq!(range(None, "c"), "c");
+        assert_eq!(range(Some("hilang"), "c"), "c");
+        assert_eq!(range(Some("a"), "hilang"), "");
+    }
+
+    fn focus_search(panel: &Entity<ExplorerPanel>, window: &mut Window, cx: &mut gpui_kit::App) {
+        let search = panel.read(cx).search_input.clone();
+        search.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn several_items_can_be_selected_and_moved_together(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        let (panel, sent, cx) = test_panel(cx);
+        let show = |cx: &mut VisualTestContext, ids: &[&str]| {
+            let nodes = ids
+                .iter()
+                .map(|&id| match id {
+                    "sub" => child_node(id, NodeKind::Folder),
+                    _ => child_node(id, NodeKind::File),
+                })
+                .collect();
+            panel.update(cx, |p, cx| {
+                let crumbs = vec![test_node("aktif", NodeKind::Folder)];
+                p.on_explorer_snapshot(Some("aktif".to_owned()), crumbs, nodes, Vec::new(), cx);
+            });
+            cx.run_until_parked();
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str, modifiers| {
+            let position = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_mouse_move(position, None, modifiers);
+            cx.simulate_click(position, modifiers);
+            cx.run_until_parked();
+            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        };
+        let hover = |cx: &mut VisualTestContext, selector: &'static str| {
+            let position = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let selected = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |p, _| {
+                let ids = p.selected_nodes().into_iter().map(|n| n.id);
+                ids.collect::<Vec<_>>().join(",")
+            })
+        };
+        let none = Modifiers::default();
+        let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let shift = Modifiers::shift();
+        let to = |id: &str| Some(id.to_owned());
+
+        for mode in [ViewMode::Table, ViewMode::Gallery] {
+            panel.update(cx, |p, _| p.view_mode = mode);
+            show(cx, &["sub", "f1", "f2", "f3"]);
+
+            // Ctrl+Klik, Shift+Klik, dan gabungannya.
+            click(cx, "drag-f1", ctrl);
+            assert_eq!(selected(cx), "f1");
+            click(cx, "drag-f3", shift);
+            assert_eq!(selected(cx), "f1,f2,f3");
+            click(cx, "drag-f2", ctrl);
+            assert_eq!(selected(cx), "f1,f3");
+            click(cx, "drag-sub", shift);
+            assert_eq!(selected(cx), "sub,f1,f2");
+            click(cx, "drag-f3", ctrl | shift);
+            assert_eq!(selected(cx), "sub,f1,f2,f3");
+
+            // Keyboard dan kotak centang.
+            cx.simulate_keystrokes("escape");
+            assert_eq!(selected(cx), "");
+            cx.simulate_keystrokes("ctrl-a");
+            assert_eq!(selected(cx), "sub,f1,f2,f3");
+            click(cx, "pick-all", none);
+            assert_eq!(selected(cx), "");
+            // Di Galeri, kotak centang baru muncul saat kursor di atas kartu.
+            hover(cx, "drop-root");
+            let hidden = cx.debug_bounds("pick-f1").is_none();
+            assert_eq!(hidden, mode == ViewMode::Gallery);
+            hover(cx, "drag-f1");
+            // Mencentang memindahkan fokus dari kolom pencarian, jadi Ctrl+A
+            // memilih item, bukan teks pencarian.
+            cx.update(|window, cx| focus_search(&panel, window, cx));
+            click(cx, "pick-f1", none);
+            cx.simulate_keystrokes("ctrl-a");
+            assert_eq!(selected(cx), "sub,f1,f2,f3");
+            cx.simulate_keystrokes("escape");
+            hover(cx, "drag-f1");
+            click(cx, "pick-f1", none);
+            click(cx, "pick-f3", none);
+            assert_eq!(selected(cx), "f1,f3");
+            click(cx, "pick-all", none);
+            assert_eq!(selected(cx), "sub,f1,f2,f3");
+            click(cx, "pick-f2", none);
+            click(cx, "pick-sub", none);
+            assert_eq!(selected(cx), "f1,f3");
+            assert!(sent.borrow().is_empty());
+
+            // Item terpilih membawa seluruh pilihan; item lain hanya dirinya.
+            assert_eq!(
+                drag(cx, &sent, "drag-f3", "drop-sub"),
+                [("f1,f3".to_owned(), to("sub"))]
+            );
+            assert_eq!(
+                drag(cx, &sent, "drag-f2", "drop-root"),
+                [("f2".to_owned(), None)]
+            );
+            // Folder yang ikut terpilih bukan tujuan yang sah.
+            click(cx, "pick-sub", none);
+            assert_eq!(drag(cx, &sent, "drag-f1", "drop-sub"), []);
+
+            // Pilihan bertahan saat gagal, dan dibersihkan setelah berhasil.
+            panel.update(cx, |p, cx| p.on_move_failed(true, String::new(), cx));
+            assert_eq!(selected(cx), "sub,f1,f3");
+            panel.update(cx, |p, cx| p.on_nodes_moved(Vec::new(), cx));
+            assert_eq!(selected(cx), "");
+        }
+
+        // Item yang hilang dari tampilan tidak ikut dipindahkan diam-diam.
+        cx.simulate_keystrokes("ctrl-a");
+        show(cx, &["sub", "f2"]);
+        show(cx, &["sub", "f1", "f2"]);
+        assert_eq!(selected(cx), "sub,f2");
+
+        // Tombol di bar memindahkan seluruh pilihan lewat dialog yang sama.
+        let bulk = cx.debug_bounds("bulk-move").unwrap().center();
+        cx.simulate_click(bulk, none);
+        cx.run_until_parked();
+        assert!(matches!(
+            sent.borrow_mut().drain(..).collect::<Vec<_>>()[..],
+            [EngineCommand::ListAllFolders]
+        ));
+        panel.update(cx, |p, cx| p.on_all_folders_listed(Vec::new(), cx));
+        for selector in ["move-target-root", "move-confirm"] {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            let position = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(position, none);
+        }
+        let moves: Vec<_> = sent.borrow_mut().drain(..).map(expect_move).collect();
+        assert_eq!(moves, [("sub,f2".to_owned(), None)]);
+
+        // Pindah folder, ganti kategori, dan pencarian membersihkan pilihan.
+        let resets: [fn(&mut ExplorerPanel, &mut Context<ExplorerPanel>); 2] = [
+            |p, cx| p.navigate_to(None, cx),
+            |p, cx| p.set_filter(ExplorerFilter::Videos, cx),
+        ];
+        for reset in resets {
+            panel.update(cx, |p, cx| p.select_all(cx));
+            assert_eq!(selected(cx), "sub,f1,f2");
+            panel.update(cx, reset);
+            assert_eq!(selected(cx), "");
+        }
+        panel.update(cx, |p, cx| p.select_all(cx));
+        cx.update(|window, cx| focus_search(&panel, window, cx));
+        assert_eq!(selected(cx), "sub,f1,f2");
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert_eq!(selected(cx), "");
     }
 
     #[test]

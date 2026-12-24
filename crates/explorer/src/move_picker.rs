@@ -2,6 +2,7 @@
 //! pemilih folder "Pindahkan ke…".
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -24,7 +25,7 @@ use nusadisk_shared::{TextKey, tr};
 use crate::ExplorerPanel;
 
 /// Item vault yang sedang ditarik di dalam aplikasi.
-pub(crate) struct DraggedNodes(pub(crate) Vec<NodeRecord>);
+pub(crate) struct DraggedNodes(pub(crate) Rc<[NodeRecord]>);
 
 /// `false` bila tujuan adalah salah satu item itu sendiri, atau semua item
 /// sudah berada di sana. Subfolder yang lebih dalam ditolak oleh database.
@@ -33,15 +34,25 @@ pub(crate) fn can_move_into(nodes: &[NodeRecord], target: Option<&str>) -> bool 
         && nodes.iter().any(|n| n.parent_id.as_deref() != target)
 }
 
+/// Ikon dan nama satu item, atau `"{N} {unit}"` untuk beberapa item.
+fn describe_nodes(nodes: &[NodeRecord], unit: &str) -> (LucideIcon, String) {
+    match nodes {
+        [node] => (ExplorerPanel::node_icon(node), node.name.clone()),
+        _ => (LucideIcon::Files, format!("{} {unit}", nodes.len())),
+    }
+}
+
 /// Label yang mengikuti kursor selama item ditarik.
 pub(crate) struct DragPreview {
-    pub(crate) node: NodeRecord,
+    pub(crate) nodes: Rc<[NodeRecord]>,
     /// Posisi kursor di dalam baris/kartu; GPUI menggambar pratinjau dari sudutnya.
     pub(crate) cursor: Point<Pixels>,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let unit = tr(cx, TextKey::ExplorerViewSummaryItems);
+        let (icon, label) = describe_nodes(&self.nodes, unit);
         div()
             .pl(self.cursor.x + px(12.0))
             .pt(self.cursor.y + px(12.0))
@@ -59,8 +70,8 @@ impl Render for DragPreview {
                     .shadow_md()
                     .text_sm()
                     .text_color(cx.theme().popover_foreground)
-                    .child(Icon::new(ExplorerPanel::node_icon(&self.node)).small())
-                    .child(div().min_w_0().truncate().child(self.node.name.clone())),
+                    .child(Icon::new(icon).small())
+                    .child(div().min_w_0().truncate().child(label)),
             )
     }
 }
@@ -247,19 +258,20 @@ impl Render for MovePicker {
             .filter(|&ix| !searching || self.targets[ix].path.to_lowercase().contains(&query))
             .collect();
         let no_match = visible.is_empty() && !self.targets.is_empty();
+        let (icon, label) = describe_nodes(&self.nodes, tr(cx, TextKey::ExplorerSelectedCount));
 
         v_flex()
             .gap_3()
             .py_2()
-            .children(self.nodes.first().map(|node| {
+            .child(
                 h_flex()
                     .gap_2()
                     .items_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(Icon::new(ExplorerPanel::node_icon(node)).small())
-                    .child(div().min_w_0().truncate().child(node.name.clone()))
-            }))
+                    .child(Icon::new(icon).small())
+                    .child(div().min_w_0().truncate().child(label)),
+            )
             .child(
                 div()
                     .debug_selector(|| "move-search".to_owned())
