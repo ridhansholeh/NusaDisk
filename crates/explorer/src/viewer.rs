@@ -797,11 +797,11 @@ impl FileViewer {
                         )
                         .label(tr(cx, TextKey::ActionDownload))
                         .disabled(!connected)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             let node = this.node.clone();
                             let _ = this
                                 .panel
-                                .update(cx, |panel, cx| panel.pick_download(node, cx));
+                                .update(cx, |panel, cx| panel.pick_download(node, window, cx));
                         })),
                     )
                     .when(mounted, |bar| {
