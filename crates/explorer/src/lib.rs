@@ -1,20 +1,23 @@
 //! Fitur Explorer & Galeri Thumbnail WebP untuk NusaDisk.
 //!
 //! Mendukung navigasi folder (Breadcrumb), filter kategori, pencarian real-time,
-//! toggle **Tabel / Galeri**, native file/folder/save picker (`rfd`), serta
+//! toggle **Tabel / Galeri**, native file/folder/save picker (`rfd`), drop zone
+//! upload dari Windows Explorer, serta
 //! dialog Buat Folder, Ganti Nama, Detail Enkripsi, dan Hapus (soft-delete).
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+        alert::Alert,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         dialog::DialogFooter,
@@ -44,6 +47,13 @@ enum ViewMode {
     Gallery,
 }
 
+/// Folder tujuan di bawah kursor selama file dari luar aplikasi sedang ditarik.
+#[derive(Clone)]
+struct DropTarget {
+    parent_id: Option<String>,
+    name: SharedString,
+}
+
 /// Panel utama Explorer & Galeri yang dimiliki sebagai `Entity<ExplorerPanel>`.
 pub struct ExplorerPanel {
     filter: ExplorerFilter,
@@ -57,6 +67,8 @@ pub struct ExplorerPanel {
     search_query: String,
     telegram_connected: bool,
     mounted_drive: Option<char>,
+    drop_target: Option<DropTarget>,
+    self_drive_warning: bool,
     send_command: CommandSink,
     on_open_in_drive: Option<OpenInDriveSink>,
     _search_sub: Subscription,
@@ -88,6 +100,8 @@ impl ExplorerPanel {
             search_query: String::new(),
             telegram_connected: false,
             mounted_drive: None,
+            drop_target: None,
+            self_drive_warning: false,
             send_command,
             on_open_in_drive: None,
             _search_sub: search_sub,
@@ -207,6 +221,147 @@ impl ExplorerPanel {
         self.filter = ExplorerFilter::All;
         self.refresh(cx);
         cx.notify();
+    }
+
+    /// Folder aktif sebagai tujuan drop di area umum Explorer.
+    fn current_drop_target(&self, cx: &gpui_kit::App) -> DropTarget {
+        let name = match &self.current_parent_id {
+            None => tr(cx, TextKey::ExplorerRootBreadcrumb).into(),
+            Some(id) => self
+                .breadcrumbs
+                .iter()
+                .find(|crumb| &crumb.id == id)
+                .map(|crumb| crumb.name.clone().into())
+                .unwrap_or_default(),
+        };
+        DropTarget {
+            parent_id: self.current_parent_id.clone(),
+            name,
+        }
+    }
+
+    /// Alasan drop ditolak, atau `None` bila unggahan bisa diterima.
+    fn drop_blocked_reason(&self) -> Option<TextKey> {
+        if self.filter == ExplorerFilter::Trash {
+            Some(TextKey::ExplorerDropZoneTrashBlocked)
+        } else if !self.telegram_connected {
+            Some(TextKey::ExplorerDropZoneOfflineBlocked)
+        } else {
+            None
+        }
+    }
+
+    fn drop_files(
+        &mut self,
+        paths: &ExternalPaths,
+        parent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_target = None;
+        self.self_drive_warning = false;
+        cx.notify();
+        if self.drop_blocked_reason().is_some() {
+            return;
+        }
+        let dropped = filter_dropped_paths(paths.paths(), self.mounted_drive);
+        self.self_drive_warning = dropped.rejected_self_drive_count > 0;
+        if !dropped.valid_paths.is_empty() {
+            (self.send_command)(EngineCommand::EnqueueUploads {
+                paths: dropped.valid_paths,
+                parent_id,
+            });
+        }
+    }
+
+    /// Menjadikan `element` tujuan drop untuk satu folder. GPUI mengirim drop ke
+    /// elemen terdalam lalu menghentikan propagasi, jadi area luar tidak ikut
+    /// mengantrekan file yang sama.
+    fn folder_drop_target<E: gpui_kit::InteractiveElement + gpui_kit::Styled>(
+        &self,
+        element: E,
+        parent_id: Option<String>,
+        name: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> E {
+        let target = DropTarget {
+            parent_id: parent_id.clone(),
+            name: name.into(),
+        };
+        let highlighted = self.drop_blocked_reason().is_none()
+            && self
+                .drop_target
+                .as_ref()
+                .is_some_and(|t| t.parent_id == parent_id);
+        let element = element
+            .debug_selector(|| format!("drop-{}", parent_id.as_deref().unwrap_or("root")))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                // Hanya terisi oleh drag file eksternal (lihat `on_drag_move` di `render`).
+                if this.drop_target.is_some() {
+                    this.drop_target = Some(target.clone());
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.drop_files(paths, parent_id.clone(), cx);
+            }));
+        if highlighted {
+            element
+                .bg(cx.theme().primary.opacity(0.15))
+                .border_color(cx.theme().primary)
+        } else {
+            element
+        }
+    }
+
+    /// Bingkai dan label tujuan yang tampil selama file ditarik di atas panel.
+    fn render_drop_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let target = self.drop_target.as_ref()?;
+        let (color, icon, label) = match self.drop_blocked_reason() {
+            Some(reason) => (cx.theme().warning, LucideIcon::Info, tr(cx, reason).into()),
+            None => (
+                cx.theme().primary,
+                LucideIcon::Upload,
+                SharedString::from(format!(
+                    "{} {}",
+                    tr(cx, TextKey::ExplorerDropZoneUploadTo),
+                    target.name
+                )),
+            ),
+        };
+        Some(
+            v_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_end()
+                .p_6()
+                .border_2()
+                .border_dashed()
+                .border_color(color)
+                .bg(color.opacity(0.06))
+                .child(
+                    h_flex()
+                        .max_w_full()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .items_center()
+                        .rounded(cx.theme().radius_lg)
+                        .border_1()
+                        .border_color(color)
+                        .bg(cx.theme().popover)
+                        .child(Icon::new(icon).small().text_color(color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(label),
+                        ),
+                ),
+        )
     }
 
     fn pick_upload_files(&mut self, cx: &mut Context<Self>) {
@@ -602,13 +757,21 @@ impl ExplorerPanel {
             .items_center()
             .flex_wrap()
             .child(
-                Button::new("bc-root")
-                    .xsmall()
-                    .ghost()
-                    .cursor_pointer()
-                    .icon(LucideIcon::HardDrive)
-                    .label(tr(cx, TextKey::ExplorerRootBreadcrumb))
-                    .on_click(cx.listener(|this, _, _, cx| this.navigate_to(None, cx))),
+                self.folder_drop_target(
+                    div().rounded(cx.theme().radius),
+                    None,
+                    tr(cx, TextKey::ExplorerRootBreadcrumb),
+                    cx,
+                )
+                .child(
+                    Button::new("bc-root")
+                        .xsmall()
+                        .ghost()
+                        .cursor_pointer()
+                        .icon(LucideIcon::HardDrive)
+                        .label(tr(cx, TextKey::ExplorerRootBreadcrumb))
+                        .on_click(cx.listener(|this, _, _, cx| this.navigate_to(None, cx))),
+                ),
             );
         for crumb in &self.breadcrumbs {
             let id = crumb.id.clone();
@@ -621,14 +784,22 @@ impl ExplorerPanel {
                         .child("/"),
                 )
                 .child(
-                    Button::new(bc_id)
-                        .xsmall()
-                        .ghost()
-                        .cursor_pointer()
-                        .label(crumb.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate_to(Some(id.clone()), cx);
-                        })),
+                    self.folder_drop_target(
+                        div().rounded(cx.theme().radius),
+                        Some(crumb.id.clone()),
+                        crumb.name.clone(),
+                        cx,
+                    )
+                    .child(
+                        Button::new(bc_id)
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .label(crumb.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate_to(Some(id.clone()), cx);
+                            })),
+                    ),
                 );
         }
         // Ikut `flex_wrap`: turun ke baris kedua saat jendela sempit, bukan
@@ -719,6 +890,18 @@ impl ExplorerPanel {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .hover(|s| s.bg(cx.theme().accent))
+                    .map(|row| {
+                        if is_folder {
+                            self.folder_drop_target(
+                                row,
+                                Some(node.id.clone()),
+                                node.name.clone(),
+                                cx,
+                            )
+                        } else {
+                            row
+                        }
+                    })
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("node-main-{}", node.id)))
@@ -912,6 +1095,18 @@ impl ExplorerPanel {
                     .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
                     .hover(|s| s.border_color(cx.theme().primary))
+                    .map(|card| {
+                        if is_folder {
+                            self.folder_drop_target(
+                                card,
+                                Some(node.id.clone()),
+                                node.name.clone(),
+                                cx,
+                            )
+                        } else {
+                            card
+                        }
+                    })
                     .child(
                         v_flex()
                             .id(SharedString::from(format!("gal-open-{}", node.id)))
@@ -1285,6 +1480,12 @@ impl Render for ExplorerPanel {
                         .child(tr(cx, TextKey::ExplorerEmptyVaultBody)),
                 )
                 .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(cx, TextKey::ExplorerDropZoneEmptyHint)),
+                )
+                .child(
                     h_flex()
                         .gap_2()
                         .child(
@@ -1317,11 +1518,32 @@ impl Render for ExplorerPanel {
         };
 
         v_flex()
+            .debug_selector(|| "explorer-panel".to_owned())
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
             .bg(cx.theme().background)
+            // Fase capture berjalan lebih dulu: tujuan default adalah folder aktif,
+            // lalu folder di bawah kursor (fase bubble) menimpanya.
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    let inside = event.bounds.contains(&event.event.position)
+                        && !window.has_active_dialog(cx);
+                    if inside || this.drop_target.is_some() {
+                        this.drop_target = inside.then(|| this.current_drop_target(cx));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                this.drop_target = None;
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.drop_files(paths, this.current_parent_id.clone(), cx);
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -1456,7 +1678,22 @@ impl Render for ExplorerPanel {
                             }),
                     ),
             )
+            .when(self.self_drive_warning, |this| {
+                this.child(
+                    div().px_4().pt_2().child(
+                        Alert::warning(
+                            "drop-self-drive-warning",
+                            tr(cx, TextKey::ExplorerDropZoneSelfDriveBlocked),
+                        )
+                        .on_close(cx.listener(|this, _, _, cx| {
+                            this.self_drive_warning = false;
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
             .child(body)
+            .children(self.render_drop_overlay(cx))
     }
 }
 
@@ -1481,6 +1718,31 @@ fn detail_row(label: &str, value: String, cx: &gpui_kit::App) -> impl IntoElemen
                 .truncate()
                 .child(value),
         )
+}
+
+struct FilteredDropPaths {
+    valid_paths: Vec<PathBuf>,
+    rejected_self_drive_count: usize,
+}
+
+/// Memisahkan path yang boleh diunggah dari path di drive virtual NusaDisk
+/// sendiri, yang akan membuat aplikasi membaca vault sambil mengunggahnya.
+fn filter_dropped_paths(paths: &[PathBuf], mounted_drive: Option<char>) -> FilteredDropPaths {
+    // `Prefix` menyamakan `Z:\`, `z:/`, dan bentuk panjang `\\?\Z:\`.
+    let on_own_drive = |path: &Path| match (path.components().next(), mounted_drive) {
+        (Some(Component::Prefix(prefix)), Some(drive)) => matches!(
+            prefix.kind(),
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)
+                if char::from(letter).eq_ignore_ascii_case(&drive)
+        ),
+        _ => false,
+    };
+    let (own, other): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.iter().cloned().partition(|p| on_own_drive(p));
+    FilteredDropPaths {
+        valid_paths: other.into_iter().filter(|p| p.exists()).collect(),
+        rejected_self_drive_count: own.len(),
+    }
 }
 
 /// Menghitung `(folder, file, total byte file)` dari node yang sedang tampil.
@@ -1538,6 +1800,147 @@ mod tests {
             node(NodeKind::File, 25),
         ];
         assert_eq!(summarize_visible_nodes(&nodes), (1, 2, 125));
+    }
+
+    #[test]
+    fn dropped_paths_from_own_drive_or_missing_are_filtered() {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("nusadisk-drop-filter-{}.txt", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+
+        // Campuran file + folder dari drive lain lolos; path yang tidak ada dibuang.
+        let missing = dir.join("nusadisk-tidak-ada-sama-sekali");
+        let mixed = filter_dropped_paths(&[file.clone(), dir.clone(), missing], Some('?'));
+        assert_eq!(mixed.valid_paths, vec![file.clone(), dir.clone()]);
+        assert_eq!(mixed.rejected_self_drive_count, 0);
+
+        let own: Vec<PathBuf> = [r"Z:\a.txt", "z:/a.txt", r"\\?\Z:\a.txt", r"Z:\"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        for drive in ['Z', 'z'] {
+            let filtered = filter_dropped_paths(&own, Some(drive));
+            assert_eq!(filtered.valid_paths, Vec::<PathBuf>::new());
+            assert_eq!(filtered.rejected_self_drive_count, own.len());
+        }
+
+        assert_eq!(filter_dropped_paths(&[], None).valid_paths.len(), 0);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    fn test_node(id: &str, kind: NodeKind) -> NodeRecord {
+        NodeRecord {
+            id: id.to_owned(),
+            parent_id: None,
+            name: id.to_owned(),
+            kind,
+            size_bytes: 1,
+            mime_type: None,
+            blake3_hash: None,
+            created_at: 0,
+            modified_at: 0,
+            deleted_at: None,
+        }
+    }
+
+    /// Mengirim event drop file sungguhan lewat window headless dan memastikan
+    /// setiap drop menghasilkan tepat satu (atau nol) `EnqueueUploads`.
+    #[gpui_kit::test]
+    fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{FileDropEvent, component::Root};
+        use std::cell::RefCell;
+
+        let uploads: Rc<RefCell<Vec<Option<String>>>> = Rc::default();
+        let sink = uploads.clone();
+        let send: CommandSink = Rc::new(move |cmd| {
+            if let EngineCommand::EnqueueUploads { parent_id, .. } = cmd {
+                sink.borrow_mut().push(parent_id);
+            }
+        });
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| ExplorerPanel::new(send, window, cx));
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        panel.update(cx, |p, cx| {
+            p.set_telegram_connected(true, cx);
+            p.on_explorer_snapshot(
+                Some("aktif".to_owned()),
+                vec![test_node("aktif", NodeKind::Folder)],
+                vec![
+                    test_node("sub", NodeKind::Folder),
+                    test_node("berkas", NodeKind::File),
+                ],
+                Vec::new(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let file = std::env::temp_dir();
+        let drop_on = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+            let position = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_event(FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([file.clone()].into_iter().collect()),
+            });
+            cx.simulate_event(FileDropEvent::Pending { position });
+            let hovered = panel.read_with(cx, |p, _| {
+                p.drop_target.as_ref().and_then(|t| t.parent_id.clone())
+            });
+            cx.simulate_event(FileDropEvent::Submit { position });
+            assert!(panel.read_with(cx, |p, _| p.drop_target.is_none()));
+            (hovered, uploads.borrow_mut().drain(..).collect::<Vec<_>>())
+        };
+        let id = |s: &str| Some(s.to_owned());
+
+        for mode in [ViewMode::Table, ViewMode::Gallery] {
+            panel.update(cx, |p, cx| {
+                p.view_mode = mode;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(drop_on(cx, "drop-sub"), (id("sub"), vec![id("sub")]));
+            assert_eq!(
+                drop_on(cx, "explorer-panel"),
+                (id("aktif"), vec![id("aktif")])
+            );
+            assert_eq!(drop_on(cx, "drop-aktif"), (id("aktif"), vec![id("aktif")]));
+            assert_eq!(drop_on(cx, "drop-root"), (None, vec![None]));
+        }
+
+        // Drag yang keluar jendela tidak meninggalkan overlay.
+        let position = cx.debug_bounds("explorer-panel").unwrap().center();
+        cx.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths::default(),
+        });
+        assert!(panel.read_with(cx, |p, _| p.drop_target.is_some()));
+        cx.simulate_event(FileDropEvent::Exited);
+        assert!(panel.read_with(cx, |p, _| p.drop_target.is_none()));
+
+        // Drive virtual sendiri: ditolak dengan peringatan.
+        let own_drive = std::env::temp_dir().to_string_lossy().chars().next();
+        panel.update(cx, |p, cx| p.set_mounted_drive(own_drive, cx));
+        assert_eq!(drop_on(cx, "drop-sub").1, Vec::new());
+        assert!(panel.read_with(cx, |p, _| p.self_drive_warning));
+        panel.update(cx, |p, cx| p.set_mounted_drive(None, cx));
+        assert_eq!(drop_on(cx, "drop-sub").1, vec![id("sub")]);
+        assert!(!panel.read_with(cx, |p, _| p.self_drive_warning));
+
+        // Offline dan Sampah: tidak ada yang diantrekan.
+        panel.update(cx, |p, cx| p.set_telegram_connected(false, cx));
+        cx.run_until_parked();
+        assert_eq!(drop_on(cx, "drop-sub").1, Vec::new());
+        panel.update(cx, |p, cx| {
+            p.set_telegram_connected(true, cx);
+            p.set_filter(ExplorerFilter::Trash, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(drop_on(cx, "explorer-panel").1, Vec::new());
     }
 
     #[test]

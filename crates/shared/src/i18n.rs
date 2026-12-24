@@ -330,6 +330,11 @@ pub enum TextKey {
     StatusFileUnit,
     StatusFolderUnit,
     ExplorerViewSummaryItems,
+    ExplorerDropZoneUploadTo,
+    ExplorerDropZoneEmptyHint,
+    ExplorerDropZoneOfflineBlocked,
+    ExplorerDropZoneTrashBlocked,
+    ExplorerDropZoneSelfDriveBlocked,
     SecurityChangePassphraseTitle,
     SecurityOldPassphraseLabel,
     SecurityNewPassphraseLabel,
@@ -642,6 +647,11 @@ impl TextKey {
         Self::StatusFileUnit,
         Self::StatusFolderUnit,
         Self::ExplorerViewSummaryItems,
+        Self::ExplorerDropZoneUploadTo,
+        Self::ExplorerDropZoneEmptyHint,
+        Self::ExplorerDropZoneOfflineBlocked,
+        Self::ExplorerDropZoneTrashBlocked,
+        Self::ExplorerDropZoneSelfDriveBlocked,
         Self::SecurityChangePassphraseTitle,
         Self::SecurityOldPassphraseLabel,
         Self::SecurityNewPassphraseLabel,
@@ -1030,6 +1040,17 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::StatusFileUnit => "file",
         TextKey::StatusFolderUnit => "folder",
         TextKey::ExplorerViewSummaryItems => "item",
+        TextKey::ExplorerDropZoneUploadTo => "Lepas untuk unggah ke",
+        TextKey::ExplorerDropZoneEmptyHint => {
+            "Atau tarik & lepas file/folder dari Explorer ke sini"
+        }
+        TextKey::ExplorerDropZoneOfflineBlocked => {
+            "Hubungkan Telegram terlebih dahulu untuk mengunggah"
+        }
+        TextKey::ExplorerDropZoneTrashBlocked => "Tidak dapat mengunggah ke Sampah",
+        TextKey::ExplorerDropZoneSelfDriveBlocked => {
+            "File dari drive virtual NusaDisk sendiri tidak dapat diunggah ulang"
+        }
         TextKey::SecurityChangePassphraseTitle => "Ganti Master Passphrase",
         TextKey::SecurityOldPassphraseLabel => "Passphrase saat ini",
         TextKey::SecurityNewPassphraseLabel => "Passphrase baru (min. 8 karakter)",
@@ -1411,6 +1432,13 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::StatusFileUnit => "files",
         TextKey::StatusFolderUnit => "folders",
         TextKey::ExplorerViewSummaryItems => "items",
+        TextKey::ExplorerDropZoneUploadTo => "Drop to upload to",
+        TextKey::ExplorerDropZoneEmptyHint => "Or drag & drop files/folders from Explorer here",
+        TextKey::ExplorerDropZoneOfflineBlocked => "Connect Telegram first to upload",
+        TextKey::ExplorerDropZoneTrashBlocked => "Cannot upload into Trash",
+        TextKey::ExplorerDropZoneSelfDriveBlocked => {
+            "Files from NusaDisk's own virtual drive cannot be re-uploaded"
+        }
         TextKey::SecurityChangePassphraseTitle => "Change Master Passphrase",
         TextKey::SecurityOldPassphraseLabel => "Current passphrase",
         TextKey::SecurityNewPassphraseLabel => "New passphrase (min. 8 characters)",
