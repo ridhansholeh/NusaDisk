@@ -13,6 +13,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Soft-Delete Folder Rekursif**: Memperbaiki `soft_delete_node` agar menandai seluruh subtree aktif secara konsisten tanpa menimpa timestamp anak yang lebih dulu ada di Sampah.
 - **Retensi & Pinning Snapshot `.ndidx`**: Menambahkan debounce 12 detik untuk mutasi biasa, urutan *delete-before-unpin* agar hanya 1 snapshot terbaru yang ter-pin (retensi 3 generasi normal, atau 0 snapshot lama pasca hapus permanen), serta retry otomatis bila `pin_message` terkena `FLOOD_WAIT`.
 - **Auto-Resume `FLOOD_PREMIUM_WAIT` / `FLOOD_WAIT`**: Mengenali `FLOOD_PREMIUM_WAIT` (kode 420) dan varian flood wait lainnya saat upload/download agar otomatis menunggu dan melanjutkan dari checkpoint tanpa gagal manual.
+- **Restore/Hide System Tray Tanpa Error `RefCell already borrowed`**: Memindahkan panggilan Win32 `show_window_hwnd` keluar dari borrow aktif GPUI `App` pada `tray_task` dan mengganti `ShowWindow(..., SW_HIDE)` menjadi `ShowWindowAsync` pada `hide_window_hwnd` agar dispatch `WndProc` sinkron tidak lagi memicu konflik borrow saat menampilkan atau menyembunyikan jendela dari tray.
 
 ### Keamanan
 
