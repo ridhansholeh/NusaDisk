@@ -42,6 +42,7 @@ use nusadisk_core::{
 };
 use nusadisk_shared::{
     ExplorerFilter, TextKey, current_locale, format_bytes, format_unix_timestamp, tr,
+    with_placeholder,
 };
 
 use move_picker::{DragPreview, DraggedNodes, MovePicker, can_move_into};
@@ -105,8 +106,10 @@ pub struct ExplorerPanel {
 
 impl ExplorerPanel {
     pub fn new(send_command: CommandSink, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_placeholder = tr(cx, TextKey::ExplorerSearchPlaceholder);
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder));
+        let search_input = cx.new(|cx| {
+            let input = InputState::new(window, cx);
+            with_placeholder(input, TextKey::ExplorerSearchPlaceholder, window, cx)
+        });
         let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let next = input.read(cx).value().to_string();
@@ -734,10 +737,12 @@ impl ExplorerPanel {
         let send = self.send_command.clone();
         let parent_id = self.current_parent_id.clone();
         let title = tr(cx, TextKey::DialogNewFolderTitle);
-        let placeholder = tr(cx, TextKey::DialogNewFolderPlaceholder);
         let create_label = tr(cx, TextKey::ActionCreate);
         let cancel_label = tr(cx, TextKey::ActionCancel);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| {
+            let input = InputState::new(window, cx);
+            with_placeholder(input, TextKey::DialogNewFolderPlaceholder, window, cx)
+        });
 
         window.open_dialog(cx, move |dialog, _, _| {
             let input_read = input.clone();
@@ -2575,6 +2580,28 @@ mod tests {
         assert_eq!(range(None, "c"), "c");
         assert_eq!(range(Some("hilang"), "c"), "c");
         assert_eq!(range(Some("a"), "hilang"), "");
+    }
+
+    #[gpui_kit::test]
+    fn search_placeholder_follows_the_locale_and_keeps_typed_text(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use nusadisk_shared::{Locale, set_locale, t};
+
+        let (panel, _sent, cx) = test_panel(cx);
+        let search = panel.read_with(cx, |p, _| p.search_input.clone());
+        cx.update(|window, cx| {
+            search.update(cx, |input, cx| input.set_value("laporan", window, cx));
+        });
+
+        for locale in [Locale::En, Locale::Id] {
+            cx.update(|_, cx| set_locale(locale, cx));
+            search.read_with(cx, |input, _| {
+                let expected = t(locale, TextKey::ExplorerSearchPlaceholder);
+                assert_eq!(input.presentation().placeholder().as_ref(), expected);
+                assert_eq!(input.value().as_ref(), "laporan");
+            });
+        }
     }
 
     fn focus_search(panel: &Entity<ExplorerPanel>, window: &mut Window, cx: &mut gpui_kit::App) {

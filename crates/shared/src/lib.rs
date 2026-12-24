@@ -5,7 +5,7 @@ pub mod i18n;
 pub mod theme;
 
 pub use format::{compute_eta_secs, format_bytes, format_eta, format_unix_timestamp};
-pub use i18n::{AppLocale, Locale, TextKey, current_locale, set_locale, t, tr};
+pub use i18n::{AppLocale, Locale, TextKey, current_locale, set_locale, t, tr, with_placeholder};
 pub use theme::apply_nusadisk_theme;
 
 /// Kategori filter utama pada Sidebar dan Explorer.

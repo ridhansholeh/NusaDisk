@@ -4,7 +4,7 @@
 //! seluruh teks UI terstruktur agar Bahasa Inggris (`Locale::En`) siap dipakai
 //! untuk rilis open-source publik.
 
-use gpui_kit::{App, Global};
+use gpui_kit::{App, Context, Global, Window, component::input::InputState};
 use serde::{Deserialize, Serialize};
 
 /// Locale antarmuka yang didukung NusaDisk.
@@ -55,6 +55,24 @@ pub fn current_locale(cx: &App) -> Locale {
 pub fn set_locale(locale: Locale, cx: &mut App) {
     cx.set_global(AppLocale(locale));
     cx.refresh_windows();
+}
+
+/// Memberi `input` placeholder terjemahan yang ikut berganti bersama locale.
+///
+/// `InputState` menyimpan placeholder sebagai teks jadi, sehingga render ulang
+/// dari [`set_locale`] saja tidak menerjemahkannya kembali.
+pub fn with_placeholder(
+    input: InputState,
+    key: TextKey,
+    window: &Window,
+    cx: &mut Context<InputState>,
+) -> InputState {
+    // Observer melepas dirinya sendiri setelah entity input dibuang.
+    cx.observe_global_in::<AppLocale>(window, move |input, window, cx| {
+        input.set_placeholder(tr(cx, key), window, cx);
+    })
+    .detach();
+    input.placeholder(tr(cx, key))
 }
 
 /// Kunci terjemahan berbasis niat stabil (bukan potongan kalimat).
