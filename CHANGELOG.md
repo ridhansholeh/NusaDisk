@@ -5,6 +5,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ## [Unreleased]
 
 ### Ditambahkan
+- **Estimasi Waktu (ETA) & Countdown `FLOOD_WAIT` di Antrean Transfer**: Menambahkan kolom estimasi sisa waktu per item aktif (`~3m 12d` / `~1j 25m`), total ETA antrean di header panel Transfer Queue, serta hitung mundur *live* per detik untuk job berstatus `FLOOD_WAIT`.
 
 ### Diubah
 
