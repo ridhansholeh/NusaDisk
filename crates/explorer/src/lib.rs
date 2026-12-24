@@ -426,7 +426,7 @@ impl ExplorerPanel {
                 let download = item(
                     TextKey::ActionDownload,
                     LucideIcon::Download,
-                    |this, node, _, cx| this.pick_download(node, cx),
+                    |this, node, window, cx| this.pick_download(node, window, cx),
                 );
                 menu.item(download.disabled(!this.telegram_connected))
             })
@@ -679,12 +679,14 @@ impl ExplorerPanel {
         )
     }
 
-    fn pick_upload_files(&mut self, cx: &mut Context<Self>) {
+    fn pick_upload_files(&mut self, window: &Window, cx: &mut Context<Self>) {
         let send = self.send_command.clone();
         let parent_id = self.current_parent_id.clone();
         let (tx, rx) = async_channel::bounded(1);
+        // Tanpa induk, dialog tidak modal: klik di aplikasi menutupinya.
+        let dialog = rfd::FileDialog::new().set_parent(window);
         std::thread::spawn(move || {
-            let files = rfd::FileDialog::new().pick_files();
+            let files = dialog.pick_files();
             let _ = tx.send_blocking(files);
         });
         cx.spawn(async move |_this, _cx| {
@@ -697,12 +699,13 @@ impl ExplorerPanel {
         .detach();
     }
 
-    fn pick_upload_folder(&mut self, cx: &mut Context<Self>) {
+    fn pick_upload_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
         let send = self.send_command.clone();
         let parent_id = self.current_parent_id.clone();
         let (tx, rx) = async_channel::bounded(1);
+        let dialog = rfd::FileDialog::new().set_parent(window);
         std::thread::spawn(move || {
-            let folder = rfd::FileDialog::new().pick_folder();
+            let folder = dialog.pick_folder();
             let _ = tx.send_blocking(folder);
         });
         cx.spawn(async move |_this, _cx| {
@@ -716,13 +719,16 @@ impl ExplorerPanel {
         .detach();
     }
 
-    fn pick_download(&self, node: NodeRecord, cx: &mut Context<Self>) {
+    fn pick_download(&self, node: NodeRecord, window: &Window, cx: &mut Context<Self>) {
         let send = self.send_command.clone();
         let node_id = node.id;
         let name = node.name;
         let (tx, rx) = async_channel::bounded(1);
+        let dialog = rfd::FileDialog::new()
+            .set_parent(window)
+            .set_file_name(&name);
         std::thread::spawn(move || {
-            let dest = rfd::FileDialog::new().set_file_name(&name).save_file();
+            let dest = dialog.save_file();
             let _ = tx.send_blocking(dest);
         });
         cx.spawn(async move |_this, _cx| {
@@ -1508,8 +1514,8 @@ impl ExplorerPanel {
                                         .when(self.telegram_connected, |b| b.cursor_pointer())
                                         .icon(LucideIcon::Download)
                                         .tooltip(tr(cx, TextKey::ActionDownload))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pick_download(node_dl.clone(), cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pick_download(node_dl.clone(), window, cx);
                                         })),
                                 )
                             })
@@ -1749,8 +1755,8 @@ impl ExplorerPanel {
                                             .when(self.telegram_connected, |b| b.cursor_pointer())
                                             .icon(LucideIcon::Download)
                                             .tooltip(tr(cx, TextKey::ActionDownload))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.pick_download(node_dl.clone(), cx);
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.pick_download(node_dl.clone(), window, cx);
                                             })),
                                         )
                                     })
@@ -2070,7 +2076,9 @@ impl Render for ExplorerPanel {
                                 .when(self.telegram_connected, |b| b.cursor_pointer())
                                 .icon(LucideIcon::Upload)
                                 .label(upload_files_label)
-                                .on_click(cx.listener(|this, _, _, cx| this.pick_upload_files(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_upload_files(window, cx)
+                                })),
                         )
                         .child(
                             Button::new("empty-new-folder")
@@ -2242,11 +2250,9 @@ impl Render for ExplorerPanel {
                                         .when(self.telegram_connected, |b| b.cursor_pointer())
                                         .icon(LucideIcon::Upload)
                                         .label(upload_files_label)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.pick_upload_files(cx)
-                                            }),
-                                        ),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_upload_files(window, cx)
+                                        })),
                                 )
                                 .child(
                                     Button::new("explorer-upload-folder")
@@ -2255,8 +2261,8 @@ impl Render for ExplorerPanel {
                                         .when(self.telegram_connected, |b| b.cursor_pointer())
                                         .icon(LucideIcon::FolderUp)
                                         .label(upload_folder_label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pick_upload_folder(cx)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_upload_folder(window, cx)
                                         })),
                                 )
                             }),

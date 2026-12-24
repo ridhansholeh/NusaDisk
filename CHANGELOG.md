@@ -26,6 +26,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Auto-Resume `FLOOD_PREMIUM_WAIT` / `FLOOD_WAIT`**: Mengenali `FLOOD_PREMIUM_WAIT` (kode 420) dan varian flood wait lainnya saat upload/download agar otomatis menunggu dan melanjutkan dari checkpoint tanpa gagal manual.
 - **Restore/Hide System Tray Tanpa Error `RefCell already borrowed`**: Memindahkan panggilan Win32 `show_window_hwnd` keluar dari borrow aktif GPUI `App` pada `tray_task` dan mengganti `ShowWindow(..., SW_HIDE)` menjadi `ShowWindowAsync` pada `hide_window_hwnd` agar dispatch `WndProc` sinkron tidak lagi memicu konflik borrow saat menampilkan atau menyembunyikan jendela dari tray.
 - **Placeholder Ikut Bahasa**: Teks petunjuk di kolom input (pencarian Explorer, dialog **Buat Folder** dan **Pindahkan ke…**, Bot Pool, serta passphrase di Pengaturan) kini langsung berganti saat bahasa diubah, tanpa menghapus teks yang sudah diketik.
+- **Dialog Pilih File Tidak Lagi Tertutup Jendela Aplikasi**: Dialog Windows untuk mengunggah file, mengunggah folder, dan memilih lokasi unduhan kini selalu berada di depan NusaDisk, dan jendela aplikasi tidak bisa diklik sampai dialog ditutup.
 
 ### Keamanan
 
