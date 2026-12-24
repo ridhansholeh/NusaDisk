@@ -90,10 +90,21 @@ CREATE TABLE IF NOT EXISTS bot_workers (
     created_at      INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pending_telegram_deletes (
+    channel_id  INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    reason      TEXT NOT NULL CHECK (reason IN ('blob', 'snapshot')),
+    created_at  INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT,
+    PRIMARY KEY (channel_id, message_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id, kind, name) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_nodes_hash ON nodes(blake3_hash) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_extents_blob ON file_extents(blob_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON transfer_jobs(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_pending_tg_del_channel ON pending_telegram_deletes(channel_id, created_at);
 "#;
 
 /// Error operasi database SQLite vault.
@@ -148,6 +159,35 @@ pub struct NodeRecord {
     pub created_at: i64,
     pub modified_at: i64,
     pub deleted_at: Option<i64>,
+}
+
+/// Representasi baris tabel `pending_telegram_deletes` untuk antrean hapus
+/// pesan Telegram yang tahan kondisi offline (`Opsi A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTelegramDelete {
+    pub channel_id: i64,
+    pub message_id: i64,
+    pub reason: String,
+    pub created_at: i64,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+}
+
+/// Item *top-level* di menu Sampah beserta ringkasan lokasi asal & ukuran subtree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashedNodeRecord {
+    pub node: NodeRecord,
+    pub original_path: String,
+    pub descendant_count: usize,
+    pub total_size_bytes: u64,
+}
+
+/// Hasil operasi hapus permanen (`purge_nodes` atau `empty_trash`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PurgeOutcome {
+    pub purged_node_ids: Vec<String>,
+    pub orphan_blob_ids: Vec<[u8; BLOB_ID_LEN]>,
+    pub queued_telegram_deletes: usize,
 }
 
 /// Representasi baris tabel `blobs`.
@@ -346,6 +386,13 @@ impl VaultDb {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// Menghapus satu entri key dari `vault_meta`.
+    pub fn delete_meta(&self, key: &str) -> Result<(), DbError> {
+        self.conn
+            .execute("DELETE FROM vault_meta WHERE key = ?1", params![key])?;
+        Ok(())
     }
 
     /// Membuat folder baru dengan ID UUIDv7 stabil.
@@ -612,15 +659,86 @@ impl VaultDb {
         to_u64(count, "blob_ref_count")
     }
 
-    /// Menandai node sebagai terhapus secara logis (soft delete / trash).
+    /// Menandai node sebagai terhapus secara logis (soft delete / trash) beserta
+    /// seluruh subtree aktifnya. Anak yang sebelumnya sudah lebih dulu berada
+    /// di sampah (`deleted_at IS NOT NULL`) tidak ditimpa timestamp-nya.
     pub fn soft_delete_node(&self, node_id: &str, deleted_at: i64) -> Result<(), DbError> {
-        let affected = self.conn.execute(
-            "UPDATE nodes SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
-            params![deleted_at, node_id],
+        let Some(_target) = self.get_node(node_id)? else {
+            return Err(DbError::NodeNotFound(node_id.to_owned()));
+        };
+
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE subtree(id, parent_id, name) AS (
+                 SELECT id, parent_id, name FROM nodes WHERE id = ?1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT n.id, n.parent_id, n.name
+                 FROM nodes n
+                 INNER JOIN subtree s ON n.parent_id = s.id
+                 WHERE n.deleted_at IS NULL
+             )
+             SELECT id, parent_id, name FROM subtree",
         )?;
-        if affected == 0 {
+        let rows = stmt
+            .query_map(params![node_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if rows.is_empty() {
             return Err(DbError::NodeNotFound(node_id.to_owned()));
         }
+
+        // Hindari tabrakan UNIQUE (parent_id, name, deleted_at) jika ada item
+        // dengan parent & nama sama yang dihapus pada detik Unix yang sama.
+        let mut ts = deleted_at;
+        loop {
+            let mut conflict = false;
+            for (_, parent_id, name) in &rows {
+                let exists: bool = if let Some(pid) = parent_id.as_deref() {
+                    self.conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id = ?1 AND name = ?2 AND deleted_at = ?3)",
+                            params![pid, name, ts],
+                            |row| row.get(0),
+                        )?
+                } else {
+                    self.conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id IS NULL AND name = ?1 AND deleted_at = ?2)",
+                            params![name, ts],
+                            |row| row.get(0),
+                        )?
+                };
+                if exists {
+                    conflict = true;
+                    break;
+                }
+            }
+            if !conflict {
+                break;
+            }
+            ts = ts.saturating_add(1);
+        }
+
+        self.conn.execute(
+            "WITH RECURSIVE subtree(id) AS (
+                 SELECT id FROM nodes WHERE id = ?2 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT n.id
+                 FROM nodes n
+                 INNER JOIN subtree s ON n.parent_id = s.id
+                 WHERE n.deleted_at IS NULL
+             )
+             UPDATE nodes
+             SET deleted_at = ?1, modified_at = ?1
+             WHERE id IN (SELECT id FROM subtree)",
+            params![ts, node_id],
+        )?;
         Ok(())
     }
 
@@ -733,16 +851,390 @@ impl VaultDb {
             .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))
     }
 
-    /// Memulihkan node yang di-soft-delete.
-    pub fn restore_node(&self, node_id: &str, now: i64) -> Result<(), DbError> {
-        let affected = self.conn.execute(
-            "UPDATE nodes SET deleted_at = NULL, modified_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
-            params![now, node_id],
+    /// Mengambil satu node (aktif maupun di sampah) berdasarkan `node_id`.
+    fn get_node_any(&self, node_id: &str) -> Result<Option<NodeRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
+                 FROM nodes WHERE id = ?1",
+                params![node_id],
+                row_to_node,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn build_original_path(&self, parent_id: Option<&str>) -> String {
+        let mut names = Vec::new();
+        let mut current = parent_id.map(str::to_owned);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > 128 {
+                break;
+            }
+            let Ok(Some(node)) = self.get_node_any(&id) else {
+                break;
+            };
+            names.push(node.name);
+            current = node.parent_id;
+        }
+        names.reverse();
+        if names.is_empty() {
+            "Vault".to_owned()
+        } else {
+            format!("Vault / {}", names.join(" / "))
+        }
+    }
+
+    /// Menghitung jumlah item *top-level* di menu Sampah.
+    pub fn count_trashed_top_level_nodes(&self) -> Result<usize, DbError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM nodes n
+             LEFT JOIN nodes p ON p.id = n.parent_id
+             WHERE n.deleted_at IS NOT NULL
+               AND (n.parent_id IS NULL OR p.id IS NULL OR p.deleted_at IS NULL OR p.deleted_at != n.deleted_at)",
+            [],
+            |row| row.get(0),
         )?;
-        if affected == 0 {
+        usize::try_from(count).map_err(|_| DbError::IntegerOverflow("trashed node count"))
+    }
+
+    /// Mengembalikan daftar item *top-level* di menu Sampah beserta ringkasan
+    /// lokasi asal, jumlah keturunan, dan total ukuran subtree.
+    pub fn list_trashed_nodes(
+        &self,
+        search: Option<&str>,
+    ) -> Result<Vec<TrashedNodeRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.id, n.parent_id, n.name, n.kind, n.size_bytes, n.mime_type, n.blake3_hash, n.created_at, n.modified_at, n.deleted_at
+             FROM nodes n
+             LEFT JOIN nodes p ON p.id = n.parent_id
+             WHERE n.deleted_at IS NOT NULL
+               AND (n.parent_id IS NULL OR p.id IS NULL OR p.deleted_at IS NULL OR p.deleted_at != n.deleted_at)
+             ORDER BY n.deleted_at DESC, n.name COLLATE NOCASE ASC",
+        )?;
+        let roots = stmt
+            .query_map([], row_to_node)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let query_lower = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut out = Vec::new();
+        for node in roots {
+            let original_path = self.build_original_path(node.parent_id.as_deref());
+            if let Some(ref q) = query_lower
+                && !node.name.to_ascii_lowercase().contains(q)
+                && !original_path.to_ascii_lowercase().contains(q)
+            {
+                continue;
+            }
+            let (descendant_count, total_size_bytes) = if node.kind == NodeKind::Folder {
+                let ts = node.deleted_at.unwrap_or_default();
+                let (cnt, sum_bytes): (i64, i64) = self.conn.query_row(
+                    "WITH RECURSIVE subtree(id, kind, size_bytes) AS (
+                         SELECT id, kind, size_bytes FROM nodes WHERE parent_id = ?1 AND deleted_at = ?2
+                         UNION ALL
+                         SELECT n.id, n.kind, n.size_bytes
+                         FROM nodes n
+                         INNER JOIN subtree s ON n.parent_id = s.id
+                         WHERE n.deleted_at = ?2
+                     )
+                     SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = 'file' THEN size_bytes ELSE 0 END), 0)
+                     FROM subtree",
+                    params![node.id, ts],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                (
+                    usize::try_from(cnt).unwrap_or(0),
+                    to_u64(sum_bytes, "trashed subtree size")?,
+                )
+            } else {
+                (0, node.size_bytes)
+            };
+            out.push(TrashedNodeRecord {
+                node,
+                original_path,
+                descendant_count,
+                total_size_bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Memulihkan node yang di-soft-delete beserta seluruh turunannya yang
+    /// memiliki timestamp `deleted_at` sama. Jika folder induk tidak aktif,
+    /// item dipulihkan ke root `Vault`; bentrok nama diselesaikan otomatis.
+    pub fn restore_node(&mut self, node_id: &str, now: i64) -> Result<NodeRecord, DbError> {
+        let Some(node) = self.get_node_any(node_id)? else {
             return Err(DbError::NodeNotFound(node_id.to_owned()));
+        };
+        let Some(orig_deleted_at) = node.deleted_at else {
+            return Err(DbError::NodeNotFound(node_id.to_owned()));
+        };
+
+        let target_parent: Option<String> = match node.parent_id.as_deref() {
+            Some(pid) if self.get_node(pid)?.is_some() => Some(pid.to_owned()),
+            _ => None,
+        };
+        let restored_name =
+            self.resolve_restored_name(target_parent.as_deref(), &node.name, node.kind)?;
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "WITH RECURSIVE subtree(id) AS (
+                 SELECT id FROM nodes WHERE id = ?1 AND deleted_at = ?2
+                 UNION ALL
+                 SELECT n.id
+                 FROM nodes n
+                 INNER JOIN subtree s ON n.parent_id = s.id
+                 WHERE n.deleted_at = ?2
+             )
+             UPDATE nodes
+             SET deleted_at = NULL, modified_at = ?3
+             WHERE id IN (SELECT id FROM subtree)",
+            params![node_id, orig_deleted_at, now],
+        )?;
+        tx.execute(
+            "UPDATE nodes SET parent_id = ?1, name = ?2, modified_at = ?3 WHERE id = ?4",
+            params![target_parent.as_deref(), restored_name, now, node_id],
+        )?;
+        tx.commit()?;
+
+        self.get_node(node_id)?
+            .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))
+    }
+
+    fn resolve_restored_name(
+        &self,
+        parent_id: Option<&str>,
+        original_name: &str,
+        kind: NodeKind,
+    ) -> Result<String, DbError> {
+        if self.find_child_by_name(parent_id, original_name)?.is_none() {
+            return Ok(original_name.to_owned());
+        }
+        let (stem, ext) = if kind == NodeKind::File {
+            if let Some(pos) = original_name.rfind('.')
+                && pos > 0
+            {
+                (&original_name[..pos], Some(&original_name[pos..]))
+            } else {
+                (original_name, None)
+            }
+        } else {
+            (original_name, None)
+        };
+        for idx in 1..=9999u32 {
+            let suffix = if idx == 1 {
+                " (pulih)".to_owned()
+            } else {
+                format!(" (pulih {idx})")
+            };
+            let candidate = match ext {
+                Some(e) => format!("{stem}{suffix}{e}"),
+                None => format!("{stem}{suffix}"),
+            };
+            if self.find_child_by_name(parent_id, &candidate)?.is_none() {
+                return Ok(candidate);
+            }
+        }
+        Ok(format!("{stem} ({})", Uuid::now_v7()))
+    }
+
+    /// Menghapus permanen sekumpulan node (aktif maupun di Sampah) beserta
+    /// keturunannya yang sesuai secara *bottom-up*, membersihkan blob orphan
+    /// (total referensi aktif + Sampah = 0), dan mengantrekan penghapusan pesan
+    /// Telegram ke `pending_telegram_deletes`.
+    pub fn purge_nodes(&mut self, node_ids: &[String], now: i64) -> Result<PurgeOutcome, DbError> {
+        if node_ids.is_empty() {
+            return Ok(PurgeOutcome::default());
+        }
+        let tx = self.conn.transaction()?;
+        let mut target_depths: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+
+        for root_id in node_ids {
+            let root_info: Option<(Option<i64>,)> = tx
+                .query_row(
+                    "SELECT deleted_at FROM nodes WHERE id = ?1",
+                    params![root_id],
+                    |row| Ok((row.get(0)?,)),
+                )
+                .optional()?;
+            let Some((deleted_at_opt,)) = root_info else {
+                continue;
+            };
+            let rows: Vec<(String, i64)> = if let Some(ts) = deleted_at_opt {
+                let mut stmt = tx.prepare(
+                    "WITH RECURSIVE subtree(id, depth) AS (
+                         SELECT id, 0 FROM nodes WHERE id = ?1 AND deleted_at = ?2
+                         UNION ALL
+                         SELECT n.id, s.depth + 1
+                         FROM nodes n
+                         INNER JOIN subtree s ON n.parent_id = s.id
+                         WHERE n.deleted_at = ?2
+                     )
+                     SELECT id, depth FROM subtree",
+                )?;
+                stmt.query_map(params![root_id, ts], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = tx.prepare(
+                    "WITH RECURSIVE subtree(id, depth) AS (
+                         SELECT id, 0 FROM nodes WHERE id = ?1 AND deleted_at IS NULL
+                         UNION ALL
+                         SELECT n.id, s.depth + 1
+                         FROM nodes n
+                         INNER JOIN subtree s ON n.parent_id = s.id
+                         WHERE n.deleted_at IS NULL
+                     )
+                     SELECT id, depth FROM subtree",
+                )?;
+                stmt.query_map(params![root_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (id, depth) in rows {
+                let entry = target_depths.entry(id).or_insert(depth);
+                if depth > *entry {
+                    *entry = depth;
+                }
+            }
+        }
+
+        let outcome = execute_purge_tx(&tx, target_depths, now)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Mengosongkan seluruh item di Sampah secara permanen dan mengantrekan
+    /// penghapusan pesan blob orphan di Telegram ke `pending_telegram_deletes`.
+    pub fn empty_trash(&mut self, now: i64) -> Result<PurgeOutcome, DbError> {
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE trash_tree(id, depth) AS (
+                     SELECT n.id, 0
+                     FROM nodes n
+                     LEFT JOIN nodes p ON p.id = n.parent_id
+                     WHERE n.deleted_at IS NOT NULL
+                       AND (n.parent_id IS NULL OR p.id IS NULL OR p.deleted_at IS NULL)
+                     UNION ALL
+                     SELECT n.id, t.depth + 1
+                     FROM nodes n
+                     INNER JOIN trash_tree t ON n.parent_id = t.id
+                     WHERE n.deleted_at IS NOT NULL
+                 )
+                 SELECT id, depth FROM trash_tree",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut target_depths: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        for (id, depth) in rows {
+            let entry = target_depths.entry(id).or_insert(depth);
+            if depth > *entry {
+                *entry = depth;
+            }
+        }
+        let outcome = execute_purge_tx(&tx, target_depths, now)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Menambahkan sekumpulan `message_id` Telegram ke antrean hapus persisten.
+    pub fn enqueue_pending_telegram_deletes(
+        &self,
+        channel_id: i64,
+        message_ids: &[i64],
+        reason: &str,
+        now: i64,
+    ) -> Result<usize, DbError> {
+        let mut inserted = 0usize;
+        for &msg_id in message_ids {
+            let affected = self.conn.execute(
+                "INSERT OR IGNORE INTO pending_telegram_deletes (channel_id, message_id, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![channel_id, msg_id, reason, now],
+            )?;
+            inserted += affected;
+        }
+        Ok(inserted)
+    }
+
+    /// Mengembalikan daftar pesan Telegram yang menunggu dihapus.
+    pub fn list_pending_telegram_deletes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingTelegramDelete>, DbError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_id, message_id, reason, created_at, attempts, last_error
+             FROM pending_telegram_deletes
+             ORDER BY created_at ASC, message_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            Ok(PendingTelegramDelete {
+                channel_id: row.get(0)?,
+                message_id: row.get(1)?,
+                reason: row.get(2)?,
+                created_at: row.get(3)?,
+                attempts: row.get(4)?,
+                last_error: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Menghapus baris dari antrean setelah berhasil dihapus di Telegram.
+    pub fn remove_pending_telegram_deletes(
+        &self,
+        channel_id: i64,
+        message_ids: &[i64],
+    ) -> Result<usize, DbError> {
+        let mut removed = 0usize;
+        for &msg_id in message_ids {
+            removed += self.conn.execute(
+                "DELETE FROM pending_telegram_deletes WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, msg_id],
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// Mencatat kegagalan sementara pada antrean hapus Telegram.
+    pub fn record_pending_telegram_delete_error(
+        &self,
+        channel_id: i64,
+        message_ids: &[i64],
+        err: &str,
+    ) -> Result<(), DbError> {
+        for &msg_id in message_ids {
+            self.conn.execute(
+                "UPDATE pending_telegram_deletes
+                 SET attempts = attempts + 1, last_error = ?1
+                 WHERE channel_id = ?2 AND message_id = ?3",
+                params![err, channel_id, msg_id],
+            )?;
         }
         Ok(())
+    }
+
+    /// Menghitung jumlah pesan Telegram yang masih menunggu dihapus.
+    pub fn count_pending_telegram_deletes(&self) -> Result<usize, DbError> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM pending_telegram_deletes", [], |row| {
+                    row.get(0)
+                })?;
+        usize::try_from(count).map_err(|_| DbError::IntegerOverflow("pending_telegram_deletes"))
     }
 
     /// Mengembalikan rantai ancestor `[root, ..., node_id]` untuk breadcrumb UI.
@@ -1075,6 +1567,134 @@ impl VaultDb {
             .query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
         Ok(result.eq_ignore_ascii_case("ok"))
     }
+}
+
+fn execute_purge_tx(
+    tx: &rusqlite::Transaction<'_>,
+    target_depths: std::collections::HashMap<String, i64>,
+    now: i64,
+) -> Result<PurgeOutcome, DbError> {
+    if target_depths.is_empty() {
+        return Ok(PurgeOutcome::default());
+    }
+
+    // Re-parent setiap anak langsung yang TIDAK ikut terhapus ke root Vault
+    // agar FK `parent_id ON DELETE RESTRICT` selalu aman (mis. file yang dihapus
+    // lebih dulu pada timestamp berbeda atau anak aktif anomali dari versi lama).
+    for target_id in target_depths.keys() {
+        let children: Vec<(String, String, Option<i64>)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, name, deleted_at FROM nodes WHERE parent_id = ?1")?;
+            stmt.query_map(params![target_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (child_id, child_name, child_deleted_at) in children {
+            if target_depths.contains_key(&child_id) {
+                continue;
+            }
+            if let Some(ts) = child_deleted_at {
+                let mut next_ts = ts;
+                loop {
+                    let conflict: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id IS NULL AND name = ?1 AND deleted_at = ?2 AND id != ?3)",
+                        params![child_name, next_ts, child_id],
+                        |row| row.get(0),
+                    )?;
+                    if !conflict {
+                        break;
+                    }
+                    next_ts = next_ts.saturating_add(1);
+                }
+                tx.execute(
+                    "UPDATE nodes SET parent_id = NULL, deleted_at = ?1 WHERE id = ?2",
+                    params![next_ts, child_id],
+                )?;
+            } else {
+                let mut next_name = child_name.clone();
+                let mut idx = 1u32;
+                loop {
+                    let conflict: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id IS NULL AND name = ?1 COLLATE NOCASE AND deleted_at IS NULL AND id != ?2)",
+                        params![next_name, child_id],
+                        |row| row.get(0),
+                    )?;
+                    if !conflict {
+                        break;
+                    }
+                    next_name = format!("{child_name} (pulih {idx})");
+                    idx = idx.saturating_add(1);
+                }
+                tx.execute(
+                    "UPDATE nodes SET parent_id = NULL, name = ?1 WHERE id = ?2",
+                    params![next_name, child_id],
+                )?;
+            }
+        }
+    }
+
+    // Kumpulkan seluruh blob_id yang direferensikan oleh node target.
+    let mut candidate_blobs: std::collections::HashSet<[u8; BLOB_ID_LEN]> =
+        std::collections::HashSet::new();
+    for target_id in target_depths.keys() {
+        let mut stmt = tx.prepare("SELECT blob_id FROM file_extents WHERE node_id = ?1")?;
+        let blob_rows = stmt.query_map(params![target_id], |row| row.get::<_, Vec<u8>>(0))?;
+        for b in blob_rows {
+            let raw = b?;
+            if let Ok(arr) = <[u8; BLOB_ID_LEN]>::try_from(raw.as_slice()) {
+                candidate_blobs.insert(arr);
+            }
+        }
+    }
+
+    // Urutkan bottom-up (depth DESC) sebelum DELETE dari `nodes`.
+    let mut ordered: Vec<(String, i64)> = target_depths.into_iter().collect();
+    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut purged_node_ids = Vec::with_capacity(ordered.len());
+    for (id, _) in ordered {
+        tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
+        purged_node_ids.push(id);
+    }
+
+    // Cek total referensi tersisa (aktif + Sampah). Hanya ref_count == 0 yang orphan.
+    let mut orphan_blob_ids = Vec::new();
+    let mut queued_telegram_deletes = 0usize;
+    for blob_id in candidate_blobs {
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM file_extents WHERE blob_id = ?1",
+            params![blob_id.as_slice()],
+            |row| row.get(0),
+        )?;
+        if remaining == 0 {
+            let msg_ref: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT channel_id, message_id FROM blobs WHERE id = ?1",
+                    params![blob_id.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((channel_id, message_id)) = msg_ref {
+                tx.execute(
+                    "DELETE FROM blobs WHERE id = ?1",
+                    params![blob_id.as_slice()],
+                )?;
+                queued_telegram_deletes += tx.execute(
+                    "INSERT OR IGNORE INTO pending_telegram_deletes (channel_id, message_id, reason, created_at)
+                     VALUES (?1, ?2, 'blob', ?3)",
+                    params![channel_id, message_id, now],
+                )?;
+                orphan_blob_ids.push(blob_id);
+            }
+        }
+    }
+
+    Ok(PurgeOutcome {
+        purged_node_ids,
+        orphan_blob_ids,
+        queued_telegram_deletes,
+    })
 }
 
 fn matches_category(node: &NodeRecord, category: &str) -> bool {
@@ -1633,5 +2253,293 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soft_delete_folder_cascades_active_subtree_and_preserves_older_trashed_child() {
+        let db = VaultDb::open_in_memory().expect("open memory db");
+        let root_folder = db.create_folder(None, "Foto", 10).unwrap();
+        let sub_folder = db.create_folder(Some(&root_folder.id), "2026", 11).unwrap();
+        let active_file = db
+            .create_file_node(
+                Some(&sub_folder.id),
+                "a.jpg",
+                100,
+                Some("image/jpeg"),
+                &[1u8; 32],
+                12,
+            )
+            .unwrap();
+        let older_deleted = db
+            .create_file_node(
+                Some(&sub_folder.id),
+                "old.jpg",
+                200,
+                Some("image/jpeg"),
+                &[2u8; 32],
+                13,
+            )
+            .unwrap();
+
+        db.soft_delete_node(&older_deleted.id, 50).unwrap();
+        db.soft_delete_node(&root_folder.id, 100).unwrap();
+
+        assert_eq!(db.count_active_nodes().unwrap(), 0);
+        assert!(
+            db.list_nodes_filtered(None, Some("photos"), None)
+                .unwrap()
+                .is_empty()
+        );
+        // Timestamp anak yang sudah lebih dulu dihapus (50) tidak ditimpa menjadi 100.
+        assert_eq!(
+            db.get_node_any(&older_deleted.id)
+                .unwrap()
+                .unwrap()
+                .deleted_at,
+            Some(50)
+        );
+        assert_eq!(
+            db.get_node_any(&active_file.id)
+                .unwrap()
+                .unwrap()
+                .deleted_at,
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn list_trashed_nodes_shows_top_level_with_original_path_and_folder_summary() {
+        let db = VaultDb::open_in_memory().expect("open memory db");
+        let root = db.create_folder(None, "Arsip", 1).unwrap();
+        let child_dir = db.create_folder(Some(&root.id), "Liburan", 2).unwrap();
+        let f1 = db
+            .create_file_node(Some(&child_dir.id), "1.jpg", 300, None, &[3u8; 32], 3)
+            .unwrap();
+        let _f2 = db
+            .create_file_node(Some(&child_dir.id), "2.jpg", 700, None, &[4u8; 32], 4)
+            .unwrap();
+
+        db.soft_delete_node(&child_dir.id, 200).unwrap();
+        assert_eq!(db.count_trashed_top_level_nodes().unwrap(), 1);
+        let items = db.list_trashed_nodes(None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].node.id, child_dir.id);
+        assert_eq!(items[0].original_path, "Vault / Arsip");
+        assert_eq!(items[0].descendant_count, 2);
+        assert_eq!(items[0].total_size_bytes, 1000);
+
+        // Pencarian berdasarkan path asal atau nama.
+        assert_eq!(db.list_trashed_nodes(Some("arsip")).unwrap().len(), 1);
+        assert_eq!(db.list_trashed_nodes(Some("tidak-ada")).unwrap().len(), 0);
+        assert_eq!(
+            db.get_node_any(&f1.id).unwrap().unwrap().deleted_at,
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn restore_node_restores_matching_subtree_handles_missing_parent_and_name_collision() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let parent = db.create_folder(None, "Docs", 1).unwrap();
+        let folder = db.create_folder(Some(&parent.id), "Proyek", 2).unwrap();
+        let keep_in_trash = db
+            .create_file_node(Some(&folder.id), "lama.txt", 10, None, &[5u8; 32], 3)
+            .unwrap();
+        let restore_with_dir = db
+            .create_file_node(Some(&folder.id), "aktif.txt", 20, None, &[6u8; 32], 4)
+            .unwrap();
+
+        db.soft_delete_node(&keep_in_trash.id, 50).unwrap();
+        db.soft_delete_node(&folder.id, 100).unwrap();
+        // Hapus permanen parent sehingga fallback restore harus ke root Vault.
+        db.soft_delete_node(&parent.id, 150).unwrap();
+        db.purge_nodes(std::slice::from_ref(&parent.id), 160)
+            .unwrap();
+
+        // Buat folder aktif dengan nama sama di root untuk memicu resolusi bentrok nama.
+        db.create_folder(None, "Proyek", 170).unwrap();
+
+        let restored = db.restore_node(&folder.id, 200).unwrap();
+        assert_eq!(restored.parent_id, None);
+        assert_eq!(restored.name, "Proyek (pulih)");
+        assert!(db.get_node(&restore_with_dir.id).unwrap().is_some());
+        // File lama yang timestamp hapusnya berbeda tetap berada di Sampah.
+        assert!(db.get_node(&keep_in_trash.id).unwrap().is_none());
+        assert_eq!(
+            db.get_node_any(&keep_in_trash.id)
+                .unwrap()
+                .unwrap()
+                .deleted_at,
+            Some(50)
+        );
+
+        // Uji resolusi bentrok nama file dengan ekstensi.
+        let dup1 = db
+            .create_file_node(None, "laporan.pdf", 30, None, &[7u8; 32], 210)
+            .unwrap();
+        db.soft_delete_node(&dup1.id, 211).unwrap();
+        let _active_same = db
+            .create_file_node(None, "laporan.pdf", 30, None, &[8u8; 32], 212)
+            .unwrap();
+        let dup_restored = db.restore_node(&dup1.id, 213).unwrap();
+        assert_eq!(dup_restored.name, "laporan (pulih).pdf");
+    }
+
+    #[test]
+    fn purge_nodes_and_empty_trash_respect_fk_dedup_packfile_and_queue_telegram_deletes() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let dir = db.create_folder(None, "Bundle", 1).unwrap();
+
+        // 1. Blob mandiri non-duplikat (langsung orphan saat di-purge).
+        let solo_blob_id = [10u8; 32];
+        db.insert_blob(&BlobRecord {
+            id: solo_blob_id,
+            channel_id: 777,
+            message_id: 101,
+            nonce_prefix: [1u8; 16],
+            plain_size: 100,
+            cipher_size: 116,
+            is_packfile: false,
+            created_at: 1,
+        })
+        .unwrap();
+        let solo = db
+            .create_file_node(Some(&dir.id), "solo.mkv", 100, None, &[11u8; 32], 2)
+            .unwrap();
+        db.insert_file_extents(
+            &solo.id,
+            &[FileExtentRecord {
+                node_id: solo.id.clone(),
+                extent_index: 0,
+                blob_id: solo_blob_id,
+                blob_offset: 0,
+                length: 100,
+            }],
+        )
+        .unwrap();
+
+        // 2. Packfile berisi 2 file (hanya orphan setelah KEDUANYA dihapus permanen).
+        let pack_blob_id = [20u8; 32];
+        db.insert_blob(&BlobRecord {
+            id: pack_blob_id,
+            channel_id: 777,
+            message_id: 202,
+            nonce_prefix: [2u8; 16],
+            plain_size: 50,
+            cipher_size: 66,
+            is_packfile: true,
+            created_at: 1,
+        })
+        .unwrap();
+        let p1 = db
+            .create_file_node(None, "p1.jpg", 25, None, &[21u8; 32], 2)
+            .unwrap();
+        let p2 = db
+            .create_file_node(None, "p2.jpg", 25, None, &[22u8; 32], 2)
+            .unwrap();
+        db.insert_file_extents(
+            &p1.id,
+            &[FileExtentRecord {
+                node_id: p1.id.clone(),
+                extent_index: 0,
+                blob_id: pack_blob_id,
+                blob_offset: 0,
+                length: 25,
+            }],
+        )
+        .unwrap();
+        db.insert_file_extents(
+            &p2.id,
+            &[FileExtentRecord {
+                node_id: p2.id.clone(),
+                extent_index: 0,
+                blob_id: pack_blob_id,
+                blob_offset: 25,
+                length: 25,
+            }],
+        )
+        .unwrap();
+
+        // 3. Deduplikasi: 1 file aktif, 1 di Sampah.
+        let dedup_blob_id = [30u8; 32];
+        db.insert_blob(&BlobRecord {
+            id: dedup_blob_id,
+            channel_id: 777,
+            message_id: 303,
+            nonce_prefix: [3u8; 16],
+            plain_size: 40,
+            cipher_size: 56,
+            is_packfile: false,
+            created_at: 1,
+        })
+        .unwrap();
+        let d_active = db
+            .create_file_node(None, "copy1.bin", 40, None, &[31u8; 32], 2)
+            .unwrap();
+        let d_trash = db
+            .create_file_node(None, "copy2.bin", 40, None, &[31u8; 32], 2)
+            .unwrap();
+        for n in [&d_active, &d_trash] {
+            db.insert_file_extents(
+                &n.id,
+                &[FileExtentRecord {
+                    node_id: n.id.clone(),
+                    extent_index: 0,
+                    blob_id: dedup_blob_id,
+                    blob_offset: 0,
+                    length: 40,
+                }],
+            )
+            .unwrap();
+        }
+
+        // Purge folder berisi solo.mkv (bottom-up FK safe).
+        db.soft_delete_node(&dir.id, 100).unwrap();
+        // Pindahkan p1 dan d_trash ke sampah; p2 tetap aktif.
+        db.soft_delete_node(&p1.id, 101).unwrap();
+        db.soft_delete_node(&d_trash.id, 102).unwrap();
+
+        let empty_out = db.empty_trash(200).unwrap();
+        assert_eq!(empty_out.orphan_blob_ids, vec![solo_blob_id]);
+        assert_eq!(empty_out.queued_telegram_deletes, 1);
+        // pack_blob_id & dedup_blob_id masih dirujuk oleh p2 & d_active.
+        assert!(db.get_blob(&solo_blob_id).unwrap().is_none());
+        assert!(db.get_blob(&pack_blob_id).unwrap().is_some());
+        assert!(db.get_blob(&dedup_blob_id).unwrap().is_some());
+
+        // Sekarang hapus permanen p2 -> pack_blob_id ikut orphan!
+        let p2_out = db.purge_nodes(&[p2.id], 201).unwrap();
+        assert_eq!(p2_out.orphan_blob_ids, vec![pack_blob_id]);
+        assert!(db.get_blob(&pack_blob_id).unwrap().is_none());
+
+        let pending: Vec<i64> = db
+            .list_pending_telegram_deletes(50)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.message_id)
+            .collect();
+        assert_eq!(pending, vec![101, 202]);
+    }
+
+    #[test]
+    fn sanitize_for_snapshot_preserves_pending_telegram_deletes() {
+        let db = VaultDb::open_in_memory().expect("open memory db");
+        db.enqueue_pending_telegram_deletes(555, &[10, 20], "blob", 1000)
+            .unwrap();
+        db.insert_bot_worker(&BotWorkerRecord {
+            id: "b1".to_owned(),
+            display_name: "Bot".to_owned(),
+            bot_user_id: Some(1),
+            token_dpapi: vec![1, 2, 3],
+            enabled: true,
+            flood_until: None,
+            last_error: None,
+            created_at: 1000,
+        })
+        .unwrap();
+
+        db.sanitize_for_snapshot().unwrap();
+        assert!(db.list_bot_workers().unwrap().is_empty());
+        assert_eq!(db.count_pending_telegram_deletes().unwrap(), 2);
     }
 }

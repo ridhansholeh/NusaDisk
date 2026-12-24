@@ -16,10 +16,17 @@ pub enum ExplorerFilter {
     Photos,
     Videos,
     IsoArchives,
+    Trash,
 }
 
 impl ExplorerFilter {
-    pub const ALL: &'static [Self] = &[Self::All, Self::Photos, Self::Videos, Self::IsoArchives];
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Photos,
+        Self::Videos,
+        Self::IsoArchives,
+        Self::Trash,
+    ];
 
     pub fn label_key(self) -> TextKey {
         match self {
@@ -27,6 +34,7 @@ impl ExplorerFilter {
             Self::Photos => TextKey::NavPhotos,
             Self::Videos => TextKey::NavVideos,
             Self::IsoArchives => TextKey::NavIsoArchives,
+            Self::Trash => TextKey::NavTrash,
         }
     }
 
@@ -36,6 +44,7 @@ impl ExplorerFilter {
             Self::Photos => TextKey::ExplorerFilterPhotosDesc,
             Self::Videos => TextKey::ExplorerFilterVideosDesc,
             Self::IsoArchives => TextKey::ExplorerFilterIsoDesc,
+            Self::Trash => TextKey::ExplorerFilterTrashDesc,
         }
     }
 
@@ -45,6 +54,7 @@ impl ExplorerFilter {
             Self::Photos => "nav-filter-photos",
             Self::Videos => "nav-filter-videos",
             Self::IsoArchives => "nav-filter-iso-archives",
+            Self::Trash => "nav-filter-trash",
         }
     }
 }

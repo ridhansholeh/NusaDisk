@@ -192,6 +192,13 @@ impl VfsController {
         self.cache.clear_all();
     }
 
+    /// Menghapus cache disk & RAM untuk sekumpulan `blob_id` yang telah di-purge permanen.
+    pub fn evict_blobs(&self, blob_ids: &[[u8; nusadisk_core::crypto::BLOB_ID_LEN]]) {
+        for blob_id in blob_ids {
+            self.cache.evict_blob(blob_id);
+        }
+    }
+
     /// Memasang virtual drive `readonly` melalui driver WinFsp.
     pub fn mount(
         &mut self,

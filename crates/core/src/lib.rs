@@ -32,15 +32,17 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 pub use zeroize::Zeroizing;
 
-use crate::crypto::{KdfParams, RootKey};
-use crate::db::{BotWorkerRecord, NodeRecord, TransferDirection, TransferStatus, VaultDb};
+use crate::crypto::{BLOB_ID_LEN, KdfParams, RootKey};
+use crate::db::{
+    BotWorkerRecord, NodeRecord, TransferDirection, TransferStatus, TrashedNodeRecord, VaultDb,
+};
 use crate::packfile::{
     DEFAULT_PACKFILE_TARGET_BYTES, PACKFILE_FILE_THRESHOLD_BYTES, PackfileInput,
     upload_packfile_batch_streaming,
 };
 use crate::recovery::{
-    INDEX_SNAPSHOT_CAPTION_PREFIX, backup_index_snapshot, load_last_snapshot_meta,
-    restore_index_snapshot_to_path,
+    BACKUP_DEBOUNCE_SECS, INDEX_SNAPSHOT_CAPTION_PREFIX, META_PENDING_PIN_MSG_ID,
+    backup_index_snapshot_with_retention, load_last_snapshot_meta, restore_index_snapshot_to_path,
 };
 use crate::storage::{
     DEFAULT_MAX_BLOB_PLAIN_SIZE, StorageError, download_file_decrypted,
@@ -48,8 +50,8 @@ use crate::storage::{
     upload_file_encrypted_with_progress,
 };
 use crate::telegram::{
-    AuthChallenge, BlobTransport, GrammersTransport, QrPollOutcome, TelegramChannelInfo,
-    TelegramError, TelegramSessionState, clear_session_file,
+    AuthChallenge, BlobTransport, GrammersTransport, QrPollOutcome, TELEGRAM_DELETE_BATCH_SIZE,
+    TelegramChannelInfo, TelegramError, TelegramSessionState, clear_session_file,
 };
 use crate::thumbnail::decrypt_thumbnail;
 use crate::transfer::{
@@ -176,8 +178,14 @@ pub enum EngineCommand {
     },
     /// Ganti nama file/folder virtual.
     RenameNode { node_id: String, new_name: String },
-    /// Soft-delete node ke sampah.
+    /// Soft-delete node ke sampah (beserta seluruh subtree aktif).
     DeleteNode { node_id: String },
+    /// Pulihkan node (beserta subtree yang memiliki timestamp sama) dari sampah.
+    RestoreNode { node_id: String },
+    /// Hapus permanen sekumpulan node (aktif atau sampah) + antrekan hapus blob Telegram.
+    PurgeNodes { node_ids: Vec<String> },
+    /// Kosongkan seluruh isi sampah secara permanen + antrekan hapus blob Telegram.
+    EmptyTrash,
     /// Dekripsi dan kirim thumbnail WebP lokal untuk sekumpulan `node_ids`.
     LoadThumbnails { node_ids: Vec<String> },
     /// Masukkan sekumpulan file/folder lokal ke antrean upload terenkripsi.
@@ -327,6 +335,15 @@ impl fmt::Debug for EngineCommand {
                 .debug_struct("DeleteNode")
                 .field("node_id", node_id)
                 .finish(),
+            Self::RestoreNode { node_id } => f
+                .debug_struct("RestoreNode")
+                .field("node_id", node_id)
+                .finish(),
+            Self::PurgeNodes { node_ids } => f
+                .debug_struct("PurgeNodes")
+                .field("count", &node_ids.len())
+                .finish(),
+            Self::EmptyTrash => f.write_str("EmptyTrash"),
             Self::LoadThumbnails { node_ids } => f
                 .debug_struct("LoadThumbnails")
                 .field("count", &node_ids.len())
@@ -483,13 +500,17 @@ pub enum EngineEvent {
         parent_id: Option<String>,
         nodes: Vec<NodeRecord>,
     },
-    /// Snapshot Explorer lengkap (breadcrumb + node terfilter + total node aktif).
+    /// Snapshot Explorer lengkap (breadcrumb + node terfilter + item sampah + ringkasan).
     ExplorerSnapshot {
         parent_id: Option<String>,
         breadcrumbs: Vec<NodeRecord>,
         nodes: Vec<NodeRecord>,
+        trashed_items: Vec<TrashedNodeRecord>,
         total_active_nodes: usize,
+        trash_count: usize,
     },
+    /// Blob orphan yang telah dihapus permanen dari indeks (untuk eviction cache VFS).
+    BlobsPurged { blob_ids: Vec<[u8; BLOB_ID_LEN]> },
     /// Thumbnail WebP terdekripsi yang siap ditampilkan di Galeri.
     ThumbnailsLoaded {
         items: Vec<(String, u32, u32, Vec<u8>)>,
@@ -583,13 +604,21 @@ impl fmt::Debug for EngineEvent {
                 parent_id,
                 breadcrumbs,
                 nodes,
+                trashed_items,
                 total_active_nodes,
+                trash_count,
             } => f
                 .debug_struct("ExplorerSnapshot")
                 .field("parent_id", parent_id)
                 .field("breadcrumbs", &breadcrumbs.len())
                 .field("nodes", &nodes.len())
+                .field("trashed_items", &trashed_items.len())
                 .field("total_active_nodes", total_active_nodes)
+                .field("trash_count", trash_count)
+                .finish(),
+            Self::BlobsPurged { blob_ids } => f
+                .debug_struct("BlobsPurged")
+                .field("count", &blob_ids.len())
                 .finish(),
             Self::ThumbnailsLoaded { items } => f
                 .debug_struct("ThumbnailsLoaded")
@@ -827,9 +856,20 @@ enum InternalEvent {
         uploaded_any: bool,
     },
     TransferJobUploaded,
+    BackupDebounceElapsed,
     BackupFinished {
-        result: Result<(i64, i64), String>,
+        result: Result<(i64, i64, Option<u64>), String>,
     },
+    SnapshotPinRetryElapsed,
+    SnapshotPinRetryFinished {
+        retry_after_secs: Option<u64>,
+    },
+    TelegramDeleteDrainFinished {
+        deleted: usize,
+        remaining: usize,
+        retry_after_secs: Option<u64>,
+    },
+    TelegramDeleteRetryElapsed,
     RestoreFinished {
         channel: TelegramChannelInfo,
         result: Result<(RootKey, usize), String>,
@@ -876,6 +916,13 @@ struct EngineContext {
     transfer_task: Option<tokio::task::JoinHandle<()>>,
     backup_in_progress: bool,
     backup_pending: bool,
+    backup_pending_purge_old: bool,
+    backup_debounce_task: Option<tokio::task::JoinHandle<()>>,
+    pin_retry_in_progress: bool,
+    pin_retry_task: Option<tokio::task::JoinHandle<()>>,
+    delete_drain_in_progress: bool,
+    delete_drain_pending: bool,
+    delete_retry_task: Option<tokio::task::JoinHandle<()>>,
     last_filter: (Option<String>, Option<String>, Option<String>),
     vfs_settings: VfsSettings,
     status: EngineStatus,
@@ -1054,6 +1101,136 @@ impl EngineContext {
         }
     }
 
+    fn cancel_backup_debounce(&mut self) {
+        if let Some(handle) = self.backup_debounce_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn cancel_delete_retry(&mut self) {
+        if let Some(handle) = self.delete_retry_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn cancel_pin_retry(&mut self) {
+        if let Some(handle) = self.pin_retry_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn schedule_pin_retry(&mut self, delay_secs: u64, internal_tx: &Sender<InternalEvent>) {
+        self.cancel_pin_retry();
+        let tx = internal_tx.clone();
+        self.pin_retry_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay_secs.max(2))).await;
+            let _ = tx.send(InternalEvent::SnapshotPinRetryElapsed).await;
+        }));
+    }
+
+    fn spawn_pending_snapshot_pin_if_ready(&mut self, internal_tx: &Sender<InternalEvent>) {
+        if self.pin_retry_in_progress {
+            return;
+        }
+        if !matches!(self.session_state, TelegramSessionState::Connected { .. }) {
+            return;
+        }
+        let (Some(transport), Some(channel), Some(db)) = (
+            self.transport.clone(),
+            self.channel.clone(),
+            self.db.as_ref(),
+        ) else {
+            return;
+        };
+        if db
+            .get_meta(META_PENDING_PIN_MSG_ID)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return;
+        }
+        self.cancel_pin_retry();
+        self.pin_retry_in_progress = true;
+        let db_path = self.db_path.clone();
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            let target_id_opt = VaultDb::open_existing(&db_path)
+                .or_else(|_| VaultDb::open(&db_path))
+                .ok()
+                .and_then(|db| {
+                    let pending_id = db
+                        .get_meta(META_PENDING_PIN_MSG_ID)
+                        .ok()
+                        .flatten()
+                        .and_then(|b| b.try_into().ok())
+                        .map(i64::from_le_bytes)?;
+                    let latest_id = load_last_snapshot_meta(&db).1;
+                    Some(
+                        latest_id
+                            .filter(|&id| id > pending_id)
+                            .unwrap_or(pending_id),
+                    )
+                });
+            let retry_after_secs = if let Some(target_id) = target_id_opt {
+                match transport.pin_message(&channel, target_id).await {
+                    Ok(()) => {
+                        if let Ok(db) =
+                            VaultDb::open_existing(&db_path).or_else(|_| VaultDb::open(&db_path))
+                        {
+                            let _ = db.delete_meta(META_PENDING_PIN_MSG_ID);
+                        }
+                        if let Ok(list) = transport
+                            .list_snapshot_messages(&channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+                            .await
+                        {
+                            for msg in list
+                                .into_iter()
+                                .filter(|m| m.message_id != target_id && m.is_pinned)
+                                .take(crate::recovery::NORMAL_SNAPSHOT_RETENTION)
+                            {
+                                if let Err(err) =
+                                    transport.unpin_message(&channel, msg.message_id).await
+                                {
+                                    warn!(
+                                        ?err,
+                                        message_id = msg.message_id,
+                                        "failed to unpin older snapshot during pin retry"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        None
+                    }
+                    Err(TelegramError::FloodWait { seconds }) => Some(seconds.saturating_add(2)),
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            message_id = target_id,
+                            "retrying snapshot pin failed; will retry later"
+                        );
+                        Some(30)
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = tx
+                .send(InternalEvent::SnapshotPinRetryFinished { retry_after_secs })
+                .await;
+        });
+    }
+
+    fn schedule_debounced_backup(&mut self, internal_tx: &Sender<InternalEvent>) {
+        self.cancel_backup_debounce();
+        let tx = internal_tx.clone();
+        self.backup_debounce_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(BACKUP_DEBOUNCE_SECS)).await;
+            let _ = tx.send(InternalEvent::BackupDebounceElapsed).await;
+        }));
+    }
+
     async fn emit_explorer_snapshot(
         &self,
         parent_id: Option<String>,
@@ -1064,35 +1241,57 @@ impl EngineContext {
         let Some(db) = self.db.as_ref() else {
             return;
         };
-        let breadcrumbs = parent_id
-            .as_deref()
-            .and_then(|pid| db.list_ancestors(pid).ok())
-            .unwrap_or_default();
-        let nodes = match db.list_nodes_filtered(
-            parent_id.as_deref(),
-            category.as_deref(),
-            search.as_deref(),
-        ) {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = emit(
-                    event_tx,
-                    EngineEvent::VaultError {
-                        message: err.to_string(),
-                    },
-                )
-                .await;
-                return;
-            }
+        let is_trash = category.as_deref() == Some("trash");
+        let (breadcrumbs, nodes, trashed_items) = if is_trash {
+            let items = match db.list_trashed_nodes(search.as_deref()) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = emit(
+                        event_tx,
+                        EngineEvent::VaultError {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            (Vec::new(), Vec::new(), items)
+        } else {
+            let bc = parent_id
+                .as_deref()
+                .and_then(|pid| db.list_ancestors(pid).ok())
+                .unwrap_or_default();
+            let list = match db.list_nodes_filtered(
+                parent_id.as_deref(),
+                category.as_deref(),
+                search.as_deref(),
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = emit(
+                        event_tx,
+                        EngineEvent::VaultError {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            (bc, list, Vec::new())
         };
         let total_active_nodes = db.count_active_nodes().unwrap_or(0);
+        let trash_count = db.count_trashed_top_level_nodes().unwrap_or(0);
         let _ = emit(
             event_tx,
             EngineEvent::ExplorerSnapshot {
-                parent_id,
+                parent_id: if is_trash { None } else { parent_id },
                 breadcrumbs,
                 nodes,
+                trashed_items,
                 total_active_nodes,
+                trash_count,
             },
         )
         .await;
@@ -1108,13 +1307,18 @@ impl EngineContext {
         }
     }
 
-    async fn spawn_backup_if_ready(
+    async fn spawn_backup_now(
         &mut self,
+        purge_old_snapshots: bool,
         internal_tx: &Sender<InternalEvent>,
         event_tx: &Sender<EngineEvent>,
     ) {
+        self.cancel_backup_debounce();
         if self.backup_in_progress {
             self.backup_pending = true;
+            if purge_old_snapshots {
+                self.backup_pending_purge_old = true;
+            }
             return;
         }
         let (Some(root_key), Some(channel), Some(transport)) = (
@@ -1125,6 +1329,7 @@ impl EngineContext {
             return;
         };
         self.backup_pending = false;
+        self.backup_pending_purge_old = false;
         let key_bytes = *root_key.as_bytes();
         let db_path = self.db_path.clone();
         self.backup_in_progress = true;
@@ -1151,15 +1356,32 @@ impl EngineContext {
                 let rk = RootKey::from_bytes(key_bytes);
                 let result = rt_handle.block_on(async move {
                     match VaultDb::open(&db_path) {
-                        Ok(db) => backup_index_snapshot(
+                        Ok(db) => backup_index_snapshot_with_retention(
                             &db,
                             transport.as_ref(),
                             &rk,
                             &channel,
                             unix_now(),
+                            purge_old_snapshots,
                         )
                         .await
-                        .map(|out| (out.created_at, out.message_id))
+                        .map(|res| {
+                            info!(
+                                message_id = res.outcome.message_id,
+                                pinned = res.pinned,
+                                pin_retry_after_secs = ?res.pin_retry_after_secs,
+                                unpinned = res.unpinned_count,
+                                deleted_old = res.deleted_old_snapshots,
+                                queued_old = res.queued_old_snapshots,
+                                purge_old_snapshots,
+                                "index snapshot backup finished"
+                            );
+                            (
+                                res.outcome.created_at,
+                                res.outcome.message_id,
+                                res.pin_retry_after_secs,
+                            )
+                        })
                         .map_err(|e| e.to_string()),
                         Err(err) => Err(err.to_string()),
                     }
@@ -1167,6 +1389,128 @@ impl EngineContext {
                 let _ = tx.send_blocking(InternalEvent::BackupFinished { result });
             })
             .ok();
+    }
+
+    fn spawn_telegram_delete_drain_if_ready(&mut self, internal_tx: &Sender<InternalEvent>) {
+        if self.delete_drain_in_progress {
+            self.delete_drain_pending = true;
+            return;
+        }
+        if !matches!(self.session_state, TelegramSessionState::Connected { .. }) {
+            return;
+        }
+        let (Some(transport), Some(channel), Some(db)) = (
+            self.transport.clone(),
+            self.channel.clone(),
+            self.db.as_ref(),
+        ) else {
+            return;
+        };
+        if db.count_pending_telegram_deletes().unwrap_or(0) == 0 {
+            return;
+        }
+
+        self.cancel_delete_retry();
+        self.delete_drain_in_progress = true;
+        self.delete_drain_pending = false;
+        let db_path = self.db_path.clone();
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            let mut deleted_total = 0usize;
+            let mut retry_after_secs: Option<u64> = None;
+
+            loop {
+                let batch =
+                    match VaultDb::open_existing(&db_path).or_else(|_| VaultDb::open(&db_path)) {
+                        Ok(db) => db
+                            .list_pending_telegram_deletes(TELEGRAM_DELETE_BATCH_SIZE)
+                            .unwrap_or_default(),
+                        Err(err) => {
+                            warn!(?err, "failed to open DB for telegram delete drain");
+                            retry_after_secs = Some(30);
+                            break;
+                        }
+                    };
+                if batch.is_empty() {
+                    break;
+                }
+
+                let mut by_channel: HashMap<i64, Vec<i64>> = HashMap::new();
+                for item in batch {
+                    by_channel
+                        .entry(item.channel_id)
+                        .or_default()
+                        .push(item.message_id);
+                }
+
+                let mut hit_error = false;
+                for (ch_id, msg_ids) in by_channel {
+                    let target_channel = if ch_id == channel.channel_id {
+                        channel.clone()
+                    } else {
+                        TelegramChannelInfo {
+                            channel_id: ch_id,
+                            access_hash: 0,
+                            title: String::new(),
+                        }
+                    };
+                    match transport.delete_messages(&target_channel, &msg_ids).await {
+                        Ok(n) => {
+                            deleted_total = deleted_total.saturating_add(n);
+                            if let Ok(db) = VaultDb::open_existing(&db_path)
+                                .or_else(|_| VaultDb::open(&db_path))
+                            {
+                                let _ = db.remove_pending_telegram_deletes(ch_id, &msg_ids);
+                            }
+                        }
+                        Err(TelegramError::FloodWait { seconds }) => {
+                            let err_msg = format!("FLOOD_WAIT {seconds}s");
+                            if let Ok(db) = VaultDb::open_existing(&db_path)
+                                .or_else(|_| VaultDb::open(&db_path))
+                            {
+                                let _ = db.record_pending_telegram_delete_error(
+                                    ch_id, &msg_ids, &err_msg,
+                                );
+                            }
+                            retry_after_secs = Some(seconds.saturating_add(1).max(2));
+                            hit_error = true;
+                            break;
+                        }
+                        Err(err) => {
+                            let err_msg = err.to_string();
+                            if let Ok(db) = VaultDb::open_existing(&db_path)
+                                .or_else(|_| VaultDb::open(&db_path))
+                            {
+                                let _ = db.record_pending_telegram_delete_error(
+                                    ch_id, &msg_ids, &err_msg,
+                                );
+                            }
+                            warn!(?err, count = msg_ids.len(), "telegram delete drain failed");
+                            retry_after_secs = Some(30);
+                            hit_error = true;
+                            break;
+                        }
+                    }
+                }
+
+                if hit_error {
+                    break;
+                }
+            }
+
+            let remaining = VaultDb::open_existing(&db_path)
+                .or_else(|_| VaultDb::open(&db_path))
+                .ok()
+                .and_then(|db| db.count_pending_telegram_deletes().ok())
+                .unwrap_or(0);
+            let _ = tx
+                .send(InternalEvent::TelegramDeleteDrainFinished {
+                    deleted: deleted_total,
+                    remaining,
+                    retry_after_secs,
+                })
+                .await;
+        });
     }
 
     async fn start_transfer_worker_if_idle(
@@ -1464,6 +1808,13 @@ async fn run_engine_loop(
         transfer_task: None,
         backup_in_progress: false,
         backup_pending: false,
+        backup_pending_purge_old: false,
+        backup_debounce_task: None,
+        pin_retry_in_progress: false,
+        pin_retry_task: None,
+        delete_drain_in_progress: false,
+        delete_drain_pending: false,
+        delete_retry_task: None,
         last_filter: (None, Some("all".to_owned()), None),
         vfs_settings: vfs_settings.clone(),
         status: EngineStatus::default(),
@@ -1535,6 +1886,10 @@ async fn run_engine_loop(
                             )
                             .await;
                             let _ = emit(&event_tx, EngineEvent::Status(ctx.status.clone())).await;
+                            if matches!(ctx.session_state, TelegramSessionState::Connected { .. }) {
+                                ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                                ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                            }
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -1544,6 +1899,8 @@ async fn run_engine_loop(
                         } => {
                             ctx.mark_authorized(Some(api_id), user_display, &event_tx)
                                 .await;
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -1557,7 +1914,7 @@ async fn run_engine_loop(
                             let (p, c, s) = ctx.last_filter.clone();
                             ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
                             if uploaded_any {
-                                ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                                ctx.schedule_debounced_backup(&internal_tx);
                             }
                             if let Some(db) = ctx.db.as_ref()
                                 && db
@@ -1571,10 +1928,14 @@ async fn run_engine_loop(
                                     .await;
                             }
                         }
+                        InternalEvent::BackupDebounceElapsed => {
+                            ctx.backup_debounce_task = None;
+                            ctx.spawn_backup_now(false, &internal_tx, &event_tx).await;
+                        }
                         InternalEvent::BackupFinished { result } => {
                             ctx.backup_in_progress = false;
                             match result {
-                                Ok((at, msg_id)) => {
+                                Ok((at, msg_id, pin_retry_after_secs)) => {
                                     ctx.status.index_synced = true;
                                     let _ = emit(
                                         &event_tx,
@@ -1588,6 +1949,11 @@ async fn run_engine_loop(
                                     let _ =
                                         emit(&event_tx, EngineEvent::Status(ctx.status.clone()))
                                             .await;
+                                    if let Some(delay) = pin_retry_after_secs {
+                                        ctx.schedule_pin_retry(delay, &internal_tx);
+                                    } else {
+                                        ctx.cancel_pin_retry();
+                                    }
                                 }
                                 Err(message) => {
                                     warn!(?message, "index backup snapshot failed");
@@ -1610,9 +1976,52 @@ async fn run_engine_loop(
                                 }
                             }
                             if ctx.backup_pending {
+                                let purge_old = ctx.backup_pending_purge_old;
                                 ctx.backup_pending = false;
-                                ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                                ctx.backup_pending_purge_old = false;
+                                ctx.spawn_backup_now(purge_old, &internal_tx, &event_tx)
+                                    .await;
                             }
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                        }
+                        InternalEvent::SnapshotPinRetryElapsed => {
+                            ctx.pin_retry_task = None;
+                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                        }
+                        InternalEvent::SnapshotPinRetryFinished { retry_after_secs } => {
+                            ctx.pin_retry_in_progress = false;
+                            if let Some(delay) = retry_after_secs {
+                                ctx.schedule_pin_retry(delay, &internal_tx);
+                            } else {
+                                info!("pending index snapshot pinned successfully");
+                            }
+                        }
+                        InternalEvent::TelegramDeleteDrainFinished {
+                            deleted,
+                            remaining,
+                            retry_after_secs,
+                        } => {
+                            ctx.delete_drain_in_progress = false;
+                            if deleted > 0 {
+                                info!(deleted, remaining, "drained pending Telegram deletions");
+                            }
+                            if ctx.delete_drain_pending {
+                                ctx.delete_drain_pending = false;
+                                ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                            } else if remaining > 0
+                                && let Some(delay) = retry_after_secs
+                            {
+                                ctx.cancel_delete_retry();
+                                let tx = internal_tx.clone();
+                                ctx.delete_retry_task = Some(tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                                    let _ = tx.send(InternalEvent::TelegramDeleteRetryElapsed).await;
+                                }));
+                            }
+                        }
+                        InternalEvent::TelegramDeleteRetryElapsed => {
+                            ctx.delete_retry_task = None;
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
                         }
                         InternalEvent::RestoreFinished { channel, result } => match result {
                             Ok((root_key, node_count)) => {
@@ -1915,6 +2324,8 @@ async fn run_engine_loop(
                                 &event_tx,
                             )
                             .await;
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
                         }
                         let _ = emit(&event_tx, EngineEvent::TelegramAuthUpdated(challenge)).await;
                     }
@@ -1949,6 +2360,8 @@ async fn run_engine_loop(
                                 &event_tx,
                             )
                             .await;
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
                         }
                         let _ = emit(&event_tx, EngineEvent::TelegramAuthUpdated(challenge)).await;
                     }
@@ -2124,6 +2537,8 @@ async fn run_engine_loop(
                         if matches!(ctx.session_state, TelegramSessionState::Disconnected) {
                             ctx.spawn_session_check(&internal_tx, &event_tx).await;
                         } else {
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -2163,6 +2578,8 @@ async fn run_engine_loop(
                         if matches!(ctx.session_state, TelegramSessionState::Disconnected) {
                             ctx.spawn_session_check(&internal_tx, &event_tx).await;
                         } else {
+                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -2180,6 +2597,9 @@ async fn run_engine_loop(
             }
             EngineCommand::LockVault => {
                 ctx.cancel_transfer_worker();
+                ctx.cancel_backup_debounce();
+                ctx.cancel_pin_retry();
+                ctx.cancel_delete_retry();
                 ctx.shutdown_all_bots().await;
                 ctx.root_key = None;
                 ctx.sync_read_handle();
@@ -2231,7 +2651,7 @@ async fn run_engine_loop(
                     Ok(_) => {
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                        ctx.schedule_debounced_backup(&internal_tx);
                     }
                     Err(err) => {
                         let _ = emit(
@@ -2252,7 +2672,7 @@ async fn run_engine_loop(
                     Ok(_) => {
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                        ctx.schedule_debounced_backup(&internal_tx);
                     }
                     Err(err) => {
                         let _ = emit(
@@ -2273,7 +2693,90 @@ async fn run_engine_loop(
                     Ok(()) => {
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                        ctx.schedule_debounced_backup(&internal_tx);
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::RestoreNode { node_id } => {
+                let Some(db) = ctx.db.as_mut() else {
+                    continue;
+                };
+                match db.restore_node(&node_id, unix_now()) {
+                    Ok(_) => {
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.schedule_debounced_backup(&internal_tx);
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::PurgeNodes { node_ids } => {
+                let Some(db) = ctx.db.as_mut() else {
+                    continue;
+                };
+                match db.purge_nodes(&node_ids, unix_now()) {
+                    Ok(outcome) => {
+                        if !outcome.orphan_blob_ids.is_empty() {
+                            let _ = emit(
+                                &event_tx,
+                                EngineEvent::BlobsPurged {
+                                    blob_ids: outcome.orphan_blob_ids,
+                                },
+                            )
+                            .await;
+                        }
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                        ctx.spawn_backup_now(true, &internal_tx, &event_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &event_tx,
+                            EngineEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            EngineCommand::EmptyTrash => {
+                let Some(db) = ctx.db.as_mut() else {
+                    continue;
+                };
+                match db.empty_trash(unix_now()) {
+                    Ok(outcome) => {
+                        if !outcome.orphan_blob_ids.is_empty() {
+                            let _ = emit(
+                                &event_tx,
+                                EngineEvent::BlobsPurged {
+                                    blob_ids: outcome.orphan_blob_ids,
+                                },
+                            )
+                            .await;
+                        }
+                        let (p, c, s) = ctx.last_filter.clone();
+                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
+                        ctx.spawn_backup_now(true, &internal_tx, &event_tx).await;
                     }
                     Err(err) => {
                         let _ = emit(
@@ -2444,7 +2947,7 @@ async fn run_engine_loop(
                 ctx.emit_transfer_queue(&event_tx).await;
             }
             EngineCommand::BackupIndexNow => {
-                ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                ctx.spawn_backup_now(false, &internal_tx, &event_tx).await;
             }
             EngineCommand::CheckChannelSnapshot { channel } => {
                 let Some(transport) = ctx.transport.clone() else {
@@ -3032,7 +3535,7 @@ async fn run_engine_loop(
                 match res {
                     Ok(Ok(())) => {
                         let _ = emit(&event_tx, EngineEvent::PassphraseChanged).await;
-                        ctx.spawn_backup_if_ready(&internal_tx, &event_tx).await;
+                        ctx.spawn_backup_now(false, &internal_tx, &event_tx).await;
                     }
                     Ok(Err(err)) => {
                         let _ = emit(
@@ -3221,6 +3724,9 @@ async fn run_engine_loop(
             EngineCommand::Shutdown => {
                 info!("nusadisk-core Tokio engine shutting down");
                 ctx.cancel_transfer_worker();
+                ctx.cancel_backup_debounce();
+                ctx.cancel_pin_retry();
+                ctx.cancel_delete_retry();
                 ctx.cancel_reconnect();
                 ctx.cancel_qr_poll();
                 ctx.read_handle.set_session(None);
@@ -3646,7 +4152,7 @@ async fn run_transfer_worker(
                             }
                         }
                         Err(StorageError::Telegram(TelegramError::FloodWait { seconds })) => {
-                            let wait = seconds.clamp(1, 60);
+                            let wait = seconds.saturating_add(1).clamp(1, 3600);
                             wait_flood = Some(wait);
                             for job in &batch {
                                 let _ = db.update_transfer_job(
@@ -3684,7 +4190,15 @@ async fn run_transfer_worker(
                     let _ = emit(&ev_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
                 }
                 if let Some(wait) = wait_flood {
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    for _ in 0..wait {
+                        if batch
+                            .iter()
+                            .all(|j| ctrl_c.is_cancelled(&j.id) || ctrl_c.is_paused(&j.id))
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                     let requeued_snapshot = if let Ok(db) = open_transfer_db(&db_path_c) {
                         for job in &batch {
                             if !ctrl_c.is_cancelled(&job.id) && !ctrl_c.is_paused(&job.id) {
@@ -3987,7 +4501,7 @@ async fn run_transfer_worker(
                         None
                     }
                     Err(StorageError::Telegram(TelegramError::FloodWait { seconds })) => {
-                        let wait = seconds.clamp(1, 60);
+                        let wait = seconds.saturating_add(1).clamp(1, 3600);
                         if let Ok(db) = open_transfer_db(&db_path_c) {
                             let _ = db.update_transfer_job(
                                 &job.id,
@@ -4020,7 +4534,12 @@ async fn run_transfer_worker(
                 };
                 emit_queue_snapshot_from_path_with_metrics(&db_path_c, &metrics_c, &ev_tx).await;
                 if let Some(wait) = flood_wait_secs {
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    for _ in 0..wait {
+                        if ctrl_c.is_cancelled(&job.id) || ctrl_c.is_paused(&job.id) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                     if !ctrl_c.is_cancelled(&job.id) && !ctrl_c.is_paused(&job.id) {
                         if let Ok(db) = open_transfer_db(&db_path_c) {
                             let _ = db.update_transfer_job(

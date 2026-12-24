@@ -67,6 +67,7 @@ pub enum TextKey {
     NavPhotos,
     NavVideos,
     NavIsoArchives,
+    NavTrash,
     DrivePanelTitle,
     DriveLetterLabel,
     DriveStatusUnmounted,
@@ -87,6 +88,7 @@ pub enum TextKey {
     ExplorerFilterPhotosDesc,
     ExplorerFilterVideosDesc,
     ExplorerFilterIsoDesc,
+    ExplorerFilterTrashDesc,
     ExplorerPhaseNote,
     TransferQueueTitle,
     TransferQueueEmpty,
@@ -207,6 +209,21 @@ pub enum TextKey {
     DialogDetailsTitle,
     DialogDeleteConfirmTitle,
     DialogDeleteConfirmBody,
+    ActionMoveToTrash,
+    ActionRestore,
+    ActionDeletePermanently,
+    ActionEmptyTrash,
+    DialogDeletePermanentCheckbox,
+    DialogDeletePermanentWarning,
+    DialogPurgeConfirmTitle,
+    DialogEmptyTrashTitle,
+    DialogEmptyTrashBody,
+    TrashInfoBanner,
+    TrashEmptyTitle,
+    TrashEmptyBody,
+    TrashColOriginalLocation,
+    TrashColDeletedAt,
+    TrashFolderSummaryItems,
     ActionCreate,
     ActionSave,
     ActionCancel,
@@ -353,6 +370,7 @@ impl TextKey {
         Self::NavPhotos,
         Self::NavVideos,
         Self::NavIsoArchives,
+        Self::NavTrash,
         Self::DrivePanelTitle,
         Self::DriveLetterLabel,
         Self::DriveStatusUnmounted,
@@ -373,6 +391,7 @@ impl TextKey {
         Self::ExplorerFilterPhotosDesc,
         Self::ExplorerFilterVideosDesc,
         Self::ExplorerFilterIsoDesc,
+        Self::ExplorerFilterTrashDesc,
         Self::ExplorerPhaseNote,
         Self::TransferQueueTitle,
         Self::TransferQueueEmpty,
@@ -493,6 +512,21 @@ impl TextKey {
         Self::DialogDetailsTitle,
         Self::DialogDeleteConfirmTitle,
         Self::DialogDeleteConfirmBody,
+        Self::ActionMoveToTrash,
+        Self::ActionRestore,
+        Self::ActionDeletePermanently,
+        Self::ActionEmptyTrash,
+        Self::DialogDeletePermanentCheckbox,
+        Self::DialogDeletePermanentWarning,
+        Self::DialogPurgeConfirmTitle,
+        Self::DialogEmptyTrashTitle,
+        Self::DialogEmptyTrashBody,
+        Self::TrashInfoBanner,
+        Self::TrashEmptyTitle,
+        Self::TrashEmptyBody,
+        Self::TrashColOriginalLocation,
+        Self::TrashColDeletedAt,
+        Self::TrashFolderSummaryItems,
         Self::ActionCreate,
         Self::ActionSave,
         Self::ActionCancel,
@@ -653,6 +687,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::NavPhotos => "Foto",
         TextKey::NavVideos => "Video",
         TextKey::NavIsoArchives => "ISO & Arsip",
+        TextKey::NavTrash => "Sampah",
         TextKey::DrivePanelTitle => "Drive Virtual",
         TextKey::DriveLetterLabel => "Huruf Drive",
         TextKey::DriveStatusUnmounted => "Belum terpasang",
@@ -679,6 +714,9 @@ fn translate_id(key: TextKey) -> &'static str {
             "Koleksi video (seekable 1 MiB & thumbnail sidecar FFmpeg LGPL)."
         }
         TextKey::ExplorerFilterIsoDesc => "Image ISO dan arsip berukuran besar (chunk maks 1 GiB).",
+        TextKey::ExplorerFilterTrashDesc => {
+            "Item yang dihapus sementara. Pulihkan atau hapus permanen hingga ke Telegram."
+        }
         TextKey::ExplorerPhaseNote => "Mode fondasi Fase 0",
         TextKey::TransferQueueTitle => "Antrean Transfer",
         TextKey::TransferQueueEmpty => "Belum ada unggahan atau unduhan yang berjalan.",
@@ -833,8 +871,33 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::DialogDetailsTitle => "Detail Enkripsi & File",
         TextKey::DialogDeleteConfirmTitle => "Hapus item ini?",
         TextKey::DialogDeleteConfirmBody => {
-            "Item akan dipindahkan ke sampah logis di SQLite. Blob terenkripsi di Telegram tetap aman."
+            "Item akan dipindahkan ke menu Sampah dan dapat dipulihkan kapan saja. Blob terenkripsi di Telegram tetap aman sampai Anda menghapusnya secara permanen."
         }
+        TextKey::ActionMoveToTrash => "Pindahkan ke Sampah",
+        TextKey::ActionRestore => "Pulihkan",
+        TextKey::ActionDeletePermanently => "Hapus Permanen",
+        TextKey::ActionEmptyTrash => "Kosongkan Sampah",
+        TextKey::DialogDeletePermanentCheckbox => {
+            "Hapus permanen (juga hapus dari Telegram, tidak bisa dipulihkan)"
+        }
+        TextKey::DialogDeletePermanentWarning => {
+            "Item akan dihapus permanen dari indeks lokal dan snapshot lama akan dibersihkan. Pesan di Telegram dihapus bila tidak dipakai file lain atau packfile; jika sedang offline, penghapusan otomatis diantrekan."
+        }
+        TextKey::DialogPurgeConfirmTitle => "Hapus permanen item ini?",
+        TextKey::DialogEmptyTrashTitle => "Kosongkan seluruh Sampah?",
+        TextKey::DialogEmptyTrashBody => {
+            "Seluruh item di Sampah akan dihapus permanen beserta blob orphan di Telegram dan snapshot indeks lama. Tindakan ini tidak bisa dibatalkan."
+        }
+        TextKey::TrashInfoBanner => {
+            "Item di Sampah disimpan sampai Anda menghapusnya secara permanen."
+        }
+        TextKey::TrashEmptyTitle => "Sampah kosong",
+        TextKey::TrashEmptyBody => {
+            "Tidak ada item yang menunggu untuk dipulihkan atau dihapus permanen."
+        }
+        TextKey::TrashColOriginalLocation => "Lokasi Asal",
+        TextKey::TrashColDeletedAt => "Dihapus",
+        TextKey::TrashFolderSummaryItems => "item",
         TextKey::ActionCreate => "Buat",
         TextKey::ActionSave => "Simpan",
         TextKey::ActionCancel => "Batal",
@@ -998,6 +1061,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::NavPhotos => "Photos",
         TextKey::NavVideos => "Videos",
         TextKey::NavIsoArchives => "ISO & Archives",
+        TextKey::NavTrash => "Trash",
         TextKey::DrivePanelTitle => "Virtual Drive",
         TextKey::DriveLetterLabel => "Drive Letter",
         TextKey::DriveStatusUnmounted => "Unmounted",
@@ -1024,6 +1088,9 @@ fn translate_en(key: TextKey) -> &'static str {
             "Video collection (1 MiB seekable blocks & LGPL FFmpeg sidecar thumbnails)."
         }
         TextKey::ExplorerFilterIsoDesc => "ISO images and large archives (up to 1 GiB chunks).",
+        TextKey::ExplorerFilterTrashDesc => {
+            "Soft-deleted items. Restore or permanently delete them from Telegram."
+        }
         TextKey::ExplorerPhaseNote => "Phase 0 foundation mode",
         TextKey::TransferQueueTitle => "Transfer Queue",
         TextKey::TransferQueueEmpty => "No active uploads or downloads.",
@@ -1178,8 +1245,29 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::DialogDetailsTitle => "Encryption & File Details",
         TextKey::DialogDeleteConfirmTitle => "Delete this item?",
         TextKey::DialogDeleteConfirmBody => {
-            "The item will be soft-deleted from the local SQLite index. Encrypted blobs in Telegram remain intact."
+            "The item will be moved to Trash and can be restored anytime. Encrypted blobs in Telegram remain intact until permanently deleted."
         }
+        TextKey::ActionMoveToTrash => "Move to Trash",
+        TextKey::ActionRestore => "Restore",
+        TextKey::ActionDeletePermanently => "Delete Permanently",
+        TextKey::ActionEmptyTrash => "Empty Trash",
+        TextKey::DialogDeletePermanentCheckbox => {
+            "Delete permanently (also delete from Telegram, cannot be undone)"
+        }
+        TextKey::DialogDeletePermanentWarning => {
+            "The item will be permanently removed from the local index and old snapshots will be purged. Telegram messages are deleted when no other file or packfile references them; if offline, deletion is queued automatically."
+        }
+        TextKey::DialogPurgeConfirmTitle => "Permanently delete this item?",
+        TextKey::DialogEmptyTrashTitle => "Empty entire Trash?",
+        TextKey::DialogEmptyTrashBody => {
+            "All items in Trash will be permanently deleted along with orphan blobs in Telegram and old index snapshots. This cannot be undone."
+        }
+        TextKey::TrashInfoBanner => "Items in Trash are kept until you permanently delete them.",
+        TextKey::TrashEmptyTitle => "Trash is empty",
+        TextKey::TrashEmptyBody => "No items are waiting to be restored or permanently deleted.",
+        TextKey::TrashColOriginalLocation => "Original Location",
+        TextKey::TrashColDeletedAt => "Deleted",
+        TextKey::TrashFolderSummaryItems => "items",
         TextKey::ActionCreate => "Create",
         TextKey::ActionSave => "Save",
         TextKey::ActionCancel => "Cancel",

@@ -73,6 +73,7 @@ pub struct NusaDiskShell {
     backup_in_progress: bool,
     transfers_paused: bool,
     active_transfer_count: usize,
+    trash_count: usize,
     update_state: UpdateState,
     update_banner_dismissed: bool,
     auto_update_triggered: bool,
@@ -304,6 +305,7 @@ impl NusaDiskShell {
             backup_in_progress: false,
             transfers_paused: false,
             active_transfer_count: 0,
+            trash_count: 0,
             update_state: UpdateState::Idle,
             update_banner_dismissed: false,
             auto_update_triggered: false,
@@ -523,8 +525,11 @@ impl NusaDiskShell {
                 parent_id,
                 breadcrumbs,
                 nodes,
+                trashed_items,
                 total_active_nodes,
+                trash_count,
             } => {
+                self.trash_count = trash_count;
                 if let VaultState::Unlocked { channel, .. } = &self.vault_state {
                     self.vault_state = VaultState::Unlocked {
                         channel: channel.clone(),
@@ -532,9 +537,14 @@ impl NusaDiskShell {
                     };
                 }
                 self.explorer.update(cx, |panel, cx| {
-                    panel.on_explorer_snapshot(parent_id, breadcrumbs, nodes, cx);
+                    panel.on_explorer_snapshot(parent_id, breadcrumbs, nodes, trashed_items, cx);
                 });
                 cx.notify();
+            }
+            EngineEvent::BlobsPurged { blob_ids } => {
+                if let Ok(vfs) = self.vfs.lock() {
+                    vfs.evict_blobs(&blob_ids);
+                }
             }
             EngineEvent::ThumbnailsLoaded { items } => {
                 self.explorer.update(cx, |panel, cx| {
@@ -1032,6 +1042,7 @@ impl NusaDiskShell {
             ExplorerFilter::Photos => LucideIcon::Image,
             ExplorerFilter::Videos => LucideIcon::Video,
             ExplorerFilter::IsoArchives => LucideIcon::Archive,
+            ExplorerFilter::Trash => LucideIcon::Trash,
         }
     }
 
@@ -1205,7 +1216,16 @@ impl NusaDiskShell {
 
         let mut nav_list = v_flex().gap_1();
         for &filter in ExplorerFilter::ALL {
+            if filter == ExplorerFilter::Trash {
+                nav_list =
+                    nav_list.child(div().my_1().mx_2().h(px(1.0)).bg(cx.theme().sidebar_border));
+            }
             let selected = active_filter == filter;
+            let label = if filter == ExplorerFilter::Trash && self.trash_count > 0 {
+                format!("{} ({})", tr(cx, filter.label_key()), self.trash_count)
+            } else {
+                tr(cx, filter.label_key()).to_owned()
+            };
             nav_list = nav_list.child(
                 Button::new(filter.element_id())
                     .w_full()
@@ -1214,7 +1234,7 @@ impl NusaDiskShell {
                     .cursor_pointer()
                     .selected(selected)
                     .icon(Self::filter_icon(filter))
-                    .label(tr(cx, filter.label_key()))
+                    .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| this.select_filter(filter, cx))),
             );
         }

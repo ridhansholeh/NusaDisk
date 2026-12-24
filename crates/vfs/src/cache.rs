@@ -236,6 +236,25 @@ impl EncryptedLruDiskCache {
         }
     }
 
+    /// Menghapus seluruh blok cache disk milik `blob_id` tertentu.
+    pub fn evict_blob(&self, blob_id: &[u8; BLOB_ID_LEN]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let keys: Vec<BlockKey> = inner
+                .entries
+                .keys()
+                .filter(|k| &k.blob_id == blob_id)
+                .copied()
+                .collect();
+            for key in keys {
+                if let Some(sz) = inner.entries.remove(&key) {
+                    inner.used_bytes = inner.used_bytes.saturating_sub(sz);
+                }
+                inner.lru_order.retain(|k| k != &key);
+                let _ = fs::remove_file(inner.cache_dir.join(key.filename()));
+            }
+        }
+    }
+
     pub fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             for key in inner.entries.keys() {
@@ -324,6 +343,14 @@ impl HotPlaintextCache {
             inner.order.push_back(key);
         }
         wrapped
+    }
+
+    /// Menghapus seluruh blok RAM hot cache milik `blob_id` tertentu.
+    pub fn evict_blob(&self, blob_id: &[u8; BLOB_ID_LEN]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.retain(|k, _| &k.blob_id != blob_id);
+            inner.order.retain(|k| &k.blob_id != blob_id);
+        }
     }
 
     pub fn clear(&self) {
@@ -437,6 +464,12 @@ impl CachedBlockReader {
     pub fn clear_all(&self) {
         self.hot.clear();
         self.disk.clear();
+    }
+
+    /// Menghapus seluruh cache disk & RAM milik `blob_id` (dipanggil saat blob di-purge).
+    pub fn evict_blob(&self, blob_id: &[u8; BLOB_ID_LEN]) {
+        self.hot.evict_blob(blob_id);
+        self.disk.evict_blob(blob_id);
     }
 
     fn mark_prefetch_in_flight(&self, key: BlockKey) -> bool {
@@ -782,6 +815,43 @@ mod tests {
             &payload[offset as usize..offset as usize + 512]
         );
         assert_eq!(transport.download_call_count(), calls_after_prefetch);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_blob_removes_only_target_blob_from_disk_and_hot_cache() {
+        let dir = temp_cache_dir("evict-blob");
+        let reader = CachedBlockReader::new(dir.clone(), 1024 * 1024);
+        let target = [0xAAu8; 32];
+        let keep = [0xBBu8; 32];
+        let kt0 = BlockKey {
+            blob_id: target,
+            block_index: 0,
+        };
+        let kt1 = BlockKey {
+            blob_id: target,
+            block_index: 1,
+        };
+        let kk0 = BlockKey {
+            blob_id: keep,
+            block_index: 0,
+        };
+
+        reader.disk.put(kt0, b"aaaa");
+        reader.disk.put(kt1, b"bbbb");
+        reader.disk.put(kk0, b"cccc");
+        reader.hot.put(kt0, b"plain-a".to_vec());
+        reader.hot.put(kk0, b"plain-c".to_vec());
+
+        reader.evict_blob(&target);
+
+        assert!(!reader.disk.contains(&kt0));
+        assert!(!reader.disk.contains(&kt1));
+        assert!(reader.disk.contains(&kk0));
+        assert!(reader.hot.get(&kt0).is_none());
+        assert!(reader.hot.get(&kk0).is_some());
+        assert_eq!(reader.stats().used_bytes, 4);
 
         let _ = fs::remove_dir_all(&dir);
     }
