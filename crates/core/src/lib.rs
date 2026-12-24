@@ -179,6 +179,13 @@ pub enum EngineCommand {
     },
     /// Ganti nama file/folder virtual.
     RenameNode { node_id: String, new_name: String },
+    /// Pindahkan sekumpulan node ke folder lain (`None` = root vault).
+    MoveNodes {
+        node_ids: Vec<String>,
+        target_parent_id: Option<String>,
+    },
+    /// Minta seluruh folder aktif untuk dialog "Pindahkan ke…".
+    ListAllFolders,
     /// Soft-delete node ke sampah (beserta seluruh subtree aktif).
     DeleteNode { node_id: String },
     /// Pulihkan node (beserta subtree yang memiliki timestamp sama) dari sampah.
@@ -332,6 +339,15 @@ impl fmt::Debug for EngineCommand {
                 .field("node_id", node_id)
                 .field("new_name", new_name)
                 .finish(),
+            Self::MoveNodes {
+                node_ids,
+                target_parent_id,
+            } => f
+                .debug_struct("MoveNodes")
+                .field("count", &node_ids.len())
+                .field("target_parent_id", target_parent_id)
+                .finish(),
+            Self::ListAllFolders => f.write_str("ListAllFolders"),
             Self::DeleteNode { node_id } => f
                 .debug_struct("DeleteNode")
                 .field("node_id", node_id)
@@ -510,6 +526,16 @@ pub enum EngineEvent {
         vault_stats: VaultStats,
         trash_count: usize,
     },
+    /// Pemindahan node selesai; `renamed` berisi nama baru item yang bentrok.
+    NodesMoved { renamed: Vec<String> },
+    /// Pemindahan node ditolak; tidak ada node yang berpindah.
+    MoveNodesFailed {
+        /// Folder dipindahkan ke dirinya sendiri atau ke subfoldernya.
+        into_descendant: bool,
+        message: String,
+    },
+    /// Seluruh folder aktif di vault, terurut menurut nama.
+    AllFoldersListed { folders: Vec<NodeRecord> },
     /// Blob orphan yang telah dihapus permanen dari indeks (untuk eviction cache VFS).
     BlobsPurged { blob_ids: Vec<[u8; BLOB_ID_LEN]> },
     /// Thumbnail WebP terdekripsi yang siap ditampilkan di Galeri.
@@ -616,6 +642,22 @@ impl fmt::Debug for EngineEvent {
                 .field("trashed_items", &trashed_items.len())
                 .field("vault_stats", vault_stats)
                 .field("trash_count", trash_count)
+                .finish(),
+            Self::NodesMoved { renamed } => f
+                .debug_struct("NodesMoved")
+                .field("renamed", &renamed.len())
+                .finish(),
+            Self::MoveNodesFailed {
+                into_descendant,
+                message,
+            } => f
+                .debug_struct("MoveNodesFailed")
+                .field("into_descendant", into_descendant)
+                .field("message", message)
+                .finish(),
+            Self::AllFoldersListed { folders } => f
+                .debug_struct("AllFoldersListed")
+                .field("count", &folders.len())
                 .finish(),
             Self::BlobsPurged { blob_ids } => f
                 .debug_struct("BlobsPurged")
@@ -2693,6 +2735,45 @@ async fn run_engine_loop(
                     }
                 }
             }
+            EngineCommand::MoveNodes {
+                node_ids,
+                target_parent_id,
+            } => {
+                let Some(db) = ctx.db.as_mut() else {
+                    continue;
+                };
+                let event = match db.move_nodes(&node_ids, target_parent_id.as_deref(), unix_now())
+                {
+                    Ok(outcome) => {
+                        if outcome.moved_count > 0 {
+                            ctx.schedule_debounced_backup(&internal_tx);
+                        }
+                        EngineEvent::NodesMoved {
+                            renamed: outcome.renamed,
+                        }
+                    }
+                    Err(err) => EngineEvent::MoveNodesFailed {
+                        into_descendant: matches!(err, db::DbError::MoveIntoDescendant(_)),
+                        message: err.to_string(),
+                    },
+                };
+                // Juga setelah gagal: penyebabnya bisa tampilan yang sudah usang.
+                let (p, c, s) = ctx.last_filter.clone();
+                ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                let _ = emit(&event_tx, event).await;
+            }
+            EngineCommand::ListAllFolders => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                let event = match db.list_all_folders() {
+                    Ok(folders) => EngineEvent::AllFoldersListed { folders },
+                    Err(err) => EngineEvent::VaultError {
+                        message: err.to_string(),
+                    },
+                };
+                let _ = emit(&event_tx, event).await;
+            }
             EngineCommand::DeleteNode { node_id } => {
                 let Some(db) = ctx.db.as_ref() else {
                     continue;
@@ -4746,6 +4827,66 @@ mod tests {
             _ => None,
         });
         assert_eq!((stats.active_folder_count, stats.active_file_count), (1, 0));
+
+        // Pindah node: hasil, snapshot segar, dan penolakan siklus.
+        for name in ["Album", "foto"] {
+            engine
+                .send(EngineCommand::CreateFolder {
+                    parent_id: None,
+                    name: name.to_owned(),
+                })
+                .unwrap();
+        }
+        engine.send(EngineCommand::ListAllFolders).unwrap();
+        let folders = recv_matching(&events, |ev| match ev {
+            EngineEvent::AllFoldersListed { folders } => Some(folders),
+            _ => None,
+        });
+        let folder_id = |name: &str| {
+            let found = folders.iter().find(|f| f.name == name);
+            found.expect(name).id.clone()
+        };
+        let (album, foto, foto_lower) = (folder_id("Album"), folder_id("Foto"), folder_id("foto"));
+        let move_into_album = |node_id: &String| {
+            engine
+                .send(EngineCommand::MoveNodes {
+                    node_ids: vec![node_id.clone()],
+                    target_parent_id: Some(album.clone()),
+                })
+                .unwrap();
+        };
+        move_into_album(&foto);
+        let left = recv_matching(&events, |ev| match ev {
+            EngineEvent::ExplorerSnapshot { nodes, .. } if nodes.len() == 2 => Some(nodes),
+            _ => None,
+        });
+        assert!(left.iter().all(|n| n.id != foto));
+        move_into_album(&foto_lower);
+        let renamed = recv_matching(&events, |ev| match ev {
+            EngineEvent::NodesMoved { renamed } if !renamed.is_empty() => Some(renamed),
+            _ => None,
+        });
+        assert_eq!(renamed, ["foto (2)"]);
+        move_into_album(&album);
+        let into_descendant = recv_matching(&events, |ev| match ev {
+            EngineEvent::MoveNodesFailed {
+                into_descendant, ..
+            } => Some(into_descendant),
+            _ => None,
+        });
+        assert!(into_descendant);
+        engine
+            .send(EngineCommand::ListNodesFiltered {
+                parent_id: None,
+                category: None,
+                search: None,
+            })
+            .unwrap();
+        let stats = recv_matching(&events, |ev| match ev {
+            EngineEvent::ExplorerSnapshot { vault_stats, .. } => Some(vault_stats),
+            _ => None,
+        });
+        assert_eq!(stats.active_folder_count, 3);
 
         // Lock vault.
         engine.send(EngineCommand::LockVault).unwrap();

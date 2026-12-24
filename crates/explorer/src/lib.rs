@@ -5,6 +5,8 @@
 //! upload dari Windows Explorer, serta
 //! dialog Buat Folder, Ganti Nama, Detail Enkripsi, dan Hapus (soft-delete).
 
+mod move_picker;
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
@@ -12,8 +14,8 @@ use std::sync::Arc;
 
 use gpui_kit::{
     AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
@@ -38,6 +40,8 @@ use nusadisk_shared::{
     ExplorerFilter, TextKey, current_locale, format_bytes, format_unix_timestamp, tr,
 };
 
+use move_picker::{DragPreview, DraggedNodes, MovePicker, can_move_into};
+
 type CommandSink = Rc<dyn Fn(EngineCommand)>;
 type OpenInDriveSink = Rc<dyn Fn(String)>;
 
@@ -52,6 +56,14 @@ enum ViewMode {
 struct DropTarget {
     parent_id: Option<String>,
     name: SharedString,
+}
+
+/// Hasil pemindahan terakhir yang perlu diketahui pengguna.
+enum MoveNotice {
+    /// Nama baru item yang bentrok di folder tujuan.
+    Renamed(Vec<String>),
+    IntoDescendant,
+    Failed(String),
 }
 
 /// Panel utama Explorer & Galeri yang dimiliki sebagai `Entity<ExplorerPanel>`.
@@ -69,6 +81,9 @@ pub struct ExplorerPanel {
     mounted_drive: Option<char>,
     drop_target: Option<DropTarget>,
     self_drive_warning: bool,
+    move_notice: Option<MoveNotice>,
+    /// Dialog "Pindahkan ke…" yang menunggu daftar folder.
+    move_picker: Option<WeakEntity<MovePicker>>,
     send_command: CommandSink,
     on_open_in_drive: Option<OpenInDriveSink>,
     _search_sub: Subscription,
@@ -102,6 +117,8 @@ impl ExplorerPanel {
             mounted_drive: None,
             drop_target: None,
             self_drive_warning: false,
+            move_notice: None,
+            move_picker: None,
             send_command,
             on_open_in_drive: None,
             _search_sub: search_sub,
@@ -126,6 +143,7 @@ impl ExplorerPanel {
     pub fn set_filter(&mut self, filter: ExplorerFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
+            self.move_notice = None;
             if filter == ExplorerFilter::Photos {
                 self.view_mode = ViewMode::Gallery;
             } else if filter == ExplorerFilter::Trash {
@@ -216,7 +234,47 @@ impl ExplorerPanel {
         cx.notify();
     }
 
+    pub fn on_nodes_moved(&mut self, renamed: Vec<String>, cx: &mut Context<Self>) {
+        self.move_notice = (!renamed.is_empty()).then_some(MoveNotice::Renamed(renamed));
+        cx.notify();
+    }
+
+    pub fn on_move_failed(
+        &mut self,
+        into_descendant: bool,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_notice = Some(if into_descendant {
+            MoveNotice::IntoDescendant
+        } else {
+            MoveNotice::Failed(message)
+        });
+        cx.notify();
+    }
+
+    pub fn on_all_folders_listed(&mut self, folders: Vec<NodeRecord>, cx: &mut Context<Self>) {
+        if let Some(picker) = self.move_picker.take().and_then(|p| p.upgrade()) {
+            picker.update(cx, |picker, cx| picker.set_folders(folders, cx));
+        }
+    }
+
+    fn move_nodes(
+        &mut self,
+        nodes: &[NodeRecord],
+        target_parent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_notice = None;
+        cx.notify();
+        (self.send_command)(EngineCommand::MoveNodes {
+            node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            target_parent_id,
+        });
+    }
+
     fn navigate_to(&mut self, parent_id: Option<String>, cx: &mut Context<Self>) {
+        self.move_notice = None;
         self.current_parent_id = parent_id;
         self.filter = ExplorerFilter::All;
         self.refresh(cx);
@@ -273,7 +331,8 @@ impl ExplorerPanel {
         }
     }
 
-    /// Menjadikan `element` tujuan drop untuk satu folder. GPUI mengirim drop ke
+    /// Menjadikan `element` tujuan drop untuk satu folder, baik untuk file dari
+    /// luar maupun item vault yang ditarik di dalam aplikasi. GPUI mengirim drop ke
     /// elemen terdalam lalu menghentikan propagasi, jadi area luar tidak ikut
     /// mengantrekan file yang sama.
     fn folder_drop_target<E: gpui_kit::InteractiveElement + gpui_kit::Styled>(
@@ -287,6 +346,7 @@ impl ExplorerPanel {
             parent_id: parent_id.clone(),
             name: name.into(),
         };
+        let (allowed_id, move_id) = (parent_id.clone(), parent_id.clone());
         let highlighted = self.drop_blocked_reason().is_none()
             && self
                 .drop_target
@@ -303,6 +363,19 @@ impl ExplorerPanel {
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                 this.drop_files(paths, parent_id.clone(), cx);
+            }))
+            .can_drop(move |dragged, _, _| {
+                dragged
+                    .downcast_ref::<DraggedNodes>()
+                    .is_none_or(|nodes| can_move_into(&nodes.0, allowed_id.as_deref()))
+            })
+            .drag_over::<DraggedNodes>(|style, _, _, cx| {
+                style
+                    .bg(cx.theme().primary.opacity(0.15))
+                    .border_color(cx.theme().primary)
+            })
+            .on_drop(cx.listener(move |this, nodes: &DraggedNodes, _, cx| {
+                this.move_nodes(&nodes.0, move_id.clone(), cx);
             }));
         if highlighted {
             element
@@ -504,6 +577,88 @@ impl ExplorerPanel {
                         ),
                 )
         });
+    }
+
+    fn open_move_dialog(
+        &mut self,
+        nodes: Vec<NodeRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = tr(cx, TextKey::ActionMoveTo);
+        let confirm_label = tr(cx, TextKey::DialogMoveConfirm);
+        let cancel_label = tr(cx, TextKey::ActionCancel);
+        let panel = cx.entity().downgrade();
+        let picker = cx.new(|cx| MovePicker::new(nodes, window, cx));
+        self.move_picker = Some(picker.downgrade());
+        (self.send_command)(EngineCommand::ListAllFolders);
+
+        let content = picker.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let target_id = content.read(cx).selected_target().map(|t| t.id.clone());
+            let panel = panel.clone();
+            let picker = content.clone();
+            dialog.title(title).child(content.clone()).footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("dlg-mv-cancel")
+                            .cursor_pointer()
+                            .label(cancel_label)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("dlg-mv-confirm")
+                            .debug_selector(|| "move-confirm".to_owned())
+                            .primary()
+                            .disabled(target_id.is_none())
+                            .when(target_id.is_some(), |b| b.cursor_pointer())
+                            .label(confirm_label)
+                            .on_click(move |_, window, cx| {
+                                let Some(target_id) = target_id.clone() else {
+                                    return;
+                                };
+                                let nodes = picker.read(cx).nodes.clone();
+                                let _ = panel.update(cx, |panel, cx| {
+                                    panel.move_nodes(&nodes, target_id, cx);
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+        });
+        picker.update(cx, |picker, cx| picker.focus_search(window, cx));
+    }
+
+    /// Banner hasil pemindahan: nama yang diganti atau alasan penolakan.
+    fn render_move_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let id = "move-notice";
+        let alert = match self.move_notice.as_ref()? {
+            MoveNotice::Renamed(names) => {
+                let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                let more = match names.len().saturating_sub(3) {
+                    0 => String::new(),
+                    rest => format!(" (+{rest})"),
+                };
+                let label = tr(cx, TextKey::ExplorerMoveRenamed);
+                Alert::info(id, format!("{label} {shown}{more}"))
+            }
+            MoveNotice::IntoDescendant => {
+                Alert::warning(id, tr(cx, TextKey::ExplorerMoveErrorCycle))
+            }
+            MoveNotice::Failed(message) => Alert::error(
+                id,
+                format!("{} {message}", tr(cx, TextKey::ExplorerMoveError)),
+            ),
+        };
+        Some(
+            div()
+                .px_4()
+                .pt_2()
+                .child(alert.on_close(cx.listener(|this, _, _, cx| {
+                    this.move_notice = None;
+                    cx.notify();
+                }))),
+        )
     }
 
     fn open_details_dialog(&self, node: NodeRecord, window: &mut Window, cx: &mut Context<Self>) {
@@ -865,6 +1020,7 @@ impl ExplorerPanel {
             let dt_id = SharedString::from(format!("node-dt-{}", node.id));
             let del_id = SharedString::from(format!("node-del-{}", node.id));
             let node_main = node.clone();
+            let node_mv = node.clone();
             let node_dl = node.clone();
             let node_rn = node.clone();
             let node_dt = node.clone();
@@ -905,6 +1061,8 @@ impl ExplorerPanel {
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("node-main-{}", node.id)))
+                            .debug_selector(|| format!("drag-{}", node.id))
+                            .on_drag(DraggedNodes(vec![node.clone()]), new_drag_preview)
                             .flex_1()
                             .min_w_0()
                             .items_center()
@@ -1005,6 +1163,18 @@ impl ExplorerPanel {
                                     })),
                             )
                             .child(
+                                Button::new(SharedString::from(format!("node-mv-{}", node.id)))
+                                    .debug_selector(|| format!("move-{}", node.id))
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(LucideIcon::FolderInput)
+                                    .tooltip(tr(cx, TextKey::ActionMoveTo))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_move_dialog(vec![node_mv.clone()], window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new(dt_id)
                                     .xsmall()
                                     .ghost()
@@ -1044,6 +1214,7 @@ impl ExplorerPanel {
             let is_folder = node.kind == NodeKind::Folder;
             let card_id = SharedString::from(format!("gal-{}", node.id));
             let node_open = node.clone();
+            let node_mv = node.clone();
             let node_rn = node.clone();
             let node_dl = node.clone();
             let node_del = node.clone();
@@ -1110,6 +1281,8 @@ impl ExplorerPanel {
                     .child(
                         v_flex()
                             .id(SharedString::from(format!("gal-open-{}", node.id)))
+                            .debug_selector(|| format!("drag-{}", node.id))
+                            .on_drag(DraggedNodes(vec![node.clone()]), new_drag_preview)
                             .w_full()
                             .gap_2()
                             .cursor_pointer()
@@ -1199,6 +1372,22 @@ impl ExplorerPanel {
                                             })),
                                         )
                                     })
+                                    .child(
+                                        Button::new(SharedString::from(format!("gmv-{}", node.id)))
+                                            .debug_selector(|| format!("move-{}", node.id))
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .icon(LucideIcon::FolderInput)
+                                            .tooltip(tr(cx, TextKey::ActionMoveTo))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_move_dialog(
+                                                    vec![node_mv.clone()],
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "gdel-{}",
@@ -1692,9 +1881,20 @@ impl Render for ExplorerPanel {
                     ),
                 )
             })
+            .children(self.render_move_notice(cx))
             .child(body)
             .children(self.render_drop_overlay(cx))
     }
+}
+
+fn new_drag_preview(
+    dragged: &DraggedNodes,
+    cursor: Point<Pixels>,
+    _: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<DragPreview> {
+    let node = dragged.0[0].clone();
+    cx.new(|_| DragPreview { node, cursor })
 }
 
 fn detail_row(label: &str, value: String, cx: &gpui_kit::App) -> impl IntoElement {
@@ -1843,43 +2043,211 @@ mod tests {
         }
     }
 
-    /// Mengirim event drop file sungguhan lewat window headless dan memastikan
-    /// setiap drop menghasilkan tepat satu (atau nol) `EnqueueUploads`.
-    #[gpui_kit::test]
-    fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{FileDropEvent, component::Root};
-        use std::cell::RefCell;
+    type SentCommands = Rc<std::cell::RefCell<Vec<EngineCommand>>>;
 
-        let uploads: Rc<RefCell<Vec<Option<String>>>> = Rc::default();
-        let sink = uploads.clone();
-        let send: CommandSink = Rc::new(move |cmd| {
-            if let EngineCommand::EnqueueUploads { parent_id, .. } = cmd {
-                sink.borrow_mut().push(parent_id);
-            }
-        });
+    /// Panel online dalam window headless: folder aktif berisi `sub` dan `berkas`.
+    fn test_panel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        Entity<ExplorerPanel>,
+        SentCommands,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        let sent = SentCommands::default();
+        let sink = sent.clone();
+        let send: CommandSink = Rc::new(move |cmd| sink.borrow_mut().push(cmd));
         cx.update(gpui_kit::init);
         let mut panel = None;
         let (_root, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| ExplorerPanel::new(send, window, cx));
             panel = Some(view.clone());
-            Root::new(view, window, cx)
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let panel = panel.unwrap();
+        let in_active = |id, kind| NodeRecord {
+            parent_id: Some("aktif".to_owned()),
+            ..test_node(id, kind)
+        };
         panel.update(cx, |p, cx| {
             p.set_telegram_connected(true, cx);
             p.on_explorer_snapshot(
                 Some("aktif".to_owned()),
                 vec![test_node("aktif", NodeKind::Folder)],
                 vec![
-                    test_node("sub", NodeKind::Folder),
-                    test_node("berkas", NodeKind::File),
+                    in_active("sub", NodeKind::Folder),
+                    in_active("berkas", NodeKind::File),
                 ],
                 Vec::new(),
                 cx,
             );
         });
         cx.run_until_parked();
+        sent.borrow_mut().clear();
+        (panel, sent, cx)
+    }
 
+    #[gpui_kit::test]
+    fn dragging_an_item_moves_it_once_into_the_folder_under_the_cursor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point};
+
+        let (panel, sent, cx) = test_panel(cx);
+        let drag = |cx: &mut gpui_kit::VisualTestContext, from: &'static str, to: &'static str| {
+            let start = cx.debug_bounds(from).expect(from).center();
+            let end = cx.debug_bounds(to).expect(to).center();
+            let (left, none) = (MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(start, None, none);
+            cx.simulate_mouse_down(start, left, none);
+            cx.simulate_mouse_move(start + point(px(8.0), px(0.0)), left, none);
+            cx.simulate_mouse_move(end, left, none);
+            cx.simulate_mouse_up(end, left, none);
+            // Drag bukan klik: tidak membuka folder maupun dialog detail.
+            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+            sent.borrow_mut()
+                .drain(..)
+                .map(|cmd| match cmd {
+                    EngineCommand::MoveNodes {
+                        node_ids,
+                        target_parent_id,
+                    } => (node_ids.join(","), target_parent_id),
+                    other => panic!("perintah tak terduga: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let moved = |id: &str, to: Option<&str>| vec![(id.to_owned(), to.map(str::to_owned))];
+
+        for mode in [ViewMode::Table, ViewMode::Gallery] {
+            panel.update(cx, |p, cx| {
+                p.view_mode = mode;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                drag(cx, "drag-berkas", "drop-sub"),
+                moved("berkas", Some("sub"))
+            );
+            assert_eq!(drag(cx, "drag-sub", "drop-root"), moved("sub", None));
+            // Folder asal, diri sendiri, file, dan area kosong bukan tujuan.
+            assert_eq!(drag(cx, "drag-berkas", "drop-aktif"), vec![]);
+            assert_eq!(drag(cx, "drag-sub", "drag-sub"), vec![]);
+            assert_eq!(drag(cx, "drag-sub", "drag-berkas"), vec![]);
+            assert_eq!(drag(cx, "drag-berkas", "explorer-panel"), vec![]);
+        }
+
+        // Klik biasa tetap berfungsi.
+        let berkas = cx.debug_bounds("drag-berkas").unwrap().center();
+        cx.simulate_click(berkas, Modifiers::default());
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[test]
+    fn move_targets_are_nested_and_disable_origin_and_own_subtree() {
+        let folder = |id: &str, parent: Option<&str>| NodeRecord {
+            parent_id: parent.map(str::to_owned),
+            ..test_node(id, NodeKind::Folder)
+        };
+        // Urutan masukan menurut nama, seperti `list_all_folders`.
+        let folders = vec![
+            folder("A", None),
+            folder("A1", Some("A")),
+            folder("A2", Some("A1")),
+            folder("B", None),
+            folder("Yatim", Some("tidak-ada")),
+        ];
+        let summary = |moving: &[NodeRecord]| {
+            move_picker::build_move_targets(folders.clone(), moving, "Vault")
+                .into_iter()
+                .map(|t| (t.path, t.depth, t.enabled))
+                .collect::<Vec<_>>()
+        };
+        let row = |path: &str, depth, enabled| (path.to_owned(), depth, enabled);
+        assert_eq!(
+            summary(&[folder("A1", Some("A"))]),
+            [
+                row("Vault", 0, true),
+                row("Vault / A", 1, false),
+                row("Vault / A / A1", 2, false),
+                row("Vault / A / A1 / A2", 3, false),
+                row("Vault / B", 1, true),
+            ]
+        );
+        // Dua item dari folder berbeda: folder asal salah satunya tetap sah.
+        let (x, y) = (folder("X", None), folder("Y", Some("B")));
+        assert!(summary(&[x, y]).iter().all(|(_, _, enabled)| *enabled));
+    }
+
+    #[gpui_kit::test]
+    fn move_dialog_sends_the_chosen_folder(cx: &mut gpui_kit::TestAppContext) {
+        let (panel, sent, cx) = test_panel(cx);
+        let taken = || sent.borrow_mut().drain(..).collect::<Vec<_>>();
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+            let position = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(position, Default::default());
+            cx.run_until_parked();
+        };
+        let settle = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+
+        click(cx, "move-berkas");
+        assert!(matches!(taken()[..], [EngineCommand::ListAllFolders]));
+        panel.update(cx, |p, cx| {
+            let sub = NodeRecord {
+                parent_id: Some("aktif".to_owned()),
+                ..test_node("sub", NodeKind::Folder)
+            };
+            p.on_all_folders_listed(vec![test_node("aktif", NodeKind::Folder), sub], cx);
+        });
+        settle(cx);
+
+        // Kolom pencarian langsung terfokus dan mencocokkan path, bukan hanya nama.
+        assert!(cx.debug_bounds("move-target-root").is_some());
+        cx.simulate_input("AKT");
+        settle(cx);
+        assert!(cx.debug_bounds("move-target-root").is_none());
+
+        // Belum memilih, lalu memilih folder asal: tombol tidak melakukan apa pun.
+        click(cx, "move-confirm");
+        click(cx, "move-target-aktif");
+        click(cx, "move-confirm");
+        assert!(sent.borrow().is_empty());
+
+        // Mengubah pencarian membatalkan pilihan.
+        click(cx, "move-target-sub");
+        click(cx, "move-search");
+        cx.simulate_input("I");
+        settle(cx);
+        click(cx, "move-confirm");
+        assert!(sent.borrow().is_empty());
+
+        click(cx, "move-target-sub");
+        click(cx, "move-confirm");
+        settle(cx);
+        match &sent.borrow()[..] {
+            [
+                EngineCommand::MoveNodes {
+                    node_ids,
+                    target_parent_id,
+                },
+            ] => {
+                assert_eq!(node_ids, &["berkas"]);
+                assert_eq!(target_parent_id.as_deref(), Some("sub"));
+            }
+            other => panic!("perintah tak terduga: {other:?}"),
+        }
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    /// Mengirim event drop file sungguhan lewat window headless dan memastikan
+    /// setiap drop menghasilkan tepat satu (atau nol) `EnqueueUploads`.
+    #[gpui_kit::test]
+    fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::FileDropEvent;
+
+        let (panel, sent, cx) = test_panel(cx);
         let file = std::env::temp_dir();
         let drop_on = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
             let position = cx.debug_bounds(selector).expect(selector).center();
@@ -1893,7 +2261,12 @@ mod tests {
             });
             cx.simulate_event(FileDropEvent::Submit { position });
             assert!(panel.read_with(cx, |p, _| p.drop_target.is_none()));
-            (hovered, uploads.borrow_mut().drain(..).collect::<Vec<_>>())
+            let mut sent = sent.borrow_mut();
+            let uploads = sent.drain(..).filter_map(|cmd| match cmd {
+                EngineCommand::EnqueueUploads { parent_id, .. } => Some(parent_id),
+                _ => None,
+            });
+            (hovered, uploads.collect::<Vec<_>>())
         };
         let id = |s: &str| Some(s.to_owned());
 
