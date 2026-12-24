@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 async-channel.workspace = true
 gpui-kit.workspace = true
+hayro.workspace = true
 image.workspace = true
 nusadisk-core.workspace = true
 nusadisk-shared.workspace = true

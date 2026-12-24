@@ -6,24 +6,27 @@ use std::io::Cursor;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Render, RenderImage, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, WeakEntity, Window,
+    IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage,
+    ScrollHandle, Size, StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription,
+    Task, WeakEntity, Window,
     assets::IconName as LucideIcon,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _,
         alert::Alert,
         button::{Button, ButtonVariants as _},
+        dialog::Confirm,
         h_flex,
-        input::{Editor, EditorState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
         scroll::{ScrollableElement as _, ScrollbarAxis},
         spinner::Spinner,
         v_flex,
     },
     div, img, point,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder,
     px, relative,
 };
 use image::{
@@ -34,6 +37,7 @@ use nusadisk_core::db::NodeRecord;
 use nusadisk_shared::{TextKey, format_bytes, tr};
 use zeroize::Zeroizing;
 
+use crate::pdf::{PdfDocument, PdfError};
 use crate::{ExplorerPanel, blake3_hex, detail_row};
 
 pub type ReadFileFuture = Pin<Box<dyn Future<Output = Result<Zeroizing<Vec<u8>>, String>>>>;
@@ -42,11 +46,19 @@ pub type ReadFileSink = Rc<dyn Fn(String, u64) -> ReadFileFuture>;
 
 const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 /// Sisi terpanjang tekstur yang aman di GPU; gambar lebih besar diperkecil.
-const MAX_TEXTURE_SIDE: u32 = 8192;
+pub(crate) const MAX_TEXTURE_SIDE: u32 = 8192;
 /// Membungkus baris yang jauh lebih panjang dari ini (mis. JSON satu baris) lambat.
 const MAX_WRAPPED_LINE: usize = 10_000;
 const ZOOM_STEP: f32 = 1.25;
+const MAX_PDF_ZOOM: f32 = 4.0;
+/// Piksel logis per poin PDF pada perbesaran 100%.
+const PIXELS_PER_POINT: f32 = 96.0 / 72.0;
+/// Halaman tetangga yang lebih besar dari ini tidak digambar lebih awal.
+const MAX_PRERENDER_PIXELS: f32 = 8.0 * 1024.0 * 1024.0;
+/// Gambar halaman yang tidak lagi dilihat ditinggalkan setelah selama ini.
+const ABANDON_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewKind {
@@ -157,22 +169,133 @@ fn centered_offset(stage: f32, offset: f32, old: f32, new: f32) -> f32 {
     (stage / 2.0 - focus * new).clamp((stage - new).min(0.0), 0.0)
 }
 
+/// Satu gambar halaman PDF; `scale` adalah piksel layar per poin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageKey {
+    page: usize,
+    turns: u8,
+    scale: f32,
+}
+
+struct PdfView {
+    document: Arc<PdfDocument>,
+    page: usize,
+    /// Putaran 90° searah jarum jam.
+    turns: u8,
+    /// Halaman yang tampil, lalu tetangganya, pada ukuran layar terakhir.
+    wanted: Vec<PageKey>,
+    rendered: Vec<(PageKey, Result<Arc<RenderImage>, String>)>,
+    rendering: Option<(PageKey, Instant)>,
+    page_input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+impl PdfView {
+    /// Ukuran halaman pada 100%, dalam piksel layar.
+    fn page_size(&self, page: usize, window: &Window) -> (f32, f32) {
+        let (width, height) = self.document.sizes()[page];
+        let pixels = PIXELS_PER_POINT * window.scale_factor();
+        if self.turns % 2 == 1 {
+            (height * pixels, width * pixels)
+        } else {
+            (width * pixels, height * pixels)
+        }
+    }
+
+    /// Gambar halaman yang tampil: pada skala `key` bila sudah ada, atau yang lama
+    /// untuk sementara.
+    fn current(&self, key: PageKey) -> Option<&Result<Arc<RenderImage>, String>> {
+        let mut same_page = self
+            .rendered
+            .iter()
+            .filter(|(k, _)| (k.page, k.turns) == (key.page, key.turns));
+        let exact = same_page.clone().find(|(k, _)| *k == key);
+        exact.or_else(|| same_page.next_back()).map(|(_, r)| r)
+    }
+
+    /// Membuang gambar yang tidak dipakai lagi dan mengembalikannya.
+    fn evict(&mut self) -> Vec<Arc<RenderImage>> {
+        let ready = self
+            .rendered
+            .iter()
+            .any(|(k, _)| Some(k) == self.wanted.first());
+        let current = (self.page, self.turns);
+        let (keep, drop): (Vec<_>, _) = self.rendered.drain(..).partition(|(k, _)| {
+            self.wanted.contains(k) || (!ready && (k.page, k.turns) == current)
+        });
+        self.rendered = keep;
+        drop.into_iter()
+            .filter_map(|(_, image)| image.ok())
+            .collect()
+    }
+}
+
+/// `fits` memusatkan elemen dan menahannya agar tidak melebihi wadahnya.
+fn sized<E: Styled + FluentBuilder>(element: E, width: Pixels, height: Pixels, fits: bool) -> E {
+    element
+        .flex_none()
+        .w(width)
+        .h(height)
+        .when(fits, |this| this.m_auto().max_w_full().max_h_full())
+}
+
+/// Perbesaran agar gambar berukuran `size` piksel layar pas di `stage`.
+fn fit(stage: Size<Pixels>, size: (f32, f32), max: f32, window: &Window) -> f32 {
+    let fit_w = f32::from(stage.width) / size.0;
+    let fit_h = f32::from(stage.height) / size.1;
+    (fit_w.min(fit_h) * window.scale_factor()).min(max)
+}
+
 enum Content {
     Loading,
     Image(Picture),
+    Pdf(PdfView),
     Text {
         editor: Entity<EditorState>,
         is_utf8: bool,
     },
     Unsupported,
     TooLarge,
+    /// PDF yang butuh kata sandi.
+    Locked,
     Failed(String),
+}
+
+impl Content {
+    fn into_images(self) -> Vec<Arc<RenderImage>> {
+        match self {
+            Self::Image(picture) => vec![picture.image],
+            Self::Pdf(pdf) => pdf
+                .rendered
+                .into_iter()
+                .filter_map(|(_, r)| r.ok())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Hasil dekode di thread latar, sebelum menjadi elemen antarmuka.
 enum Decoded {
     Image(Picture),
     Text(String, bool),
+    Pdf(PdfDocument),
+    Locked,
+}
+
+fn decode(kind: PreviewKind, bytes: Zeroizing<Vec<u8>>) -> Result<Decoded, String> {
+    match kind {
+        PreviewKind::Image => decode_image(&bytes).map(Decoded::Image),
+        PreviewKind::Pdf => match PdfDocument::open(bytes) {
+            Ok(document) => Ok(Decoded::Pdf(document)),
+            Err(PdfError::Locked) => Ok(Decoded::Locked),
+            Err(PdfError::Failed(err)) => Err(err),
+        },
+        _ => {
+            let (text, is_utf8) = decode_text(&bytes);
+            Ok(Decoded::Text(text, is_utf8))
+        }
+    }
 }
 
 pub(crate) struct FileViewer {
@@ -202,8 +325,8 @@ impl FileViewer {
     ) -> Self {
         // Tekstur GPU tidak ikut terhapus saat gambar dibuang.
         cx.on_release(|this, cx| {
-            if let Content::Image(picture) = &this.content {
-                cx.drop_image(picture.image.clone(), None);
+            for image in std::mem::replace(&mut this.content, Content::Loading).into_images() {
+                cx.drop_image(image, None);
             }
         })
         .detach();
@@ -233,6 +356,7 @@ impl FileViewer {
         let limit = match kind {
             PreviewKind::Image => MAX_IMAGE_BYTES,
             PreviewKind::Text => MAX_TEXT_BYTES,
+            PreviewKind::Pdf => MAX_PDF_BYTES,
             _ => return self.set_content(Content::Unsupported, window, cx),
         };
         if self.node.size_bytes > limit {
@@ -246,21 +370,16 @@ impl FileViewer {
         self.task = cx.spawn_in(window, async move |this, cx| {
             let decoded = match bytes.await {
                 Ok(bytes) => {
-                    cx.background_spawn(async move {
-                        if kind == PreviewKind::Image {
-                            decode_image(&bytes).map(Decoded::Image)
-                        } else {
-                            let (text, is_utf8) = decode_text(&bytes);
-                            Ok(Decoded::Text(text, is_utf8))
-                        }
-                    })
-                    .await
+                    cx.background_spawn(async move { decode(kind, bytes) })
+                        .await
                 }
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let content = match decoded {
                     Ok(Decoded::Image(picture)) => Content::Image(picture),
+                    Ok(Decoded::Pdf(document)) => Content::Pdf(this.pdf_view(document, window, cx)),
+                    Ok(Decoded::Locked) => Content::Locked,
                     Ok(Decoded::Text(text, is_utf8)) => {
                         let wrap = text.lines().all(|line| line.len() <= MAX_WRAPPED_LINE);
                         let editor = cx.new(|cx| {
@@ -282,10 +401,133 @@ impl FileViewer {
     }
 
     fn set_content(&mut self, content: Content, window: &mut Window, cx: &mut Context<Self>) {
-        if let Content::Image(old) = std::mem::replace(&mut self.content, content) {
-            cx.drop_image(old.image, Some(window));
+        for image in std::mem::replace(&mut self.content, content).into_images() {
+            cx.drop_image(image, Some(window));
         }
         cx.notify();
+    }
+
+    fn pdf_view(
+        &self,
+        document: PdfDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PdfView {
+        let page_input = cx.new(|cx| InputState::new(window, cx).default_value("1"));
+        let subscription = cx.subscribe_in(
+            &page_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let page = input.read(cx).value().trim().parse::<usize>();
+                    if let Ok(page) = page {
+                        this.show_page(page.saturating_sub(1), window, cx);
+                    }
+                    // Panah kembali membalik halaman; `Blur` merapikan isian.
+                    window.focus(&this.focus_handle, cx);
+                }
+                InputEvent::Blur => this.sync_page_input(window, cx),
+                _ => {}
+            },
+        );
+        PdfView {
+            document: Arc::new(document),
+            page: 0,
+            turns: 0,
+            wanted: Vec::new(),
+            rendered: Vec::new(),
+            rendering: None,
+            page_input,
+            _subscription: subscription,
+        }
+    }
+
+    fn sync_page_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Pdf(pdf) = &self.content {
+            let number = (pdf.page + 1).to_string();
+            pdf.page_input
+                .update(cx, |input, cx| input.set_value(number, window, cx));
+        }
+    }
+
+    /// Menampilkan halaman PDF ke-`page` (dari 0), atau yang terakhir bila lewat.
+    fn show_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Pdf(pdf) = &mut self.content {
+            pdf.page = page.min(pdf.document.sizes().len() - 1);
+            self.scroll.set_offset(point(px(0.0), px(0.0)));
+            self.sync_page_input(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Menggambar halaman yang tampil, lalu tetangganya, satu per satu. Dipanggil
+    /// setiap kali panggung digambar, jadi ukuran jendela yang berubah ikut terurus.
+    fn render_pages(&mut self, stage: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Pdf(pdf) = &self.content else {
+            return;
+        };
+        let (last, page) = (pdf.document.sizes().len() - 1, pdf.page);
+        let next = (page < last).then_some(page + 1);
+        let wanted: Vec<_> = [Some(page), next, page.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .map(|page| self.page_key(pdf, page, stage, window))
+            .collect();
+        let job = wanted.iter().copied().find(|key| {
+            let (width, height) = pdf.document.sizes()[key.page];
+            let pixels = width * height * key.scale * key.scale;
+            pdf.rendered.iter().all(|(done, _)| done != key)
+                && (key.page == page || pixels <= MAX_PRERENDER_PIXELS)
+        });
+
+        let Content::Pdf(pdf) = &mut self.content else {
+            return;
+        };
+        let current = wanted[0];
+        pdf.wanted = wanted;
+        // Satu per satu supaya membalik cepat tidak menumpuk pekerjaan. Halaman yang
+        // macet hanya menahan dirinya sendiri: threadnya ditinggalkan.
+        let busy = pdf
+            .rendering
+            .is_some_and(|(key, since)| key == current || since.elapsed() < ABANDON_AFTER);
+        let Some(key) = job.filter(|_| !busy && stage.width > px(0.0)) else {
+            return;
+        };
+        pdf.rendering = Some((key, Instant::now()));
+        let document = pdf.document.clone();
+        self.task = cx.spawn_in(window, async move |this, cx| {
+            let image = cx
+                .background_spawn(async move { document.render(key.page, key.scale, key.turns) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Content::Pdf(pdf) = &mut this.content {
+                    pdf.rendering = None;
+                    pdf.rendered.push((key, image.map(render_image)));
+                    for image in pdf.evict() {
+                        cx.drop_image(image, Some(window));
+                    }
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    fn page_key(
+        &self,
+        pdf: &PdfView,
+        page: usize,
+        stage: Size<Pixels>,
+        window: &Window,
+    ) -> PageKey {
+        let size = pdf.page_size(page, window);
+        let zoom = self
+            .zoom
+            .unwrap_or_else(|| fit(stage, size, MAX_PDF_ZOOM, window));
+        PageKey {
+            page,
+            turns: pdf.turns,
+            scale: zoom * PIXELS_PER_POINT * window.scale_factor(),
+        }
     }
 
     /// Membatalkan pekerjaan yang berjalan dan membuang isi file dari RAM.
@@ -299,8 +541,23 @@ impl FileViewer {
         self.siblings.get(at.checked_add_signed(step)?).cloned()
     }
 
+    /// Halaman untuk PDF, gambar di Explorer untuk gambar.
+    fn can_go(&self, step: isize) -> bool {
+        match &self.content {
+            Content::Pdf(pdf) => pdf
+                .page
+                .checked_add_signed(step)
+                .is_some_and(|page| page < pdf.document.sizes().len()),
+            _ => self.neighbor(step).is_some(),
+        }
+    }
+
     fn go(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(node) = self.neighbor(step) {
+        if let Content::Pdf(pdf) = &self.content {
+            if self.can_go(step) {
+                self.show_page(pdf.page.saturating_add_signed(step), window, cx);
+            }
+        } else if let Some(node) = self.neighbor(step) {
             self.show(node, window, cx);
         }
     }
@@ -310,40 +567,52 @@ impl FileViewer {
             return;
         }
         match event.keystroke.key.as_str() {
-            "left" => self.go(-1, window, cx),
-            "right" => self.go(1, window, cx),
+            "left" | "pageup" => self.go(-1, window, cx),
+            "right" | "pagedown" => self.go(1, window, cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
     /// Skala saat ini: 1.0 berarti satu piksel gambar per satu piksel layar.
-    fn scale(&self, picture: &Picture, window: &Window) -> f32 {
+    fn scale(&self, window: &Window) -> f32 {
         self.zoom.unwrap_or_else(|| {
-            let stage = self.scroll.bounds().size;
-            let fit_w = f32::from(stage.width) / picture.width as f32;
-            let fit_h = f32::from(stage.height) / picture.height as f32;
-            (fit_w.min(fit_h) * window.scale_factor()).min(1.0)
+            let max = match self.content {
+                // Halaman PDF tetap tajam saat dibesarkan memenuhi layar.
+                Content::Pdf(_) => MAX_PDF_ZOOM,
+                _ => 1.0,
+            };
+            let size = self.full_size(window).unwrap_or((1.0, 1.0));
+            fit(self.scroll.bounds().size, size, max, window)
         })
     }
 
-    fn zoom_by(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if let Content::Image(picture) = &self.content {
-            let next = self.scale(picture, window) * factor;
-            self.zoom_to(next, window, cx);
+    /// Ukuran gambar atau halaman pada 100%, dalam piksel layar.
+    fn full_size(&self, window: &Window) -> Option<(f32, f32)> {
+        match &self.content {
+            Content::Image(picture) => Some((picture.width as f32, picture.height as f32)),
+            Content::Pdf(pdf) => Some(pdf.page_size(pdf.page, window)),
+            _ => None,
         }
     }
 
+    fn zoom_by(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_to(self.scale(window) * factor, window, cx);
+    }
+
     fn zoom_to(&mut self, zoom: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let Content::Image(picture) = &self.content else {
+        let Some((width, height)) = self.full_size(window) else {
             return;
         };
-        let next = zoom.clamp(0.05, 8.0);
-        let old = self.scale(picture, window) / window.scale_factor();
+        let max = match self.content {
+            Content::Pdf(_) => MAX_PDF_ZOOM,
+            _ => 8.0,
+        };
+        let next = zoom.clamp(0.05, max);
+        let old = self.scale(window) / window.scale_factor();
         let new = next / window.scale_factor();
         let (stage, offset) = (self.scroll.bounds().size, self.scroll.offset());
-        let axis = |stage, offset, side: u32| {
-            let side = side as f32;
+        let axis = |stage, offset, side: f32| {
             px(centered_offset(
                 f32::from(stage),
                 f32::from(offset),
@@ -353,8 +622,8 @@ impl FileViewer {
         };
         if old > 0.0 {
             self.scroll.set_offset(point(
-                axis(stage.width, offset.x, picture.width),
-                axis(stage.height, offset.y, picture.height),
+                axis(stage.width, offset.x, width),
+                axis(stage.height, offset.y, height),
             ));
         }
         self.zoom = Some(next);
@@ -362,6 +631,11 @@ impl FileViewer {
     }
 
     fn rotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Pdf(pdf) = &mut self.content {
+            pdf.turns = (pdf.turns + 1) % 4;
+            self.zoom = None;
+            return cx.notify();
+        }
         let Content::Image(picture) = &self.content else {
             return;
         };
@@ -391,12 +665,13 @@ impl FileViewer {
 
     pub(crate) fn info_text(&self) -> String {
         let size = format_bytes(self.node.size_bytes);
+        let zoom = match self.zoom {
+            Some(zoom) => format!(" · {:.0}%", zoom * 100.0),
+            None => String::new(),
+        };
         match &self.content {
+            Content::Pdf(_) => format!("{size}{zoom}"),
             Content::Image(picture) => {
-                let zoom = match self.zoom {
-                    Some(zoom) => format!(" · {:.0}%", zoom * 100.0),
-                    None => String::new(),
-                };
                 format!("{} × {} · {size}{zoom}", picture.width, picture.height)
             }
             _ => size,
@@ -419,8 +694,29 @@ impl FileViewer {
             (panel.telegram_connected, panel.mounted_drive.is_some())
         });
 
+        let page_input = match &self.content {
+            Content::Pdf(pdf) => Some(
+                h_flex()
+                    .gap_1()
+                    .mr_2()
+                    .items_center()
+                    .text_sm()
+                    .child(
+                        div()
+                            .debug_selector(|| "viewer-page".to_owned())
+                            .w(px(52.0))
+                            .child(
+                                Input::new(&pdf.page_input)
+                                    .small()
+                                    .aria_label(tr(cx, TextKey::ViewerPage)),
+                            ),
+                    )
+                    .child(format!("/ {}", pdf.document.sizes().len())),
+            ),
+            _ => None,
+        };
         let tools = match &self.content {
-            Content::Image(_) => vec![
+            Content::Image(_) | Content::Pdf(_) => vec![
                 button(
                     "viewer-zoom-out",
                     LucideIcon::ZoomOut,
@@ -487,7 +783,7 @@ impl FileViewer {
                     .text_color(cx.theme().muted_foreground)
                     .child(self.info_text()),
             )
-            .child(h_flex().gap_1().children(tools))
+            .child(h_flex().gap_1().children(page_input).children(tools))
             .child(
                 h_flex()
                     .flex_1()
@@ -536,19 +832,30 @@ impl FileViewer {
             )
     }
 
+    /// `image` kosong berarti halamannya masih digambar.
     fn render_picture(
         &self,
-        picture: &Picture,
+        image: Option<Arc<RenderImage>>,
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let scale = self.zoom.unwrap_or(1.0) / window.scale_factor();
-        let image = img(picture.image.clone())
-            .debug_selector(|| "viewer-image".to_owned())
-            .flex_none()
-            .w(px(picture.width as f32 * scale))
-            .h(px(picture.height as f32 * scale))
-            .object_fit(ObjectFit::Contain);
+        let (width, height) = self.full_size(window).unwrap_or_default();
+        let scale = match self.content {
+            Content::Pdf(_) => self.scale(window),
+            _ => self.zoom.unwrap_or(1.0),
+        } / window.scale_factor();
+        let (width, height) = (px(width * scale), px(height * scale));
+        let loading = image.is_none();
+        let fits = self.zoom.is_none();
+        let image = match image {
+            Some(image) => sized(img(image), width, height, fits)
+                .debug_selector(|| "viewer-image".to_owned())
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => sized(div(), width, height, fits)
+                .bg(gpui_kit::white())
+                .into_any_element(),
+        };
         div()
             .size_full()
             .relative()
@@ -562,7 +869,7 @@ impl FileViewer {
                     .track_scroll(&self.scroll)
                     .bg(cx.theme().muted)
                     .map(|stage| match self.zoom {
-                        None => stage.child(image.m_auto().max_w_full().max_h_full()),
+                        None => stage.child(image),
                         // Pembungkus ikut membesar bersama gambar: margin otomatis
                         // pada gambar yang melebihi layar menggesernya keluar area gulir.
                         Some(_) => stage.items_start().child(
@@ -575,6 +882,16 @@ impl FileViewer {
                         ),
                     }),
             )
+            .when(loading, |this| {
+                let spinner = Spinner::new().color(gpui_kit::black().opacity(0.5));
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .justify_center()
+                        .child(spinner),
+                )
+            })
             .scrollbar(&self.scroll, ScrollbarAxis::Both)
     }
 
@@ -641,7 +958,34 @@ impl FileViewer {
                 .child(Spinner::new().small())
                 .child(tr(cx, TextKey::ViewerLoading))
                 .into_any_element(),
-            Content::Image(picture) => self.render_picture(picture, window, cx).into_any_element(),
+            Content::Image(picture) => self
+                .render_picture(Some(picture.image.clone()), window, cx)
+                .into_any_element(),
+            Content::Pdf(pdf) => {
+                let key = self.page_key(pdf, pdf.page, self.scroll.bounds().size, window);
+                let viewer = cx.entity().downgrade();
+                let page = match pdf.current(key) {
+                    Some(Err(err)) => {
+                        let hint = format!("{} {err}", tr(cx, TextKey::ViewerLoadError));
+                        self.render_info_card(hint, cx.theme().danger, cx)
+                            .into_any_element()
+                    }
+                    image => {
+                        let image = image.and_then(|image| image.as_ref().ok().cloned());
+                        self.render_picture(image, window, cx).into_any_element()
+                    }
+                };
+                div()
+                    .size_full()
+                    .relative()
+                    .child(page)
+                    .on_prepaint(move |bounds, window, cx| {
+                        let _ = viewer.update(cx, |this, cx| {
+                            this.render_pages(bounds.size, window, cx);
+                        });
+                    })
+                    .into_any_element()
+            }
             Content::Text { editor, is_utf8 } => v_flex()
                 .size_full()
                 .gap_2()
@@ -664,6 +1008,10 @@ impl FileViewer {
                 let hint = tr(cx, TextKey::ViewerTooLargeHint).to_owned();
                 self.render_info_card(hint, muted, cx).into_any_element()
             }
+            Content::Locked => {
+                let hint = tr(cx, TextKey::ViewerPdfLocked).to_owned();
+                self.render_info_card(hint, muted, cx).into_any_element()
+            }
             Content::Failed(err) => {
                 let hint = format!("{} {err}", tr(cx, TextKey::ViewerLoadError));
                 self.render_info_card(hint, cx.theme().danger, cx)
@@ -682,22 +1030,16 @@ impl Render for FileViewer {
                 .icon(Icon::new(icon))
                 .tooltip(tr(cx, label))
                 .accessibility_label(tr(cx, label))
-                .disabled(self.neighbor(step).is_none())
+                .disabled(!self.can_go(step))
                 .on_click(cx.listener(move |this, _, window, cx| this.go(step, window, cx)))
         };
-        let has_siblings = self.neighbor(-1).or_else(|| self.neighbor(1)).is_some();
-        let prev = arrow(
-            "viewer-prev",
-            LucideIcon::ChevronLeft,
-            TextKey::ViewerPrev,
-            -1,
-        );
-        let next = arrow(
-            "viewer-next",
-            LucideIcon::ChevronRight,
-            TextKey::ViewerNext,
-            1,
-        );
+        let has_siblings = self.can_go(-1) || self.can_go(1);
+        let (prev_label, next_label) = match self.content {
+            Content::Pdf(_) => (TextKey::ViewerPrevPage, TextKey::ViewerNextPage),
+            _ => (TextKey::ViewerPrev, TextKey::ViewerNext),
+        };
+        let prev = arrow("viewer-prev", LucideIcon::ChevronLeft, prev_label, -1);
+        let next = arrow("viewer-next", LucideIcon::ChevronRight, next_label, 1);
         let (radius, backdrop) = (cx.theme().radius, cx.theme().popover);
         let side = |arrow| {
             let backing = div().rounded(radius).bg(backdrop).child(arrow);
@@ -714,6 +1056,8 @@ impl Render for FileViewer {
             .debug_selector(|| "file-viewer".to_owned())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // Tanpa ini Enter, mis. di kolom halaman, menutup dialog.
+            .on_action(|_: &Confirm, _, _| {})
             .w_full()
             // Sisanya dipakai judul dialog, padding, dan jarak ke tepi jendela.
             .h((window.viewport_size().height - px(130.0)).max(px(200.0)))

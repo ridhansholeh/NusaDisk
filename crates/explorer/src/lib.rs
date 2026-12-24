@@ -6,6 +6,7 @@
 //! dialog Buat Folder, Ganti Nama, Detail Enkripsi, dan Hapus (soft-delete).
 
 mod move_picker;
+mod pdf;
 mod viewer;
 
 use std::collections::{HashMap, HashSet};
@@ -2882,6 +2883,92 @@ mod tests {
             assert_eq!(bounds(cx, "viewer-zoom-in"), button, "langkah {step}");
             previous = image.size.height;
             click(cx, "viewer-zoom-in");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn pdf_pages_turn_jump_zoom_and_rotate(cx: &mut gpui_kit::TestAppContext) {
+        let (panel, _sent, cx) = test_panel(cx);
+        // Tiap halaman dikenali dari bentuknya: tegak, mendatar, persegi.
+        let pages = ["100 200", "200 100", "150 150"].map(|size| format!("/MediaBox [0 0 {size}]"));
+        let pdf = pdf::tests::sample_pdf(&pages.each_ref().map(|page| (page.as_str(), "")));
+        let contents = HashMap::from([("a.pdf", pdf), ("rusak.pdf", b"bukan pdf".to_vec())]);
+        show_files(
+            &panel,
+            cx,
+            &[
+                ("a.pdf", 9),
+                ("rusak.pdf", 9),
+                ("besar.pdf", 100 * 1024 * 1024 + 1),
+            ],
+            contents,
+        );
+        click(cx, "drag-a.pdf");
+        settle(cx);
+
+        let size = |cx: &mut gpui_kit::VisualTestContext| {
+            let size = cx.debug_bounds("viewer-image").expect("halaman").size;
+            (f32::from(size.width), f32::from(size.height))
+        };
+        let ratio = |cx: &mut gpui_kit::VisualTestContext| {
+            let (width, height) = size(cx);
+            (width / height * 100.0).round() / 100.0
+        };
+        // Halaman memenuhi layar tanpa melebihinya.
+        let stage = cx.debug_bounds("viewer-stage").unwrap().size;
+        assert!((size(cx).1 - f32::from(stage.height)).abs() < 1.5);
+        assert_eq!(ratio(cx), 0.5);
+
+        for (key, expected) in [
+            ("left", 0.5),
+            ("right", 2.0),
+            ("pagedown", 1.0),
+            ("right", 1.0),
+            ("pageup", 2.0),
+        ] {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+            assert_eq!(ratio(cx), expected, "{key}");
+        }
+        click(cx, "viewer-next");
+        assert_eq!(ratio(cx), 1.0);
+        click(cx, "viewer-prev");
+
+        // Lompat halaman; angka berlebih ke halaman terakhir, bukan angka diabaikan.
+        for (typed, expected) in [("1", 0.5), ("99", 1.0), ("x", 1.0), ("0", 0.5), ("2", 2.0)] {
+            click(cx, "viewer-page");
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(ratio(cx), expected, "{typed}");
+        }
+        // Setelah Enter panah kembali membalik halaman.
+        cx.simulate_keystrokes("left");
+        settle(cx);
+        assert_eq!(ratio(cx), 0.5);
+
+        // 100% berarti 96 piksel per inci, dan putaran menukar sisinya.
+        let close = |(w, h): (f32, f32), expected: (f32, f32)| {
+            (w - expected.0).abs() < 1.0 && (h - expected.1).abs() < 1.0
+        };
+        click(cx, "viewer-zoom-actual");
+        assert!(close(size(cx), (133.3, 266.7)), "{:?}", size(cx));
+        click(cx, "viewer-zoom-in");
+        assert!(close(size(cx), (166.7, 333.3)), "{:?}", size(cx));
+        click(cx, "viewer-rotate");
+        assert_eq!(ratio(cx), 2.0);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!has_dialog(cx));
+        assert!(panel.read_with(cx, |p, _| p.viewer.as_ref().unwrap().upgrade().is_none()));
+
+        for name in ["drag-rusak.pdf", "drag-besar.pdf"] {
+            click(cx, name);
+            assert!(cx.debug_bounds("file-viewer").is_some(), "{name}");
+            assert!(cx.debug_bounds("viewer-stage").is_none(), "{name}");
+            cx.simulate_keystrokes("escape");
+            settle(cx);
         }
     }
 
