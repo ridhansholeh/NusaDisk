@@ -11,6 +11,7 @@ mod winfsp_fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nusadisk_core::telegram::TelegramError;
 use nusadisk_core::{DEFAULT_CACHE_LIMIT_BYTES, VaultReadHandle};
 use thiserror::Error;
 use tracing::info;
@@ -112,10 +113,21 @@ pub enum VfsError {
     MountFailed(String),
     #[error("file is {size} bytes, over the {limit} byte limit")]
     FileTooLarge { size: u64, limit: u64 },
+    #[error("Telegram FLOOD_WAIT: wait {seconds}s")]
+    FloodWait { seconds: u64 },
     #[error("VFS I/O error: {0}")]
     Io(String),
     #[error("WinFsp mount is only supported on Windows")]
     UnsupportedPlatform,
+}
+
+impl From<TelegramError> for VfsError {
+    fn from(err: TelegramError) -> Self {
+        match err {
+            TelegramError::FloodWait { seconds } => Self::FloodWait { seconds },
+            err => Self::Io(err.to_string()),
+        }
+    }
 }
 
 /// Memeriksa apakah driver WinFsp terpasang pada lokasi standar Windows.

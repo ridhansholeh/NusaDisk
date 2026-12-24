@@ -5,7 +5,7 @@
 //! (`telegram.session.dpapi`) — tidak pernah plaintext di disk. Log `tracing`
 //! tidak pernah mencetak `api_hash`, kode OTP, password 2FA, atau auth key.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::Cursor;
@@ -2253,6 +2253,7 @@ pub struct MockBlobTransport {
     inject_file_ref_expired_once: Mutex<bool>,
     inject_flood_wait_once: Mutex<Option<u64>>,
     inject_download_flood_wait_once: Mutex<Option<u64>>,
+    inject_download_delays: Mutex<VecDeque<Duration>>,
     inject_delete_flood_wait_once: Mutex<Option<u64>>,
     inject_pin_flood_wait_once: Mutex<Option<u64>>,
 }
@@ -2279,6 +2280,7 @@ impl MockBlobTransport {
             inject_file_ref_expired_once: Mutex::new(false),
             inject_flood_wait_once: Mutex::new(None),
             inject_download_flood_wait_once: Mutex::new(None),
+            inject_download_delays: Mutex::new(VecDeque::new()),
             inject_delete_flood_wait_once: Mutex::new(None),
             inject_pin_flood_wait_once: Mutex::new(None),
         }
@@ -2346,6 +2348,12 @@ impl MockBlobTransport {
     /// Menjadwalkan error `FLOOD_WAIT` satu kali pada download berikutnya.
     pub fn fail_next_download_with_flood_wait(&self, seconds: u64) {
         *self.inject_download_flood_wait_once.lock().unwrap() = Some(seconds);
+    }
+
+    /// Menjadwalkan lama tiap unduhan blok berikutnya; setelah habis, unduhan
+    /// kembali selesai seketika.
+    pub fn delay_next_downloads(&self, delays: impl IntoIterator<Item = Duration>) {
+        self.inject_download_delays.lock().unwrap().extend(delays);
     }
 
     /// Menyuntikkan blob ciphertext langsung ke channel simulasi (untuk unit test).
@@ -2499,6 +2507,10 @@ impl BlobTransport for MockBlobTransport {
         Box::pin(async move {
             *self.download_calls.lock().unwrap() += 1;
 
+            let delay = self.inject_download_delays.lock().unwrap().pop_front();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             if let Some(secs) = self.inject_download_flood_wait_once.lock().unwrap().take() {
                 return Err(TelegramError::FloodWait { seconds: secs });
             }
