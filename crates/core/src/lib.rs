@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 pub use zeroize::Zeroizing;
 
 use crate::crypto::{BLOB_ID_LEN, KdfParams, RootKey};
+pub use crate::db::VaultStats;
 use crate::db::{
     BotWorkerRecord, NodeRecord, TransferDirection, TransferStatus, TrashedNodeRecord, VaultDb,
 };
@@ -506,7 +507,7 @@ pub enum EngineEvent {
         breadcrumbs: Vec<NodeRecord>,
         nodes: Vec<NodeRecord>,
         trashed_items: Vec<TrashedNodeRecord>,
-        total_active_nodes: usize,
+        vault_stats: VaultStats,
         trash_count: usize,
     },
     /// Blob orphan yang telah dihapus permanen dari indeks (untuk eviction cache VFS).
@@ -605,7 +606,7 @@ impl fmt::Debug for EngineEvent {
                 breadcrumbs,
                 nodes,
                 trashed_items,
-                total_active_nodes,
+                vault_stats,
                 trash_count,
             } => f
                 .debug_struct("ExplorerSnapshot")
@@ -613,7 +614,7 @@ impl fmt::Debug for EngineEvent {
                 .field("breadcrumbs", &breadcrumbs.len())
                 .field("nodes", &nodes.len())
                 .field("trashed_items", &trashed_items.len())
-                .field("total_active_nodes", total_active_nodes)
+                .field("vault_stats", vault_stats)
                 .field("trash_count", trash_count)
                 .finish(),
             Self::BlobsPurged { blob_ids } => f
@@ -1281,7 +1282,7 @@ impl EngineContext {
             };
             (bc, list, Vec::new())
         };
-        let total_active_nodes = db.count_active_nodes().unwrap_or(0);
+        let vault_stats = load_vault_stats(db);
         let trash_count = db.count_trashed_top_level_nodes().unwrap_or(0);
         let _ = emit(
             event_tx,
@@ -1290,7 +1291,7 @@ impl EngineContext {
                 breadcrumbs,
                 nodes,
                 trashed_items,
-                total_active_nodes,
+                vault_stats,
                 trash_count,
             },
         )
@@ -1725,10 +1726,9 @@ impl EngineContext {
             return VaultState::NeedsOnboarding;
         };
         if let Some(_rk) = self.root_key.as_ref() {
-            let node_count = db.count_active_nodes().unwrap_or(0);
             return VaultState::Unlocked {
                 channel: self.channel.clone(),
-                node_count,
+                stats: load_vault_stats(db),
             };
         }
         if matches!(load_wrapped_root_key(db), Ok(Some(_))) {
@@ -1738,6 +1738,14 @@ impl EngineContext {
         }
         VaultState::NeedsOnboarding
     }
+}
+
+/// Statistik hanya informatif, jadi kegagalan query tidak boleh menahan UI.
+fn load_vault_stats(db: &VaultDb) -> VaultStats {
+    db.vault_stats().unwrap_or_else(|err| {
+        warn!(?err, "failed to compute vault stats");
+        VaultStats::default()
+    })
 }
 
 fn unix_now() -> i64 {
@@ -4726,6 +4734,19 @@ mod tests {
         });
         assert!(engine.read_handle().session().is_some());
 
+        // Mutasi node memancarkan statistik vault terbaru.
+        engine
+            .send(EngineCommand::CreateFolder {
+                parent_id: None,
+                name: "Foto".to_owned(),
+            })
+            .unwrap();
+        let stats = recv_matching(&events, |ev| match ev {
+            EngineEvent::ExplorerSnapshot { vault_stats, .. } => Some(vault_stats),
+            _ => None,
+        });
+        assert_eq!((stats.active_folder_count, stats.active_file_count), (1, 0));
+
         // Lock vault.
         engine.send(EngineCommand::LockVault).unwrap();
         recv_matching(&events, |ev| {
@@ -4753,13 +4774,11 @@ mod tests {
                 passphrase: "super-secret-passphrase".to_owned(),
             })
             .unwrap();
-        recv_matching(&events, |ev| {
-            matches!(
-                ev,
-                EngineEvent::VaultStateChanged(VaultState::Unlocked { .. })
-            )
-            .then_some(())
+        let unlocked_stats = recv_matching(&events, |ev| match ev {
+            EngineEvent::VaultStateChanged(VaultState::Unlocked { stats, .. }) => Some(stats),
+            _ => None,
         });
+        assert_eq!(unlocked_stats, stats);
         assert!(engine.read_handle().session().is_some());
 
         // Lock again, reject foreign Recovery Key, then unlock with real Recovery Key.

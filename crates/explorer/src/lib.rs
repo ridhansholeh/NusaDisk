@@ -595,15 +595,21 @@ impl ExplorerPanel {
     }
 
     fn render_breadcrumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = h_flex().gap_1().items_center().flex_wrap().child(
-            Button::new("bc-root")
-                .xsmall()
-                .ghost()
-                .cursor_pointer()
-                .icon(LucideIcon::HardDrive)
-                .label(tr(cx, TextKey::ExplorerRootBreadcrumb))
-                .on_click(cx.listener(|this, _, _, cx| this.navigate_to(None, cx))),
-        );
+        let mut bar = h_flex()
+            .flex_1()
+            .min_w(px(120.0))
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .child(
+                Button::new("bc-root")
+                    .xsmall()
+                    .ghost()
+                    .cursor_pointer()
+                    .icon(LucideIcon::HardDrive)
+                    .label(tr(cx, TextKey::ExplorerRootBreadcrumb))
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate_to(None, cx))),
+            );
         for crumb in &self.breadcrumbs {
             let id = crumb.id.clone();
             let bc_id = SharedString::from(format!("bc-{}", crumb.id));
@@ -625,7 +631,36 @@ impl ExplorerPanel {
                         })),
                 );
         }
-        bar
+        // Ikut `flex_wrap`: turun ke baris kedua saat jendela sempit, bukan
+        // mendorong tombol unggah keluar layar.
+        bar.when(!self.nodes.is_empty(), |bar| {
+            bar.child(
+                div()
+                    .ml_auto()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.view_summary(cx)),
+            )
+        })
+    }
+
+    fn view_summary(&self, cx: &Context<Self>) -> String {
+        let (folders, files, bytes) = summarize_visible_nodes(&self.nodes);
+        if files == 0 {
+            return format!("{folders} {}", tr(cx, TextKey::StatusFolderUnit));
+        }
+        let unit = if folders == 0 {
+            TextKey::StatusFileUnit
+        } else {
+            TextKey::ExplorerViewSummaryItems
+        };
+        format!(
+            "{} {} · {}",
+            folders + files,
+            tr(cx, unit),
+            format_bytes(bytes)
+        )
     }
 
     fn render_table_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1329,7 +1364,13 @@ impl Render for ExplorerPanel {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().w(px(210.0)).child(Input::new(&self.search_input)))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(210.0))
+                                    .min_w_0()
+                                    .child(Input::new(&self.search_input)),
+                            )
                             .when(is_trash, |this| {
                                 let has_items = !self.trashed_items.is_empty();
                                 this.child(
@@ -1442,6 +1483,16 @@ fn detail_row(label: &str, value: String, cx: &gpui_kit::App) -> impl IntoElemen
         )
 }
 
+/// Menghitung `(folder, file, total byte file)` dari node yang sedang tampil.
+fn summarize_visible_nodes(nodes: &[NodeRecord]) -> (usize, usize, u64) {
+    nodes
+        .iter()
+        .fold((0, 0, 0), |(folders, files, bytes), node| match node.kind {
+            NodeKind::Folder => (folders + 1, files, bytes),
+            NodeKind::File => (folders, files + 1, bytes + node.size_bytes),
+        })
+}
+
 fn blake3_hex(bytes: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in bytes {
@@ -1464,6 +1515,29 @@ mod tests {
         assert_eq!(hex.len(), 64);
         assert!(hex.starts_with("ab"));
         assert!(hex.ends_with("0f"));
+    }
+
+    #[test]
+    fn summarizes_visible_folders_files_and_bytes() {
+        let node = |kind, size_bytes| NodeRecord {
+            id: String::new(),
+            parent_id: None,
+            name: String::new(),
+            kind,
+            size_bytes,
+            mime_type: None,
+            blake3_hash: None,
+            created_at: 0,
+            modified_at: 0,
+            deleted_at: None,
+        };
+        assert_eq!(summarize_visible_nodes(&[]), (0, 0, 0));
+        let nodes = [
+            node(NodeKind::Folder, 0),
+            node(NodeKind::File, 100),
+            node(NodeKind::File, 25),
+        ];
+        assert_eq!(summarize_visible_nodes(&nodes), (1, 2, 125));
     }
 
     #[test]

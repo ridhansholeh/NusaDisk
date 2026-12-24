@@ -11,7 +11,7 @@ use crate::crypto::{
     CryptoError, KdfParams, RootKey, WrappedRootKey, format_recovery_key, parse_recovery_key,
     rewrap_root_key, unwrap_root_key, wrap_root_key,
 };
-use crate::db::{DbError, VaultDb};
+use crate::db::{DbError, VaultDb, VaultStats};
 use crate::telegram::TelegramChannelInfo;
 
 pub const META_WRAPPED_ROOT_KEY: &str = "wrapped_root_key";
@@ -106,7 +106,7 @@ pub enum VaultState {
     },
     Unlocked {
         channel: Option<TelegramChannelInfo>,
-        node_count: usize,
+        stats: VaultStats,
     },
 }
 

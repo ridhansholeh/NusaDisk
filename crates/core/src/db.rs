@@ -190,6 +190,26 @@ pub struct PurgeOutcome {
     pub queued_telegram_deletes: usize,
 }
 
+/// Statistik agregat vault yang dihitung murni dari SQLite lokal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultStats {
+    pub active_file_count: usize,
+    pub active_folder_count: usize,
+    pub active_logical_bytes: u64,
+    pub trash_file_count: usize,
+    pub trash_logical_bytes: u64,
+    pub telegram_blob_count: usize,
+    pub telegram_stored_bytes: u64,
+    pub dedup_saved_bytes: u64,
+}
+
+impl VaultStats {
+    /// Total node aktif (file + folder).
+    pub fn total_active_nodes(&self) -> usize {
+        self.active_file_count + self.active_folder_count
+    }
+}
+
 /// Representasi baris tabel `blobs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRecord {
@@ -781,6 +801,58 @@ impl VaultDb {
             |row| row.get(0),
         )?;
         to_u64(total, "total_active_file_bytes")
+    }
+
+    /// Menghitung statistik agregat vault (file/folder aktif, Sampah, ukuran
+    /// fisik di Telegram, dan penghematan deduplikasi).
+    pub fn vault_stats(&self) -> Result<VaultStats, DbError> {
+        let (files, folders, bytes, trash_files, trash_bytes): (i64, i64, i64, i64, i64) =
+            self.conn.query_row(
+                "SELECT COUNT(*) FILTER (WHERE kind = 'file' AND deleted_at IS NULL),
+                        COUNT(*) FILTER (WHERE kind = 'folder' AND deleted_at IS NULL),
+                        COALESCE(SUM(size_bytes) FILTER (WHERE kind = 'file' AND deleted_at IS NULL), 0),
+                        COUNT(*) FILTER (WHERE kind = 'file' AND deleted_at IS NOT NULL),
+                        COALESCE(SUM(size_bytes) FILTER (WHERE kind = 'file' AND deleted_at IS NOT NULL), 0)
+                 FROM nodes",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+        let (blobs, stored): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cipher_size), 0) FROM blobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // ponytail: DISTINCT memindai seluruh extent (~90 ms per 100 ribu file, di
+        // thread engine); tambah index (blob_id, blob_offset, length) bila terasa.
+        let (extent_total, extent_unique): (i64, i64) = self.conn.query_row(
+            "SELECT (SELECT COALESCE(SUM(length), 0) FROM file_extents),
+                    (SELECT COALESCE(SUM(length), 0)
+                     FROM (SELECT DISTINCT blob_id, blob_offset, length FROM file_extents))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let count =
+            |v: i64| usize::try_from(v).map_err(|_| DbError::IntegerOverflow("vault_stats count"));
+
+        Ok(VaultStats {
+            active_file_count: count(files)?,
+            active_folder_count: count(folders)?,
+            active_logical_bytes: to_u64(bytes, "active_logical_bytes")?,
+            trash_file_count: count(trash_files)?,
+            trash_logical_bytes: to_u64(trash_bytes, "trash_logical_bytes")?,
+            telegram_blob_count: count(blobs)?,
+            telegram_stored_bytes: to_u64(stored, "telegram_stored_bytes")?,
+            dedup_saved_bytes: to_u64(extent_total, "extent_total")?
+                .saturating_sub(to_u64(extent_unique, "extent_unique")?),
+        })
     }
 
     /// Mengambil satu node aktif berdasarkan `node_id`.
@@ -2541,5 +2613,117 @@ mod tests {
         db.sanitize_for_snapshot().unwrap();
         assert!(db.list_bot_workers().unwrap().is_empty());
         assert_eq!(db.count_pending_telegram_deletes().unwrap(), 2);
+    }
+
+    fn insert_test_blob(db: &VaultDb, id: u8, message_id: i64, plain: u64, is_packfile: bool) {
+        db.insert_blob(&BlobRecord {
+            id: [id; BLOB_ID_LEN],
+            channel_id: 777,
+            message_id,
+            nonce_prefix: [id; NONCE_PREFIX_LEN],
+            plain_size: plain,
+            cipher_size: plain + 16,
+            is_packfile,
+            created_at: 1,
+        })
+        .unwrap();
+    }
+
+    fn insert_test_file(
+        db: &mut VaultDb,
+        name: &str,
+        hash: u8,
+        blob: u8,
+        offset: u64,
+        len: u64,
+    ) -> String {
+        let node = db
+            .create_file_node(None, name, len, None, &[hash; 32], 2)
+            .unwrap();
+        db.insert_file_extents(
+            &node.id,
+            &[FileExtentRecord {
+                node_id: node.id.clone(),
+                extent_index: 0,
+                blob_id: [blob; BLOB_ID_LEN],
+                blob_offset: offset,
+                length: len,
+            }],
+        )
+        .unwrap();
+        node.id
+    }
+
+    #[test]
+    fn vault_stats_of_empty_vault_is_all_zero() {
+        let db = VaultDb::open_in_memory().unwrap();
+        assert_eq!(db.vault_stats().unwrap(), VaultStats::default());
+    }
+
+    #[test]
+    fn vault_stats_tracks_active_dedup_and_trash() {
+        let mut db = VaultDb::open_in_memory().unwrap();
+        db.create_folder(None, "Foto", 1).unwrap();
+        insert_test_blob(&db, 1, 101, 1000, false);
+        insert_test_blob(&db, 2, 102, 500, false);
+        let a = insert_test_file(&mut db, "a.iso", 1, 1, 0, 1000);
+        insert_test_file(&mut db, "b.iso", 2, 2, 0, 500);
+
+        let before = VaultStats {
+            active_file_count: 2,
+            active_folder_count: 1,
+            active_logical_bytes: 1500,
+            telegram_blob_count: 2,
+            telegram_stored_bytes: 1532,
+            ..VaultStats::default()
+        };
+        assert_eq!(db.vault_stats().unwrap(), before);
+        assert_eq!(before.total_active_nodes(), 3);
+
+        // Duplikat menaikkan ukuran logis & hemat dedup, bukan isi Telegram.
+        db.deduplicate_file(None, "a-copy.iso", &a, 3).unwrap();
+        let deduped = VaultStats {
+            active_file_count: 3,
+            active_logical_bytes: 2500,
+            dedup_saved_bytes: 1000,
+            ..before
+        };
+        assert_eq!(db.vault_stats().unwrap(), deduped);
+
+        // Soft delete hanya memindahkan angka dari aktif ke Sampah.
+        db.soft_delete_node(&a, 4).unwrap();
+        assert_eq!(
+            db.vault_stats().unwrap(),
+            VaultStats {
+                active_file_count: 2,
+                active_logical_bytes: 1500,
+                trash_file_count: 1,
+                trash_logical_bytes: 1000,
+                ..deduped
+            }
+        );
+    }
+
+    #[test]
+    fn vault_stats_partially_purged_packfile_does_not_underflow() {
+        let mut db = VaultDb::open_in_memory().unwrap();
+        insert_test_blob(&db, 9, 109, 50, true);
+        let p1 = insert_test_file(&mut db, "p1.jpg", 1, 9, 0, 25);
+        insert_test_file(&mut db, "p2.jpg", 2, 9, 25, 25);
+        // Dua file berbeda dalam satu packfile bukan duplikat.
+        assert_eq!(db.vault_stats().unwrap().dedup_saved_bytes, 0);
+
+        db.soft_delete_node(&p1, 3).unwrap();
+        db.purge_nodes(&[p1], 4).unwrap();
+        assert_eq!(
+            db.vault_stats().unwrap(),
+            VaultStats {
+                active_file_count: 1,
+                active_logical_bytes: 25,
+                telegram_blob_count: 1,
+                telegram_stored_bytes: 66,
+                ..VaultStats::default()
+            }
+        );
     }
 }
