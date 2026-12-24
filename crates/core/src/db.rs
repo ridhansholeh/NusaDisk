@@ -3,9 +3,10 @@
 //! Skema tabel dan index mengikuti spesifikasi §4 (`vault_meta`, `nodes`,
 //! `blobs`, `file_extents`, `thumbnails`, `transfer_jobs`, `bot_workers`).
 
+use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -116,6 +117,10 @@ pub enum DbError {
     NodeNotFound(String),
     #[error("expected file node for deduplication: {0}")]
     NotAFileNode(String),
+    #[error("move target is not a folder: {0}")]
+    TargetNotAFolder(String),
+    #[error("cannot move folder into itself or its own subfolder: {0}")]
+    MoveIntoDescendant(String),
     #[error("corrupt column value in {0}")]
     InvalidData(&'static str),
     #[error("integer conversion overflow: {0}")]
@@ -180,6 +185,15 @@ pub struct TrashedNodeRecord {
     pub original_path: String,
     pub descendant_count: usize,
     pub total_size_bytes: u64,
+}
+
+/// Hasil operasi pindah node (`move_nodes`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MoveOutcome {
+    pub moved_count: usize,
+    pub skipped_same_parent: usize,
+    /// Nama baru item yang diganti namanya karena bentrok di folder tujuan.
+    pub renamed: Vec<String>,
 }
 
 /// Hasil operasi hapus permanen (`purge_nodes` atau `empty_trash`).
@@ -923,6 +937,90 @@ impl VaultDb {
             .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))
     }
 
+    /// Memindahkan sekumpulan node aktif ke `target_parent_id` (`None` = root)
+    /// secara atomik. Nama yang bentrok diberi akhiran ` (2)`, ` (3)`, dan
+    /// seterusnya; node yang sudah berada di tujuan dilewati tanpa perubahan.
+    pub fn move_nodes(
+        &mut self,
+        node_ids: &[String],
+        target_parent_id: Option<&str>,
+        now: i64,
+    ) -> Result<MoveOutcome, DbError> {
+        // `Immediate`: kunci tulis diambil sebelum membaca, supaya penulis lain
+        // (antrean transfer) tidak menggagalkan transaksi di tengah jalan.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+
+        // Tujuan beserta seluruh induknya; folder di rantai ini tidak boleh ikut pindah.
+        let mut target_chain = HashSet::new();
+        if let Some(target_id) = target_parent_id {
+            let target = self
+                .get_node(target_id)?
+                .ok_or_else(|| DbError::NodeNotFound(target_id.to_owned()))?;
+            if target.kind != NodeKind::Folder {
+                return Err(DbError::TargetNotAFolder(target_id.to_owned()));
+            }
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE chain(id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT n.parent_id FROM nodes n
+                     INNER JOIN chain c ON n.id = c.id
+                     WHERE n.parent_id IS NOT NULL
+                 )
+                 SELECT id FROM chain",
+            )?;
+            target_chain = stmt
+                .query_map(params![target_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+        }
+
+        let mut outcome = MoveOutcome::default();
+        let mut seen = HashSet::new();
+        for node_id in node_ids {
+            if !seen.insert(node_id) {
+                continue;
+            }
+            let node = self
+                .get_node(node_id)?
+                .ok_or_else(|| DbError::NodeNotFound(node_id.clone()))?;
+            if target_chain.contains(node_id) {
+                return Err(DbError::MoveIntoDescendant(node_id.clone()));
+            }
+            if node.parent_id.as_deref() == target_parent_id {
+                outcome.skipped_same_parent += 1;
+                continue;
+            }
+            let name = self.resolve_unique_name(target_parent_id, &node.name, node.kind)?;
+            tx.execute(
+                "UPDATE nodes SET parent_id = ?1, name = ?2, modified_at = ?3 WHERE id = ?4",
+                params![target_parent_id, name, now, node_id],
+            )?;
+            outcome.moved_count += 1;
+            if name != node.name {
+                outcome.renamed.push(name);
+            }
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Nama bebas pertama di `parent_id`: `foto.jpg`, `foto (2).jpg`, `foto (3).jpg`, …
+    fn resolve_unique_name(
+        &self,
+        parent_id: Option<&str>,
+        name: &str,
+        kind: NodeKind,
+    ) -> Result<String, DbError> {
+        let (stem, ext) = split_node_name(name, kind);
+        let mut candidate = name.to_owned();
+        let mut idx = 2u32;
+        while self.find_child_by_name(parent_id, &candidate)?.is_some() {
+            candidate = format!("{stem} ({idx}){ext}");
+            idx += 1;
+        }
+        Ok(candidate)
+    }
+
     /// Mengambil satu node (aktif maupun di sampah) berdasarkan `node_id`.
     fn get_node_any(&self, node_id: &str) -> Result<Option<NodeRecord>, DbError> {
         self.conn
@@ -1091,27 +1189,14 @@ impl VaultDb {
         if self.find_child_by_name(parent_id, original_name)?.is_none() {
             return Ok(original_name.to_owned());
         }
-        let (stem, ext) = if kind == NodeKind::File {
-            if let Some(pos) = original_name.rfind('.')
-                && pos > 0
-            {
-                (&original_name[..pos], Some(&original_name[pos..]))
-            } else {
-                (original_name, None)
-            }
-        } else {
-            (original_name, None)
-        };
+        let (stem, ext) = split_node_name(original_name, kind);
         for idx in 1..=9999u32 {
             let suffix = if idx == 1 {
                 " (pulih)".to_owned()
             } else {
                 format!(" (pulih {idx})")
             };
-            let candidate = match ext {
-                Some(e) => format!("{stem}{suffix}{e}"),
-                None => format!("{stem}{suffix}"),
-            };
+            let candidate = format!("{stem}{suffix}{ext}");
             if self.find_child_by_name(parent_id, &candidate)?.is_none() {
                 return Ok(candidate);
             }
@@ -1795,6 +1880,15 @@ fn to_u64(val: i64, field: &'static str) -> Result<u64, DbError> {
     u64::try_from(val).map_err(|_| DbError::IntegerOverflow(field))
 }
 
+/// Memecah nama menjadi `(stem, ekstensi termasuk titik)`; folder dan dotfile
+/// tidak punya ekstensi.
+fn split_node_name(name: &str, kind: NodeKind) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(pos) if pos > 0 && kind == NodeKind::File => name.split_at(pos),
+        _ => (name, ""),
+    }
+}
+
 fn row_to_node(row: &Row<'_>) -> rusqlite::Result<NodeRecord> {
     let kind_raw: String = row.get(3)?;
     let kind = NodeKind::parse(&kind_raw).map_err(|err| {
@@ -2455,6 +2549,128 @@ mod tests {
             .unwrap();
         let dup_restored = db.restore_node(&dup1.id, 213).unwrap();
         assert_eq!(dup_restored.name, "laporan (pulih).pdf");
+    }
+
+    fn ids(nodes: &[&NodeRecord]) -> Vec<String> {
+        nodes.iter().map(|n| n.id.clone()).collect()
+    }
+
+    #[test]
+    fn move_nodes_reparents_files_and_whole_subtrees() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let a = db.create_folder(None, "A", 1).unwrap();
+        let b = db.create_folder(None, "B", 1).unwrap();
+        let inner = db.create_folder(Some(&a.id), "Dalam", 1).unwrap();
+        let deep = db
+            .create_file_node(Some(&inner.id), "x.txt", 1, None, &[1u8; 32], 1)
+            .unwrap();
+
+        // Folder beserta isinya, dengan ID ganda dalam satu permintaan.
+        let out = db
+            .move_nodes(&ids(&[&inner, &inner]), Some(&b.id), 50)
+            .unwrap();
+        assert_eq!((out.moved_count, out.skipped_same_parent), (1, 0));
+        assert!(out.renamed.is_empty());
+        let moved = db.get_node(&inner.id).unwrap().unwrap();
+        assert_eq!(moved.parent_id.as_deref(), Some(b.id.as_str()));
+        assert_eq!(moved.modified_at, 50);
+        assert_eq!(db.get_node(&deep.id).unwrap().unwrap(), deep);
+        assert!(db.list_children(Some(&a.id)).unwrap().is_empty());
+
+        // File ke root dan kembali; pindah ke tempat yang sama tidak mengubah apa pun.
+        db.move_nodes(&ids(&[&deep]), None, 60).unwrap();
+        let at_root = db.get_node(&deep.id).unwrap().unwrap();
+        assert_eq!(at_root.parent_id, None);
+        let same = db.move_nodes(&ids(&[&deep]), None, 70).unwrap();
+        assert_eq!((same.moved_count, same.skipped_same_parent), (0, 1));
+        assert_eq!(db.get_node(&deep.id).unwrap().unwrap(), at_root);
+        db.move_nodes(&ids(&[&deep]), Some(&a.id), 80).unwrap();
+        assert_eq!(db.list_children(Some(&a.id)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn move_nodes_rejects_cycles_and_bad_targets_without_partial_changes() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let file = db
+            .create_file_node(None, "a.txt", 1, None, &[1u8; 32], 1)
+            .unwrap();
+        // Lebih dalam dari batas 128 milik `list_ancestors`.
+        let top = db.create_folder(None, "0", 1).unwrap();
+        let mut leaf = top.clone();
+        for depth in 1..200 {
+            leaf = db
+                .create_folder(Some(&leaf.id), &depth.to_string(), 1)
+                .unwrap();
+        }
+
+        for target in [&top, &leaf] {
+            // `file` sah dan diproses lebih dulu, tetapi harus ikut dibatalkan.
+            let err = db
+                .move_nodes(&ids(&[&file, &top]), Some(&target.id), 9)
+                .unwrap_err();
+            assert!(matches!(err, DbError::MoveIntoDescendant(id) if id == top.id));
+            assert_eq!(db.get_node(&file.id).unwrap().unwrap(), file);
+            assert_eq!(db.get_node(&top.id).unwrap().unwrap(), top);
+        }
+
+        let err = db.move_nodes(&ids(&[&top]), Some(&file.id), 9).unwrap_err();
+        assert!(matches!(err, DbError::TargetNotAFolder(_)));
+
+        let trashed = db.create_folder(None, "Sampah", 1).unwrap();
+        db.soft_delete_node(&trashed.id, 5).unwrap();
+        for (moving, target) in [(&file, &trashed), (&trashed, &top)] {
+            let err = db
+                .move_nodes(&ids(&[moving]), Some(&target.id), 9)
+                .unwrap_err();
+            assert!(matches!(err, DbError::NodeNotFound(id) if id == trashed.id));
+        }
+    }
+
+    #[test]
+    fn move_nodes_renames_on_case_insensitive_conflicts() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let target = db.create_folder(None, "Tujuan", 1).unwrap();
+        let mut move_in = |name: &str, kind: NodeKind| {
+            let src = db.create_folder(None, "Asal", 1).unwrap();
+            let node = match kind {
+                NodeKind::Folder => db.create_folder(Some(&src.id), name, 1),
+                NodeKind::File => db.create_file_node(Some(&src.id), name, 1, None, &[1u8; 32], 1),
+            }
+            .unwrap();
+            let out = db.move_nodes(&ids(&[&node]), Some(&target.id), 2).unwrap();
+            let new_name = db.get_node(&node.id).unwrap().unwrap().name;
+            let expected: Vec<String> = if new_name == name {
+                Vec::new()
+            } else {
+                vec![new_name.clone()]
+            };
+            assert_eq!(out.renamed, expected);
+            new_name
+        };
+        use NodeKind::{File, Folder};
+        assert_eq!(move_in("foto.jpg", File), "foto.jpg");
+        assert_eq!(move_in("Foto.JPG", File), "Foto (2).JPG");
+        assert_eq!(move_in("foto.jpg", File), "foto (3).jpg");
+        assert_eq!(move_in(".env", File), ".env");
+        assert_eq!(move_in(".env", File), ".env (2)");
+        assert_eq!(move_in("Arsip v1.0", Folder), "Arsip v1.0");
+        assert_eq!(move_in("arsip V1.0", Folder), "arsip V1.0 (2)");
+
+        // Dua file bernama sama dari folder berbeda dalam satu batch.
+        let a = db.create_folder(None, "A", 1).unwrap();
+        let b = db.create_folder(None, "B", 1).unwrap();
+        let fa = db
+            .create_file_node(Some(&a.id), "a.txt", 1, None, &[1u8; 32], 1)
+            .unwrap();
+        let fb = db
+            .create_file_node(Some(&b.id), "a.txt", 1, None, &[2u8; 32], 1)
+            .unwrap();
+        let out = db
+            .move_nodes(&ids(&[&fa, &fb]), Some(&target.id), 3)
+            .unwrap();
+        assert_eq!(out.moved_count, 2);
+        assert_eq!(out.renamed, ["a (2).txt"]);
+        assert_eq!(db.get_node(&fa.id).unwrap().unwrap().name, "a.txt");
     }
 
     #[test]

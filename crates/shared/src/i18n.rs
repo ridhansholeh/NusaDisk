@@ -330,6 +330,14 @@ pub enum TextKey {
     StatusFileUnit,
     StatusFolderUnit,
     ExplorerViewSummaryItems,
+    ActionMoveTo,
+    DialogMoveSearchPlaceholder,
+    DialogMoveConfirm,
+    DialogMoveNoMatch,
+    DialogMoveCurrentLocation,
+    ExplorerMoveRenamed,
+    ExplorerMoveErrorCycle,
+    ExplorerMoveError,
     ExplorerDropZoneUploadTo,
     ExplorerDropZoneEmptyHint,
     ExplorerDropZoneOfflineBlocked,
@@ -647,6 +655,14 @@ impl TextKey {
         Self::StatusFileUnit,
         Self::StatusFolderUnit,
         Self::ExplorerViewSummaryItems,
+        Self::ActionMoveTo,
+        Self::DialogMoveSearchPlaceholder,
+        Self::DialogMoveConfirm,
+        Self::DialogMoveNoMatch,
+        Self::DialogMoveCurrentLocation,
+        Self::ExplorerMoveRenamed,
+        Self::ExplorerMoveErrorCycle,
+        Self::ExplorerMoveError,
         Self::ExplorerDropZoneUploadTo,
         Self::ExplorerDropZoneEmptyHint,
         Self::ExplorerDropZoneOfflineBlocked,
@@ -1040,6 +1056,18 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::StatusFileUnit => "file",
         TextKey::StatusFolderUnit => "folder",
         TextKey::ExplorerViewSummaryItems => "item",
+        TextKey::ActionMoveTo => "Pindahkan ke…",
+        TextKey::DialogMoveSearchPlaceholder => "Cari folder…",
+        TextKey::DialogMoveConfirm => "Pindahkan",
+        TextKey::DialogMoveNoMatch => "Tidak ada folder yang cocok",
+        TextKey::DialogMoveCurrentLocation => "Lokasi saat ini",
+        TextKey::ExplorerMoveRenamed => {
+            "Nama yang sama sudah ada di folder tujuan. Dipindahkan dengan nama baru:"
+        }
+        TextKey::ExplorerMoveErrorCycle => {
+            "Folder tidak bisa dipindahkan ke dirinya sendiri atau ke subfoldernya"
+        }
+        TextKey::ExplorerMoveError => "Gagal memindahkan:",
         TextKey::ExplorerDropZoneUploadTo => "Lepas untuk unggah ke",
         TextKey::ExplorerDropZoneEmptyHint => {
             "Atau tarik & lepas file/folder dari Explorer ke sini"
@@ -1432,6 +1460,18 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::StatusFileUnit => "files",
         TextKey::StatusFolderUnit => "folders",
         TextKey::ExplorerViewSummaryItems => "items",
+        TextKey::ActionMoveTo => "Move to…",
+        TextKey::DialogMoveSearchPlaceholder => "Search folders…",
+        TextKey::DialogMoveConfirm => "Move",
+        TextKey::DialogMoveNoMatch => "No matching folders",
+        TextKey::DialogMoveCurrentLocation => "Current location",
+        TextKey::ExplorerMoveRenamed => {
+            "That name was already taken in the destination folder. Moved with a new name:"
+        }
+        TextKey::ExplorerMoveErrorCycle => {
+            "A folder cannot be moved into itself or its own subfolder"
+        }
+        TextKey::ExplorerMoveError => "Could not move:",
         TextKey::ExplorerDropZoneUploadTo => "Drop to upload to",
         TextKey::ExplorerDropZoneEmptyHint => "Or drag & drop files/folders from Explorer here",
         TextKey::ExplorerDropZoneOfflineBlocked => "Connect Telegram first to upload",

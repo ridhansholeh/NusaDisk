@@ -539,6 +539,22 @@ impl NusaDiskShell {
                 });
                 cx.notify();
             }
+            EngineEvent::NodesMoved { renamed } => {
+                self.explorer
+                    .update(cx, |panel, cx| panel.on_nodes_moved(renamed, cx));
+            }
+            EngineEvent::MoveNodesFailed {
+                into_descendant,
+                message,
+            } => {
+                self.explorer.update(cx, |panel, cx| {
+                    panel.on_move_failed(into_descendant, message, cx);
+                });
+            }
+            EngineEvent::AllFoldersListed { folders } => {
+                self.explorer
+                    .update(cx, |panel, cx| panel.on_all_folders_listed(folders, cx));
+            }
             EngineEvent::BlobsPurged { blob_ids } => {
                 if let Ok(vfs) = self.vfs.lock() {
                     vfs.evict_blobs(&blob_ids);
