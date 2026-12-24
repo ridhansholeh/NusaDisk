@@ -3,6 +3,7 @@
 //! Read-Ahead Prefetcher.
 
 pub mod cache;
+mod media_server;
 pub mod path;
 mod read_file;
 #[cfg(target_os = "windows")]
@@ -17,6 +18,7 @@ use thiserror::Error;
 use tracing::info;
 
 pub use cache::{CacheStats, CachedBlockReader, DEFAULT_PREFETCH_BLOCKS};
+pub use media_server::{MediaStream, open_media_stream};
 pub use path::{
     ResolvedNode, VirtualEntry, build_virtual_path_for_node, resolve_directory_entries,
     resolve_virtual_path, sanitize_windows_name,

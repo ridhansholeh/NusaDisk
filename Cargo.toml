@@ -19,7 +19,7 @@ authors = ["NusaDisk Contributors"]
 
 [workspace.dependencies]
 gpui-kit = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net"] }
 async-channel = "2"
 thiserror = "2"
 tracing = "0.1"
@@ -30,8 +30,10 @@ argon2 = "0.6"
 base64 = "0.23"
 blake2 = "0.11"
 blake3 = "1.8"
+bytes = "1"
 chacha20poly1305 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+cpal = "0.18"
 futures-util = "0.3"
 grammers-client = "0.12"
 grammers-mtproto = "0.12"
@@ -39,6 +41,9 @@ grammers-mtsender = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-tl-types = "0.12"
 hayro = "0.10"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico"] }
 md5 = "0.8"
 mime_guess = "2"
@@ -54,7 +59,7 @@ sha2 = "0.11"
 tray-icon = "0.21"
 url = "2"
 uuid = { version = "1", features = ["v7"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 winfsp = "0.13"
 zeroize = { version = "1.9", features = ["derive"] }
 zstd = "0.13"

@@ -4,7 +4,7 @@ NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Pak
 
 ## 1. FFmpeg (`ffmpeg.exe` — Build LGPL Minimal, Sidecar Terpisah)
 
-- **Penggunaan**: Dipanggil sebagai proses *sidecar* terpisah (`ffmpeg.exe`) untuk mengekstrak 1 frame thumbnail video. NusaDisk **tidak** melakukan *static-linking* terhadap library FFmpeg.
+- **Penggunaan**: Dipanggil sebagai proses *sidecar* terpisah (`ffmpeg.exe`) untuk mengekstrak 1 frame thumbnail video dan mendekode video/audio saat diputar di pratinjau. NusaDisk **tidak** melakukan *static-linking* terhadap library FFmpeg.
 - **Lisensi**: GNU Lesser General Public License v2.1 atau lebih baru (**LGPL-2.1+**). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt` dalam paket Installer dan Portable.
 - **Sumber Build**: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) varian **`win64-lgpl`** (tanpa komponen GPL seperti `libx264`/`libx265`).
 - **Source Code FFmpeg**: [https://ffmpeg.org/download.html](https://ffmpeg.org/download.html)
@@ -26,6 +26,8 @@ Daftar lengkap dependensi crate Rust beserta versinya tercatat di `Cargo.lock`:
 - `winfsp` Rust bindings (GPL-3.0 / MIT — dynamic delay-load ke runtime WinFsp)
 - `chacha20poly1305`, `argon2`, `blake2`, `blake3`, `sha2`, `ring`, `zeroize` (MIT / Apache-2.0 / ISC)
 - `reqwest`, `rustls`, `tokio`, `serde`, `semver`, `chrono`, `rusqlite`, `zstd`, `image`, `tray-icon`, `rfd` (MIT / Apache-2.0 / BSD)
+- `hyper`, `hyper-util`, `http-body-util`, `bytes`, `rand` (MIT / Apache-2.0) — server lokal `127.0.0.1` untuk pemutar
+- `cpal` (Apache-2.0) — keluaran suara
 - `hayro` dan crate `hayro-*`, `vello_cpu` (MIT / Apache-2.0) — perender PDF murni Rust, tanpa DLL tambahan
 
 ## 4. Font dan Tabel Karakter untuk Pratinjau PDF

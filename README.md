@@ -46,7 +46,7 @@ Download the latest release from the [Releases](https://github.com/ridhansholeh/
 ### Option 1 — Installer (Recommended)
 1. Download `NusaDisk-<version>-windows-x64-setup.exe`.
 2. Run the installer (defaults to **per-user** at `%LOCALAPPDATA%\Programs\NusaDisk` — no UAC prompt on auto-update).
-3. LGPL `ffmpeg.exe` is bundled automatically for video thumbnails.
+3. LGPL `ffmpeg.exe` is bundled automatically for video thumbnails and in-app playback.
 4. If the **WinFsp** driver is missing, the installer offers an optional checkbox to download and launch the official WinFsp MSI.
 
 ### Option 2 — Portable ZIP

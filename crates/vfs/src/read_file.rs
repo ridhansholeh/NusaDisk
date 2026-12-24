@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nusadisk_core::VaultReadHandle;
 use nusadisk_core::crypto::{PLAINTEXT_BLOCK_SIZE, RootKey};
-use nusadisk_core::db::{FileExtentRecord, NodeKind, VaultDb};
+use nusadisk_core::db::{BlobRecord, FileExtentRecord, NodeKind, VaultDb};
 use nusadisk_core::telegram::{BlobTransport, TelegramChannelInfo};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -18,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::{CachedBlockReader, VfsError};
 
 /// Blok yang diunduh bersamaan, sama dengan drive virtual (1 blok + 3 prefetch).
-const PARALLEL_BLOCKS: usize = 4;
+pub(crate) const PARALLEL_BLOCKS: usize = 4;
 /// FLOOD_WAIT di atas ini dilaporkan sebagai error, seperti pada jalur upload.
 const MAX_FLOOD_WAIT_SECS: u64 = 30;
 const MAX_FLOOD_RETRIES: usize = 12;
@@ -34,45 +35,117 @@ pub async fn read_node_bytes_limited(
     node_id: &str,
     max_bytes: u64,
 ) -> Result<Zeroizing<Vec<u8>>, VfsError> {
-    // Koneksi SQLite ditutup sebelum `await` pertama agar future ini `Send`.
-    let (size, extents, blobs) = {
+    let file = StoredFile::load(db_path, node_id)?;
+    if file.size > max_bytes {
+        return Err(VfsError::FileTooLarge {
+            size: file.size,
+            limit: max_bytes,
+        });
+    }
+    let read_piece = |piece| file.read_piece(reader, &transport, root_key, channel, piece);
+    let len = usize::try_from(file.size).map_err(io_error)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+    let mut pieces = stream::iter(file.pieces(0..file.size))
+        .map(read_piece)
+        .buffered(PARALLEL_BLOCKS);
+    while let Some(piece) = pieces.try_next().await? {
+        bytes.extend_from_slice(&piece);
+    }
+    drop(pieces);
+    Ok(bytes)
+}
+
+/// Potongan isi file yang berada di dalam satu blok.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Piece {
+    extent: usize,
+    offset: u64,
+    len: usize,
+}
+
+/// Letak isi satu file di dalam blob; koneksi SQLite sudah ditutup lagi.
+pub(crate) struct StoredFile {
+    pub(crate) size: u64,
+    extents: Vec<FileExtentRecord>,
+    blobs: HashMap<[u8; 32], BlobRecord>,
+}
+
+impl StoredFile {
+    pub(crate) fn load(db_path: &Path, node_id: &str) -> Result<Self, VfsError> {
         let db = VaultDb::open_existing(db_path).map_err(io_error)?;
         let node = db
             .get_node(node_id)
             .map_err(io_error)?
             .filter(|n| n.kind == NodeKind::File)
             .ok_or_else(|| VfsError::Io("file not found in local database".to_owned()))?;
-        if node.size_bytes > max_bytes {
-            return Err(VfsError::FileTooLarge {
-                size: node.size_bytes,
-                limit: max_bytes,
-            });
+        let (size, extents) = (
+            node.size_bytes,
+            db.get_file_extents(node_id).map_err(io_error)?,
+        );
+        let stored: u64 = extents.iter().map(|extent| extent.length).sum();
+        if stored != size {
+            return Err(VfsError::Io(format!(
+                "file is incomplete: {stored} of {size} bytes"
+            )));
         }
-        let extents = db.get_file_extents(node_id).map_err(io_error)?;
         let mut blobs = HashMap::new();
         for extent in &extents {
             if let Some(blob) = db.get_blob(&extent.blob_id).map_err(io_error)? {
                 blobs.insert(extent.blob_id, blob);
             }
         }
-        (node.size_bytes, extents, blobs)
-    };
-
-    let stored: u64 = extents.iter().map(|extent| extent.length).sum();
-    if stored != size {
-        return Err(VfsError::Io(format!(
-            "file is incomplete: {stored} of {size} bytes"
-        )));
+        Ok(Self {
+            size,
+            extents,
+            blobs,
+        })
     }
-    let len = usize::try_from(size).map_err(io_error)?;
-    let get_blob = |id: &[u8; 32]| Ok(blobs.get(id).cloned());
-    let read_piece = async |(index, offset, take): (usize, u64, usize)| {
+
+    /// Memotong `range` tepat di batas blok, agar tidak ada blok yang diunduh dua kali.
+    pub(crate) fn pieces(&self, range: Range<u64>) -> Vec<Piece> {
+        let block = PLAINTEXT_BLOCK_SIZE as u64;
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for (index, extent) in self.extents.iter().enumerate() {
+            let mut offset = range.start.saturating_sub(start);
+            let end = extent.length.min(range.end.saturating_sub(start));
+            while offset < end {
+                let in_block = (extent.blob_offset + offset) % block;
+                let len = (end - offset).min(block - in_block);
+                pieces.push(Piece {
+                    extent: index,
+                    offset,
+                    len: len as usize,
+                });
+                offset += len;
+            }
+            start += extent.length;
+        }
+        pieces
+    }
+
+    /// Nomor blok tempat `piece` berada di dalam blob-nya.
+    pub(crate) fn block_index(&self, piece: Piece) -> u64 {
+        (self.extents[piece.extent].blob_offset + piece.offset) / PLAINTEXT_BLOCK_SIZE as u64
+    }
+
+    /// Membaca satu potongan; batas laju Telegram yang singkat ditunggu.
+    pub(crate) async fn read_piece(
+        &self,
+        reader: &Arc<CachedBlockReader>,
+        transport: &Arc<dyn BlobTransport>,
+        root_key: &RootKey,
+        channel: &TelegramChannelInfo,
+        piece: Piece,
+    ) -> Result<Zeroizing<Vec<u8>>, VfsError> {
+        let extents = &self.extents[piece.extent..=piece.extent];
+        let get_blob = |id: &[u8; 32]| Ok(self.blobs.get(id).cloned());
+        let (offset, len) = (piece.offset, piece.len);
         let mut retries = 0;
         loop {
-            let tp = Arc::clone(&transport);
-            let extents = &extents[index..=index];
+            let tp = Arc::clone(transport);
             let read = reader.read_range(
-                extents, get_blob, tp, root_key, channel, offset, take, None, None,
+                extents, get_blob, tp, root_key, channel, offset, len, None, None,
             );
             match read.await {
                 Err(VfsError::FloodWait { seconds })
@@ -84,33 +157,7 @@ pub async fn read_node_bytes_limited(
                 result => return result.map(Zeroizing::new),
             }
         }
-    };
-    let mut bytes = Zeroizing::new(Vec::with_capacity(len));
-    let mut pieces = stream::iter(block_pieces(&extents))
-        .map(read_piece)
-        .buffered(PARALLEL_BLOCKS);
-    while let Some(piece) = pieces.try_next().await? {
-        bytes.extend_from_slice(&piece);
     }
-    drop(pieces);
-    Ok(bytes)
-}
-
-/// Memotong isi file menjadi `(indeks extent, offset, panjang)` yang masing-masing
-/// berada di dalam satu blok, agar tidak ada blok yang diunduh dua kali.
-fn block_pieces(extents: &[FileExtentRecord]) -> Vec<(usize, u64, usize)> {
-    let block = PLAINTEXT_BLOCK_SIZE as u64;
-    let mut pieces = Vec::new();
-    for (index, extent) in extents.iter().enumerate() {
-        let mut offset = 0;
-        while offset < extent.length {
-            let in_block = (extent.blob_offset + offset) % block;
-            let take = (extent.length - offset).min(block - in_block);
-            pieces.push((index, offset, take as usize));
-            offset += take;
-        }
-    }
-    pieces
 }
 
 /// Menjalankan [`read_node_bytes_limited`] di runtime engine dengan sesi vault yang
@@ -138,7 +185,7 @@ pub fn read_vault_file(
     async move { rx.await.unwrap_or(Err(VfsError::VaultNotReady)) }
 }
 
-fn io_error(err: impl std::fmt::Display) -> VfsError {
+pub(crate) fn io_error(err: impl std::fmt::Display) -> VfsError {
     VfsError::Io(err.to_string())
 }
 
@@ -146,7 +193,6 @@ fn io_error(err: impl std::fmt::Display) -> VfsError {
 mod tests {
     use super::*;
     use nusadisk_core::crypto::{derive_blob_dek, encrypt_block};
-    use nusadisk_core::db::BlobRecord;
     use nusadisk_core::telegram::MockBlobTransport;
     use uuid::Uuid;
 

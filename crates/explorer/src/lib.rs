@@ -7,6 +7,9 @@
 
 mod move_picker;
 mod pdf;
+mod playback;
+mod player;
+mod screen;
 mod viewer;
 
 use std::collections::{HashMap, HashSet};
@@ -46,6 +49,7 @@ use nusadisk_shared::{
 };
 
 use move_picker::{DragPreview, DraggedNodes, MovePicker, can_move_into};
+pub use player::{MediaSource, OpenMediaFuture, OpenMediaSink};
 use viewer::FileViewer;
 pub use viewer::{ReadFileFuture, ReadFileSink};
 
@@ -101,6 +105,7 @@ pub struct ExplorerPanel {
     send_command: CommandSink,
     on_open_in_drive: Option<OpenInDriveSink>,
     read_file: Option<ReadFileSink>,
+    open_media: Option<OpenMediaSink>,
     _search_sub: Subscription,
 }
 
@@ -144,6 +149,7 @@ impl ExplorerPanel {
             send_command,
             on_open_in_drive: None,
             read_file: None,
+            open_media: None,
             _search_sub: search_sub,
         }
     }
@@ -155,6 +161,11 @@ impl ExplorerPanel {
     /// Cara membaca isi file ke RAM untuk pratinjau, terlepas dari virtual drive.
     pub fn set_read_file_handler(&mut self, handler: ReadFileSink) {
         self.read_file = Some(handler);
+    }
+
+    /// Cara menyiapkan video dan audio untuk pemutar, terlepas dari virtual drive.
+    pub fn set_open_media_handler(&mut self, handler: OpenMediaSink) {
+        self.open_media = Some(handler);
     }
 
     /// Menutup semua dialog dan membuang isi file yang sedang dipratinjau.
@@ -920,8 +931,9 @@ impl ExplorerPanel {
     fn open_viewer(&mut self, node: NodeRecord, window: &mut Window, cx: &mut Context<Self>) {
         let images = self.nodes.iter().filter(|n| viewer::is_image(n));
         let siblings = images.cloned().collect();
-        let (panel, read_file) = (cx.entity().downgrade(), self.read_file.clone());
-        let viewer = cx.new(|cx| FileViewer::new(panel, read_file, node, siblings, window, cx));
+        let panel = cx.entity().downgrade();
+        let sinks = (self.read_file.clone(), self.open_media.clone());
+        let viewer = cx.new(|cx| FileViewer::new(panel, sinks, node, siblings, window, cx));
         self.viewer = Some(viewer.downgrade());
         let focus_handle = viewer.read(cx).focus_handle.clone();
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -2798,8 +2810,14 @@ mod tests {
     ) -> Rc<std::cell::RefCell<Vec<String>>> {
         let reads = Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = reads.clone();
+        let mime = |name: &str| match name.rsplit_once('.')?.1 {
+            "mp4" | "mkv" => Some("video/mp4".to_owned()),
+            "mp3" => Some("audio/mpeg".to_owned()),
+            _ => None,
+        };
         let nodes = files.iter().map(|&(name, size_bytes)| NodeRecord {
             size_bytes,
+            mime_type: mime(name),
             ..child_node(name, NodeKind::File)
         });
         let nodes = nodes.collect();
@@ -3059,6 +3077,114 @@ mod tests {
         settle(cx);
         assert!(!has_dialog(cx));
         assert!(panel.read_with(cx, |p, _| p.viewer.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn media_is_opened_once_and_released_when_the_viewer_closes(cx: &mut gpui_kit::TestAppContext) {
+        let (panel, _sent, cx) = test_panel(cx);
+        show_files(
+            &panel,
+            cx,
+            &[("film.mp4", 9), ("lagu.mp3", 9), ("rusak.mkv", 9)],
+            HashMap::new(),
+        );
+        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let held = Rc::new(());
+        let (log, guard) = (opened.clone(), held.clone());
+        panel.update(cx, |p, _| {
+            p.set_open_media_handler(Rc::new(move |id| {
+                let guard = guard.clone();
+                let result = match id.as_str() {
+                    "rusak.mkv" => Err("koneksi putus".to_owned()),
+                    // Port 9 tidak menjawab; yang diuji hanya kepemilikannya.
+                    _ => Ok(MediaSource {
+                        url: "http://127.0.0.1:9/".to_owned(),
+                        take_error: Box::new(move || {
+                            let _ = &guard;
+                            None
+                        }),
+                    }),
+                };
+                log.borrow_mut().push(id);
+                Box::pin(async move { result })
+            }));
+        });
+
+        for (name, lock) in [("drag-film.mp4", false), ("drag-lagu.mp3", true)] {
+            click(cx, name);
+            assert!(cx.debug_bounds("player-stage").is_some(), "{name}");
+            assert!(cx.debug_bounds("player-toggle").is_some(), "{name}");
+            // Tombol tetap aman ditekan dalam keadaan apa pun.
+            cx.simulate_keystrokes("space right left");
+            click(cx, "player-mute");
+            if lock {
+                cx.update(|window, cx| panel.update(cx, |p, cx| p.on_vault_locked(window, cx)));
+                assert_eq!(Rc::strong_count(&held), 2, "langsung ditutup saat dikunci");
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            settle(cx);
+            assert!(!has_dialog(cx), "{name}");
+            assert_eq!(Rc::strong_count(&held), 2, "{name} masih terbuka");
+        }
+
+        click(cx, "drag-rusak.mkv");
+        assert!(cx.debug_bounds("player-error").is_some());
+        assert_eq!(*opened.borrow(), ["film.mp4", "lagu.mp3", "rusak.mkv"]);
+    }
+
+    #[gpui_kit::test]
+    fn video_fills_the_screen_until_escape_or_lock(cx: &mut gpui_kit::TestAppContext) {
+        fn is_fullscreen(cx: &mut gpui_kit::VisualTestContext) -> bool {
+            settle(cx);
+            cx.update(|window, _| window.is_fullscreen())
+        }
+        let (panel, _sent, cx) = test_panel(cx);
+        show_files(
+            &panel,
+            cx,
+            &[("film.mp4", 9), ("lagu.mp3", 9)],
+            HashMap::new(),
+        );
+        panel.update(cx, |p, _| {
+            p.set_open_media_handler(Rc::new(|_| Box::pin(async { Err("putus".to_owned()) })));
+        });
+
+        click(cx, "drag-film.mp4");
+        click(cx, "player-fullscreen");
+        assert!(is_fullscreen(cx));
+        let screen = cx.update(|window, _| window.viewport_size());
+        let stage = cx.debug_bounds("player-stage").unwrap();
+        assert_eq!((stage.origin, stage.size), (Default::default(), screen));
+        // Tepi layar berada di luar dialog; mengekliknya tidak boleh menutupnya.
+        cx.simulate_click(gpui_kit::point(px(3.0), px(3.0)), Default::default());
+        assert!(is_fullscreen(cx));
+        assert!(has_dialog(cx));
+
+        // Esc pertama hanya keluar dari layar penuh.
+        cx.simulate_keystrokes("escape");
+        assert!(!is_fullscreen(cx));
+        assert!(has_dialog(cx));
+        assert!(cx.debug_bounds("player-stage").unwrap().size != screen);
+        cx.simulate_keystrokes("f");
+        assert!(is_fullscreen(cx));
+        cx.simulate_keystrokes("f11");
+        assert!(!is_fullscreen(cx));
+
+        cx.simulate_keystrokes("f");
+        assert!(is_fullscreen(cx));
+        cx.update(|window, cx| panel.update(cx, |p, cx| p.on_vault_locked(window, cx)));
+        assert!(!is_fullscreen(cx));
+        assert!(!has_dialog(cx));
+
+        // Audio tidak punya apa pun untuk ditampilkan selayar penuh.
+        click(cx, "drag-lagu.mp3");
+        assert!(cx.debug_bounds("player-fullscreen").is_none());
+        cx.simulate_keystrokes("f");
+        assert!(!is_fullscreen(cx));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!has_dialog(cx));
     }
 
     /// Klik kanan pada `selector`, lalu pilih item ke-`nth` lewat keyboard.

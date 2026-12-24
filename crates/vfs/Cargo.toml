@@ -8,8 +8,13 @@ authors.workspace = true
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nusadisk-core.workspace = true
+rand.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

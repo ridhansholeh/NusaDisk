@@ -18,7 +18,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _,
         alert::Alert,
         button::{Button, ButtonVariants as _},
-        dialog::Confirm,
+        dialog::{Cancel, Confirm},
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState},
         scroll::{ScrollableElement as _, ScrollbarAxis},
@@ -38,6 +38,7 @@ use nusadisk_shared::{TextKey, format_bytes, tr};
 use zeroize::Zeroizing;
 
 use crate::pdf::{PdfDocument, PdfError};
+use crate::player::{OpenMediaSink, Player};
 use crate::{ExplorerPanel, blake3_hex, detail_row};
 
 pub type ReadFileFuture = Pin<Box<dyn Future<Output = Result<Zeroizing<Vec<u8>>, String>>>>;
@@ -114,7 +115,7 @@ struct Picture {
 }
 
 /// `buffer` harus sudah berurutan BGRA, sesuai format tekstur GPUI.
-fn render_image(buffer: RgbaImage) -> Arc<RenderImage> {
+pub(crate) fn render_image(buffer: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(buffer)]))
 }
 
@@ -250,6 +251,7 @@ enum Content {
     Loading,
     Image(Picture),
     Pdf(PdfView),
+    Media(Entity<Player>),
     Text {
         editor: Entity<EditorState>,
         is_utf8: bool,
@@ -301,6 +303,7 @@ fn decode(kind: PreviewKind, bytes: Zeroizing<Vec<u8>>) -> Result<Decoded, Strin
 pub(crate) struct FileViewer {
     panel: WeakEntity<ExplorerPanel>,
     read_file: Option<ReadFileSink>,
+    open_media: Option<OpenMediaSink>,
     pub(crate) node: NodeRecord,
     /// Gambar yang tampil di Explorer saat penampil dibuka, untuk Sebelumnya/Berikutnya.
     siblings: Vec<NodeRecord>,
@@ -317,7 +320,7 @@ pub(crate) struct FileViewer {
 impl FileViewer {
     pub(crate) fn new(
         panel: WeakEntity<ExplorerPanel>,
-        read_file: Option<ReadFileSink>,
+        (read_file, open_media): (Option<ReadFileSink>, Option<OpenMediaSink>),
         node: NodeRecord,
         siblings: Vec<NodeRecord>,
         window: &mut Window,
@@ -333,6 +336,7 @@ impl FileViewer {
         let mut this = Self {
             panel,
             read_file,
+            open_media,
             node: node.clone(),
             siblings,
             content: Content::Loading,
@@ -353,6 +357,11 @@ impl FileViewer {
         self.node = node;
 
         let kind = kind_of(&self.node);
+        if let (PreviewKind::Video | PreviewKind::Audio, Some(open)) = (kind, &self.open_media) {
+            let (source, video) = (open(self.node.id.clone()), kind == PreviewKind::Video);
+            let player = cx.new(|cx| Player::new(source, video, window, cx));
+            return self.set_content(Content::Media(player), window, cx);
+        }
         let limit = match kind {
             PreviewKind::Image => MAX_IMAGE_BYTES,
             PreviewKind::Text => MAX_TEXT_BYTES,
@@ -401,7 +410,11 @@ impl FileViewer {
     }
 
     fn set_content(&mut self, content: Content, window: &mut Window, cx: &mut Context<Self>) {
-        for image in std::mem::replace(&mut self.content, content).into_images() {
+        let old = std::mem::replace(&mut self.content, content);
+        if let Content::Media(player) = &old {
+            player.update(cx, |player, cx| player.stop(window, cx));
+        }
+        for image in old.into_images() {
             cx.drop_image(image, Some(window));
         }
         cx.notify();
@@ -566,12 +579,39 @@ impl FileViewer {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        match event.keystroke.key.as_str() {
+        let key = event.keystroke.key.as_str();
+        if let Content::Media(player) = &self.content {
+            // Pada tombol yang terfokus, spasi menekan tombol itu.
+            let on_button = !self.focus_handle.is_focused(window);
+            player.update(cx, |player, cx| {
+                player.wake(cx);
+                match key {
+                    "left" => player.skip(-1.0, window, cx),
+                    "right" => player.skip(1.0, window, cx),
+                    "space" if !on_button => player.toggle(window, cx),
+                    "f" | "f11" => player.toggle_fullscreen(window),
+                    _ => {}
+                }
+            });
+            return;
+        }
+        match key {
             "left" | "pageup" => self.go(-1, window, cx),
             "right" | "pagedown" => self.go(1, window, cx),
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Esc pada layar penuh hanya keluar dari layar penuh, tidak menutup penampil.
+    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        let exited = match &self.content {
+            Content::Media(player) => player.update(cx, |player, _| player.exit_fullscreen(window)),
+            _ => false,
+        };
+        if !exited {
+            cx.propagate();
+        }
     }
 
     /// Skala saat ini: 1.0 berarti satu piksel gambar per satu piksel layar.
@@ -986,6 +1026,7 @@ impl FileViewer {
                     })
                     .into_any_element()
             }
+            Content::Media(player) => player.clone().into_any_element(),
             Content::Text { editor, is_utf8 } => v_flex()
                 .size_full()
                 .gap_2()
@@ -1058,6 +1099,7 @@ impl Render for FileViewer {
             .on_key_down(cx.listener(Self::on_key_down))
             // Tanpa ini Enter, mis. di kolom halaman, menutup dialog.
             .on_action(|_: &Confirm, _, _| {})
+            .on_action(cx.listener(Self::on_cancel))
             .w_full()
             // Sisanya dipakai judul dialog, padding, dan jarak ke tepi jendela.
             .h((window.viewport_size().height - px(130.0)).max(px(200.0)))
