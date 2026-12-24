@@ -5854,6 +5854,7 @@ name = "nusadisk-vfs"
 version = "0.1.1"
 dependencies = [
  "blake3",
+ "futures-util",
  "nusadisk-core",
  "thiserror 2.0.21",
  "tokio",

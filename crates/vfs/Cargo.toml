@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 blake3.workspace = true
+futures-util.workspace = true
 nusadisk-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -22,4 +23,5 @@ winfsp.workspace = true
 winfsp.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true

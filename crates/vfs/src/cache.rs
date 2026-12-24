@@ -19,6 +19,8 @@ use nusadisk_core::telegram::{BlobTransport, TelegramChannelInfo};
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
+use crate::VfsError;
+
 /// Jumlah blok `1 MiB` berikutnya yang di-prefetch saat pola baca sekuensial terdeteksi.
 pub const DEFAULT_PREFETCH_BLOCKS: u64 = 3;
 
@@ -502,7 +504,7 @@ impl CachedBlockReader {
         len: usize,
         seq_detector: Option<&Mutex<SequentialDetector>>,
         rt_handle: Option<&tokio::runtime::Handle>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, VfsError> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -520,8 +522,11 @@ impl CachedBlockReader {
                 continue;
             }
 
-            let blob = get_blob(&extent.blob_id)?
-                .ok_or_else(|| "blob metadata not found in local database".to_owned())?;
+            let blob = get_blob(&extent.blob_id)
+                .map_err(VfsError::Io)?
+                .ok_or_else(|| {
+                    VfsError::Io("blob metadata not found in local database".to_owned())
+                })?;
             let dek = derive_blob_dek(root_key, &blob.id);
             let total_blocks = block_count_for_plaintext(blob.plain_size);
 
@@ -556,8 +561,7 @@ impl CachedBlockReader {
                                 loc.ciphertext_offset,
                                 ct_len,
                             )
-                            .await
-                            .map_err(|err| err.to_string())?;
+                            .await?;
                         self.disk.put(key, &fetched);
                         fetched
                     };
@@ -569,7 +573,7 @@ impl CachedBlockReader {
                         is_final,
                         &ct,
                     )
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| VfsError::Io(err.to_string()))?;
                     self.hot.put(key, decrypted)
                 };
 

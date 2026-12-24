@@ -5,21 +5,26 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::{StreamExt, TryStreamExt, stream};
 use nusadisk_core::VaultReadHandle;
-use nusadisk_core::crypto::RootKey;
-use nusadisk_core::db::{NodeKind, VaultDb};
+use nusadisk_core::crypto::{PLAINTEXT_BLOCK_SIZE, RootKey};
+use nusadisk_core::db::{FileExtentRecord, NodeKind, VaultDb};
 use nusadisk_core::telegram::{BlobTransport, TelegramChannelInfo};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::{CachedBlockReader, VfsError};
 
+/// Blok yang diunduh bersamaan, sama dengan drive virtual (1 blok + 3 prefetch).
+const PARALLEL_BLOCKS: usize = 4;
+/// FLOOD_WAIT di atas ini dilaporkan sebagai error, seperti pada jalur upload.
+const MAX_FLOOD_WAIT_SECS: u64 = 30;
+const MAX_FLOOD_RETRIES: usize = 12;
+
 /// Mengembalikan seluruh isi file `node_id` yang sudah didekripsi. File yang lebih
 /// besar dari `max_bytes` ditolak sebelum ada blok yang diunduh.
-///
-/// ponytail: blok diunduh berurutan; unduh paralel bila pratinjau file besar
-/// terasa lambat.
 pub async fn read_node_bytes_limited(
     reader: &Arc<CachedBlockReader>,
     db_path: &Path,
@@ -53,22 +58,59 @@ pub async fn read_node_bytes_limited(
         (node.size_bytes, extents, blobs)
     };
 
-    let len = usize::try_from(size).map_err(io_error)?;
-    let get_blob = |id: &[u8; 32]| Ok(blobs.get(id).cloned());
-    let bytes = reader
-        .read_range(
-            &extents, get_blob, transport, root_key, channel, 0, len, None, None,
-        )
-        .await
-        .map(Zeroizing::new)
-        .map_err(VfsError::Io)?;
-    if bytes.len() != len {
+    let stored: u64 = extents.iter().map(|extent| extent.length).sum();
+    if stored != size {
         return Err(VfsError::Io(format!(
-            "file is incomplete: {} of {len} bytes",
-            bytes.len()
+            "file is incomplete: {stored} of {size} bytes"
         )));
     }
+    let len = usize::try_from(size).map_err(io_error)?;
+    let get_blob = |id: &[u8; 32]| Ok(blobs.get(id).cloned());
+    let read_piece = async |(index, offset, take): (usize, u64, usize)| {
+        let mut retries = 0;
+        loop {
+            let tp = Arc::clone(&transport);
+            let extents = &extents[index..=index];
+            let read = reader.read_range(
+                extents, get_blob, tp, root_key, channel, offset, take, None, None,
+            );
+            match read.await {
+                Err(VfsError::FloodWait { seconds })
+                    if seconds <= MAX_FLOOD_WAIT_SECS && retries < MAX_FLOOD_RETRIES =>
+                {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(seconds + 1)).await;
+                }
+                result => return result.map(Zeroizing::new),
+            }
+        }
+    };
+    let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+    let mut pieces = stream::iter(block_pieces(&extents))
+        .map(read_piece)
+        .buffered(PARALLEL_BLOCKS);
+    while let Some(piece) = pieces.try_next().await? {
+        bytes.extend_from_slice(&piece);
+    }
+    drop(pieces);
     Ok(bytes)
+}
+
+/// Memotong isi file menjadi `(indeks extent, offset, panjang)` yang masing-masing
+/// berada di dalam satu blok, agar tidak ada blok yang diunduh dua kali.
+fn block_pieces(extents: &[FileExtentRecord]) -> Vec<(usize, u64, usize)> {
+    let block = PLAINTEXT_BLOCK_SIZE as u64;
+    let mut pieces = Vec::new();
+    for (index, extent) in extents.iter().enumerate() {
+        let mut offset = 0;
+        while offset < extent.length {
+            let in_block = (extent.blob_offset + offset) % block;
+            let take = (extent.length - offset).min(block - in_block);
+            pieces.push((index, offset, take as usize));
+            offset += take;
+        }
+    }
+    pieces
 }
 
 /// Menjalankan [`read_node_bytes_limited`] di runtime engine dengan sesi vault yang
@@ -103,8 +145,8 @@ fn io_error(err: impl std::fmt::Display) -> VfsError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nusadisk_core::crypto::{PLAINTEXT_BLOCK_SIZE, derive_blob_dek, encrypt_block};
-    use nusadisk_core::db::{BlobRecord, FileExtentRecord};
+    use nusadisk_core::crypto::{derive_blob_dek, encrypt_block};
+    use nusadisk_core::db::BlobRecord;
     use nusadisk_core::telegram::MockBlobTransport;
     use uuid::Uuid;
 
@@ -206,6 +248,101 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Blok diunduh beberapa sekaligus, tetap berurutan, masing-masing sekali saja,
+    /// dan menunggu saat Telegram membatasi laju unduhan.
+    #[tokio::test(start_paused = true)]
+    async fn downloads_blocks_in_parallel_and_waits_out_flood_limits() {
+        const BLOCKS: usize = 6;
+        let dir = std::env::temp_dir().join(format!("nusadisk-read-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let transport = Arc::new(MockBlobTransport::new());
+        let root_key = RootKey::generate();
+        let channel = TelegramChannelInfo {
+            channel_id: 42,
+            access_hash: 1,
+            title: "Vault".to_owned(),
+        };
+
+        // File berada di tengah packfile, jadi awalnya tidak sejajar dengan batas blok.
+        let pack: Vec<u8> = (0..(BLOCKS - 1) * PLAINTEXT_BLOCK_SIZE + 5000)
+            .map(|i| (i / 1000 % 251) as u8)
+            .collect();
+        let (start, end) = (700, pack.len() - 300);
+        let (blob_id, nonce_prefix) = ([3u8; 32], [6u8; 16]);
+        let dek = derive_blob_dek(&root_key, &blob_id);
+        let ciphertext: Vec<u8> = pack
+            .chunks(PLAINTEXT_BLOCK_SIZE)
+            .enumerate()
+            .flat_map(|(i, part)| {
+                let last = i + 1 == BLOCKS;
+                encrypt_block(&dek, &blob_id, &nonce_prefix, i as u64, last, part).unwrap()
+            })
+            .collect();
+        let size = (end - start) as u64;
+        let mut db = VaultDb::open(&db_path).unwrap();
+        let node = db
+            .create_file_node(None, "foto.jpg", size, None, &[0; 32], 1)
+            .unwrap();
+        db.insert_blob(&BlobRecord {
+            id: blob_id,
+            channel_id: 42,
+            message_id: 7,
+            nonce_prefix,
+            plain_size: pack.len() as u64,
+            cipher_size: ciphertext.len() as u64,
+            is_packfile: true,
+            created_at: 1,
+        })
+        .unwrap();
+        db.insert_file_extents(
+            &node.id,
+            &[FileExtentRecord {
+                node_id: node.id.clone(),
+                extent_index: 0,
+                blob_id,
+                blob_offset: start as u64,
+                length: size,
+            }],
+        )
+        .unwrap();
+        drop(db);
+        transport.seed_blob(42, 7, ciphertext);
+
+        let read = async |cache: &str| {
+            let reader = Arc::new(CachedBlockReader::new(dir.join(cache), 16 * 1024 * 1024));
+            let started = tokio::time::Instant::now();
+            let (tp, id) = (transport.clone(), &node.id);
+            let bytes =
+                read_node_bytes_limited(&reader, &db_path, &root_key, &channel, tp, id, size).await;
+            (bytes, started.elapsed().as_secs())
+        };
+
+        // Blok pertama paling lambat: empat blok berjalan bersama selama 3 detik,
+        // dua sisanya menyusul 1 detik. Satu per satu butuh 8 detik.
+        transport.delay_next_downloads([3, 1, 1, 1, 1, 1].map(Duration::from_secs));
+        let (bytes, seconds) = read("a").await;
+        assert!(*bytes.unwrap() == pack[start..end]);
+        assert_eq!(seconds, 4);
+        assert_eq!(transport.download_call_count(), BLOCKS);
+
+        // Batas laju yang singkat ditunggu, hanya blok itu yang diulang.
+        transport.reset_download_call_count();
+        transport.fail_next_download_with_flood_wait(5);
+        let (bytes, seconds) = read("b").await;
+        assert!(*bytes.unwrap() == pack[start..end]);
+        assert!((5..=7).contains(&seconds), "{seconds}");
+        assert_eq!(transport.download_call_count(), BLOCKS + 1);
+
+        // Batas laju yang panjang langsung dilaporkan.
+        transport.fail_next_download_with_flood_wait(600);
+        let (bytes, seconds) = read("c").await;
+        assert!(bytes.unwrap_err().to_string().contains("600s"));
+        assert_eq!(seconds, 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
