@@ -30,6 +30,8 @@ cargo test --workspace
 
 Dengan mengirimkan pull request, Anda setuju kontribusi Anda dilisensikan di bawah dual-license **`MIT OR Apache-2.0`**.
 
+Branch `main` diproteksi untuk semua orang, termasuk admin: perubahan masuk lewat pull request dengan CI `Build & Test (Windows)` hijau, lalu **Squash and merge**. Push langsung, force-push, dan penghapusan `main` ditolak.
+
 ## Alur Rilis (Release Process)
 
 NusaDisk menggunakan pola **rilis mingguan (*weekly release train*)** dengan pengembangan harian di branch `main`:
@@ -43,7 +45,7 @@ NusaDisk menggunakan pola **rilis mingguan (*weekly release train*)** dengan pen
 
 ### Memotong Rilis Lokal
 
-Gunakan `scripts/cut-release.ps1` untuk validasi, bump versi (`Cargo.toml`, `Cargo.lock`, `installer/nusadisk.iss`), promosi `CHANGELOG.md`, pemeriksaan `fmt`/`clippy`/`test`, serta pembuatan commit & annotated tag lokal:
+Gunakan `scripts/cut-release.ps1` untuk validasi, bump versi (`Cargo.toml`, `Cargo.lock`, `installer/nusadisk.iss`), promosi `CHANGELOG.md`, pemeriksaan `fmt`/`clippy`/`test`, serta pembuatan commit rilis di branch `release/vX.Y.Z`:
 
 ```powershell
 # Simulasi tanpa mengubah file atau git
@@ -58,5 +60,14 @@ pwsh -NoProfile -File scripts/cut-release.ps1 -Bump patch
 # Rilis pre-release / RC eksplisit
 pwsh -NoProfile -File scripts/cut-release.ps1 -Version 0.2.0-rc.1
 ```
+
+Buka PR dari branch `release/vX.Y.Z` ke `main` dan *Squash and merge* tanpa mengubah judul commit. Setelah itu, buat dan push tag dari `main` terbaru:
+
+```powershell
+git switch main && git pull --ff-only
+pwsh -NoProfile -File scripts/cut-release.ps1 -Tag -Push
+```
+
+Di branch `hotfix/vX.Y.Z`, script tetap membuat commit dan tag sekaligus. Setelah rilis, bawa perubahan hotfix kembali ke `main` lewat PR.
 
 Script **tidak** otomatis melakukan `git push` kecuali flag `-Push` diberikan secara eksplisit. Pushing tag `vX.Y.Z` akan memicu `.github/workflows/release.yml` untuk membangun, menandatangani dengan Minisign, dan memublikasikan rilis di GitHub Releases.

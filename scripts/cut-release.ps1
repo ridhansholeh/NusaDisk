@@ -6,7 +6,12 @@
     Menjalankan validasi pre-flight Git, menghitung versi target (SemVer),
     mempromosikan bagian ## [Unreleased] di CHANGELOG.md (memangkas sub-bagian kosong),
     memperbarui Cargo.toml, Cargo.lock, dan installer/nusadisk.iss, menjalankan
-    pemeriksaan cargo fmt/clippy/test, lalu membuat commit dan annotated tag vX.Y.Z.
+    pemeriksaan cargo fmt/clippy/test, lalu membuat commit rilis.
+
+    Branch main diproteksi (wajib PR), jadi rilis dari main berjalan dua tahap:
+      1. -Bump / -Version : commit rilis dibuat di branch release/vX.Y.Z untuk PR.
+      2. -Tag             : setelah PR di-squash ke main, buat annotated tag vX.Y.Z.
+    Dari branch hotfix/*, commit dan tag tetap dibuat sekaligus.
 
     Script tidak melakukan git push secara otomatis kecuali flag -Push diberikan.
 
@@ -15,6 +20,7 @@
     pwsh -NoProfile -File scripts/cut-release.ps1 -Bump minor
     pwsh -NoProfile -File scripts/cut-release.ps1 -Bump patch
     pwsh -NoProfile -File scripts/cut-release.ps1 -Version 0.2.0-rc.1
+    pwsh -NoProfile -File scripts/cut-release.ps1 -Tag -Push
 #>
 [CmdletBinding(DefaultParameterSetName = "ByBump")]
 param(
@@ -24,6 +30,9 @@ param(
 
     [Parameter(Mandatory, ParameterSetName = "ByVersion")]
     [string]$Version,
+
+    [Parameter(Mandatory, ParameterSetName = "ByTag")]
+    [switch]$Tag,
 
     [switch]$DryRun,
     [switch]$SkipChecks,
@@ -129,6 +138,45 @@ try {
     $patch = [int]$curSemver.Groups[3].Value
     $curPrerelease = $curSemver.Groups[4].Value
 
+    # Tahap 2: tag commit rilis yang sudah di-merge ke main lewat PR
+    if ($Tag) {
+        $tagName = "v$currentVersion"
+        if ($branch -ne "main") {
+            throw "-Tag hanya boleh dijalankan dari branch 'main' (saat ini: '$branch')."
+        }
+        Invoke-CheckedCommand -Description "Mengambil origin/main" -Command {
+            git fetch --quiet --tags origin main
+        }
+        if ((git rev-parse HEAD) -ne (git rev-parse refs/remotes/origin/main)) {
+            throw "Branch main lokal tidak sama dengan origin/main. Jalankan 'git pull --ff-only' lebih dulu."
+        }
+        $subject = git log -1 --format=%s
+        if ($subject -notmatch "^chore\(release\): $([regex]::Escape($tagName))( \(#\d+\))?$") {
+            throw "Commit terakhir di main bukan commit rilis $tagName (subjek: '$subject'). Merge PR rilis lebih dulu, sebelum PR lain masuk."
+        }
+        git rev-parse -q --verify "refs/tags/$tagName" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            throw "Tag Git '$tagName' sudah ada di repositori."
+        }
+
+        if ($DryRun) {
+            Write-Host "=== DRY RUN: Tag $tagName pada $(git rev-parse --short HEAD) ===" -ForegroundColor Green
+            exit 0
+        }
+        Invoke-CheckedCommand -Description "Membuat annotated tag $tagName" -Command {
+            git tag -a $tagName -m "NusaDisk $tagName"
+        }
+        if ($Push) {
+            Invoke-CheckedCommand -Description "Push tag $tagName ke origin" -Command {
+                git push origin "refs/tags/$tagName"
+            }
+        } else {
+            Write-Host "Tag lokal $tagName siap. Untuk memublikasikan rilis (memicu release.yml):" -ForegroundColor Cyan
+            Write-Host "  git push origin refs/tags/$tagName"
+        }
+        exit 0
+    }
+
     if ($PSCmdlet.ParameterSetName -eq "ByBump") {
         if (-not [string]::IsNullOrEmpty($curPrerelease)) {
             throw "Versi saat ini '$currentVersion' memiliki suffix pre-release ('$curPrerelease'). Gunakan -Version secara eksplisit."
@@ -155,6 +203,19 @@ try {
     git rev-parse -q --verify "refs/tags/$tagName" *> $null
     if ($LASTEXITCODE -eq 0) {
         throw "Tag Git '$tagName' sudah ada di repositori."
+    }
+
+    # main diproteksi: commit rilis harus lewat PR, tag menyusul dengan -Tag
+    $viaPullRequest = $branch -eq "main"
+    $releaseBranch = if ($viaPullRequest) { "release/$tagName" } else { $branch }
+    if ($viaPullRequest) {
+        git rev-parse -q --verify "refs/heads/$releaseBranch" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            throw "Branch '$releaseBranch' sudah ada. Hapus atau lanjutkan branch tersebut."
+        }
+        $pushCommand = "git push -u origin $releaseBranch"
+    } else {
+        $pushCommand = "git push origin $branch --follow-tags"
     }
 
     # 3. Validasi & pangkas bagian ## [Unreleased] di CHANGELOG.md
@@ -279,13 +340,18 @@ try {
         Write-Host "-------------------------------" -ForegroundColor Cyan
         Write-Host ""
         Write-Host "Perintah Git yang akan dijalankan (tanpa -DryRun):" -ForegroundColor Yellow
+        if ($viaPullRequest) {
+            Write-Host "  git switch -c $releaseBranch"
+        }
         Write-Host "  git add Cargo.toml Cargo.lock installer/nusadisk.iss CHANGELOG.md"
         Write-Host "  git commit -m `"chore(release): $tagName`""
-        Write-Host "  git tag -a `"$tagName`" -m `"NusaDisk $tagName`""
+        if (-not $viaPullRequest) {
+            Write-Host "  git tag -a `"$tagName`" -m `"NusaDisk $tagName`""
+        }
         if ($Push) {
-            Write-Host "  git push origin $branch --follow-tags"
+            Write-Host "  $pushCommand"
         } else {
-            Write-Host "  (Manual) git push origin $branch --follow-tags"
+            Write-Host "  (Manual) $pushCommand"
         }
         exit 0
     }
@@ -347,15 +413,22 @@ try {
         exit 1
     }
 
-    # 8. Commit & Annotated Tag
+    # 8. Commit (dan annotated tag untuk hotfix)
+    if ($viaPullRequest) {
+        Invoke-CheckedCommand -Description "Membuat branch $releaseBranch" -Command {
+            git switch -c $releaseBranch
+        }
+    }
     Invoke-CheckedCommand -Description "Staging file rilis" -Command {
         git add Cargo.toml Cargo.lock installer/nusadisk.iss CHANGELOG.md
     }
     Invoke-CheckedCommand -Description "Membuat commit rilis" -Command {
         git commit -m "chore(release): $tagName"
     }
-    Invoke-CheckedCommand -Description "Membuat annotated tag $tagName" -Command {
-        git tag -a $tagName -m "NusaDisk $tagName"
+    if (-not $viaPullRequest) {
+        Invoke-CheckedCommand -Description "Membuat annotated tag $tagName" -Command {
+            git tag -a $tagName -m "NusaDisk $tagName"
+        }
     }
 
     Write-Host ""
@@ -363,16 +436,26 @@ try {
 
     # 9. Push opsional atau instruksi lanjutan
     if ($Push) {
-        Invoke-CheckedCommand -Description "Push branch $branch dan tag $tagName ke origin" -Command {
-            git push origin $branch --follow-tags
+        Invoke-CheckedCommand -Description "Push $releaseBranch ke origin" -Command {
+            if ($viaPullRequest) {
+                git push -u origin $releaseBranch
+            } else {
+                git push origin $branch --follow-tags
+            }
         }
         Write-Host ""
-        Write-Host "=== Rilis $tagName telah di-push ke origin ===" -ForegroundColor Green
+        Write-Host "=== $releaseBranch telah di-push ke origin ===" -ForegroundColor Green
     } else {
         Write-Host ""
         Write-Host "=== Rilis lokal $tagName siap ===" -ForegroundColor Green
-        Write-Host "Langkah berikutnya untuk memublikasikan rilis:" -ForegroundColor Cyan
-        Write-Host "  git push origin $branch --follow-tags"
+        Write-Host "Langkah berikutnya:" -ForegroundColor Cyan
+        Write-Host "  $pushCommand"
+    }
+    if ($viaPullRequest) {
+        Write-Host "  gh pr create --base main --head $releaseBranch --title `"chore(release): $tagName`" --body `"Rilis $tagName`""
+        Write-Host "  (setelah CI hijau: Squash and merge, judul commit jangan diubah)"
+        Write-Host "  git switch main && git pull --ff-only"
+        Write-Host "  pwsh -NoProfile -File scripts/cut-release.ps1 -Tag -Push"
     }
 
     if ($isPrerelease) {

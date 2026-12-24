@@ -8,13 +8,10 @@ on:
       - "LICENSE-*"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE.md"
+  # No paths-ignore here: this job is a required check on main, and a skipped
+  # workflow would leave docs-only pull requests pending forever.
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "LICENSE-*"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
   workflow_dispatch: {}
 
 env:
