@@ -1,11 +1,12 @@
 //! Fitur Explorer & Galeri Thumbnail WebP untuk NusaDisk.
 //!
 //! Mendukung navigasi folder (Breadcrumb), filter kategori, pencarian real-time,
-//! toggle **Tabel / Galeri**, native file/folder/save picker (`rfd`), drop zone
+//! toggle **Tabel / Galeri**, menu klik kanan, pratinjau file ([`viewer`]), native file/folder/save picker (`rfd`), drop zone
 //! upload dari Windows Explorer, serta
 //! dialog Buat Folder, Ganti Nama, Detail Enkripsi, dan Hapus (soft-delete).
 
 mod move_picker;
+mod viewer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -26,6 +27,7 @@ use gpui_kit::{
         dialog::DialogFooter,
         h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         v_flex,
     },
@@ -42,9 +44,12 @@ use nusadisk_shared::{
 };
 
 use move_picker::{DragPreview, DraggedNodes, MovePicker, can_move_into};
+use viewer::FileViewer;
+pub use viewer::{ReadFileFuture, ReadFileSink};
 
 type CommandSink = Rc<dyn Fn(EngineCommand)>;
 type OpenInDriveSink = Rc<dyn Fn(String)>;
+type NodeAction = fn(&mut ExplorerPanel, NodeRecord, &mut Window, &mut Context<ExplorerPanel>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -90,8 +95,10 @@ pub struct ExplorerPanel {
     move_notice: Option<MoveNotice>,
     /// Dialog "Pindahkan ke…" yang menunggu daftar folder.
     move_picker: Option<WeakEntity<MovePicker>>,
+    viewer: Option<WeakEntity<FileViewer>>,
     send_command: CommandSink,
     on_open_in_drive: Option<OpenInDriveSink>,
+    read_file: Option<ReadFileSink>,
     _search_sub: Subscription,
 }
 
@@ -129,14 +136,29 @@ impl ExplorerPanel {
             self_drive_warning: false,
             move_notice: None,
             move_picker: None,
+            viewer: None,
             send_command,
             on_open_in_drive: None,
+            read_file: None,
             _search_sub: search_sub,
         }
     }
 
     pub fn set_open_in_drive_handler(&mut self, handler: OpenInDriveSink) {
         self.on_open_in_drive = Some(handler);
+    }
+
+    /// Cara membaca isi file ke RAM untuk pratinjau, terlepas dari virtual drive.
+    pub fn set_read_file_handler(&mut self, handler: ReadFileSink) {
+        self.read_file = Some(handler);
+    }
+
+    /// Menutup semua dialog dan membuang isi file yang sedang dipratinjau.
+    pub fn on_vault_locked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.viewer.take().and_then(|v| v.upgrade()) {
+            viewer.update(cx, |viewer, cx| viewer.clear(window, cx));
+        }
+        window.close_all_dialogs(cx);
     }
 
     pub fn set_mounted_drive(&mut self, drive: Option<char>, cx: &mut Context<Self>) {
@@ -336,10 +358,132 @@ impl ExplorerPanel {
     ) {
         if modifiers.shift || modifiers.secondary(cx) {
             self.select_node(&node.id, modifiers, cx);
-        } else if node.kind == NodeKind::Folder {
-            self.navigate_to(Some(node.id.clone()), cx);
         } else {
-            self.open_details_dialog(node.clone(), window, cx);
+            self.open_node(node.clone(), window, cx);
+        }
+    }
+
+    /// Masuk ke folder, atau menampilkan isi file di dalam aplikasi.
+    fn open_node(&mut self, node: NodeRecord, window: &mut Window, cx: &mut Context<Self>) {
+        if node.kind == NodeKind::Folder {
+            self.navigate_to(Some(node.id), cx);
+        } else {
+            self.open_viewer(node, window, cx);
+        }
+    }
+
+    fn menu_item(
+        panel: &WeakEntity<Self>,
+        node: &NodeRecord,
+        label: &'static str,
+        icon: LucideIcon,
+        action: NodeAction,
+    ) -> PopupMenuItem {
+        let (panel, node) = (panel.clone(), node.clone());
+        PopupMenuItem::new(label)
+            .icon(icon)
+            .on_click(move |_, window, cx| {
+                let _ = panel.update(cx, |this, cx| action(this, node.clone(), window, cx));
+            })
+    }
+
+    /// Menu klik kanan untuk satu item vault. Hanya pemindahan yang berlaku untuk
+    /// seluruh pilihan; aksi lain untuk item yang diklik.
+    fn node_menu(
+        panel: WeakEntity<Self>,
+        node: NodeRecord,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        move |menu, _, cx| {
+            let Some(this) = panel.upgrade() else {
+                return menu;
+            };
+            let this = this.read(cx);
+            let is_file = node.kind == NodeKind::File;
+            let item = |label, icon, action: NodeAction| {
+                Self::menu_item(&panel, &node, tr(cx, label), icon, action)
+            };
+            menu.item(if is_file {
+                item(TextKey::ActionOpenPreview, LucideIcon::Eye, Self::open_node)
+            } else {
+                item(
+                    TextKey::ActionOpenFolder,
+                    LucideIcon::FolderOpen,
+                    Self::open_node,
+                )
+            })
+            .when(is_file && this.mounted_drive.is_some(), |menu| {
+                menu.item(item(
+                    TextKey::ActionOpenInDrive,
+                    LucideIcon::ExternalLink,
+                    |this, node, _, _| this.open_in_drive(&node),
+                ))
+            })
+            .when(is_file, |menu| {
+                let download = item(
+                    TextKey::ActionDownload,
+                    LucideIcon::Download,
+                    |this, node, _, cx| this.pick_download(node, cx),
+                );
+                menu.item(download.disabled(!this.telegram_connected))
+            })
+            .item(item(
+                TextKey::ActionMoveTo,
+                LucideIcon::FolderInput,
+                |this, node, window, cx| {
+                    let nodes = if this.selected_ids.contains(&node.id) {
+                        this.selected_nodes()
+                    } else {
+                        vec![node]
+                    };
+                    this.open_move_dialog(nodes, window, cx);
+                },
+            ))
+            .item(item(
+                TextKey::ActionRename,
+                LucideIcon::Pencil,
+                |this, node, window, cx| this.open_rename_dialog(node, window, cx),
+            ))
+            .item(item(
+                TextKey::ActionDetails,
+                LucideIcon::Info,
+                |this, node, window, cx| this.open_details_dialog(node, window, cx),
+            ))
+            .separator()
+            .item(
+                item(
+                    TextKey::ActionDelete,
+                    LucideIcon::Trash,
+                    |this, node, window, cx| this.open_delete_dialog(node, window, cx),
+                )
+                .danger(),
+            )
+        }
+    }
+
+    fn trash_menu(
+        panel: WeakEntity<Self>,
+        node: NodeRecord,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        move |menu, _, cx| {
+            menu.item(Self::menu_item(
+                &panel,
+                &node,
+                tr(cx, TextKey::ActionRestore),
+                LucideIcon::Undo2,
+                |this, node, _, _| {
+                    (this.send_command)(EngineCommand::RestoreNode { node_id: node.id });
+                },
+            ))
+            .item(
+                Self::menu_item(
+                    &panel,
+                    &node,
+                    tr(cx, TextKey::ActionDeletePermanently),
+                    LucideIcon::Trash,
+                    |this, node, window, cx| this.open_purge_confirm_dialog(node, window, cx),
+                )
+                .danger(),
+            )
         }
     }
 
@@ -755,6 +899,29 @@ impl ExplorerPanel {
         )
     }
 
+    fn open_in_drive(&self, node: &NodeRecord) {
+        if let Some(handler) = &self.on_open_in_drive {
+            handler(node.id.clone());
+        }
+    }
+
+    fn open_viewer(&mut self, node: NodeRecord, window: &mut Window, cx: &mut Context<Self>) {
+        let images = self.nodes.iter().filter(|n| viewer::is_image(n));
+        let siblings = images.cloned().collect();
+        let (panel, read_file) = (cx.entity().downgrade(), self.read_file.clone());
+        let viewer = cx.new(|cx| FileViewer::new(panel, read_file, node, siblings, window, cx));
+        self.viewer = Some(viewer.downgrade());
+        let focus_handle = viewer.read(cx).focus_handle.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            dialog
+                .title(viewer.read(cx).node.name.clone())
+                .w(window.viewport_size().width)
+                .centered()
+                .child(viewer.clone())
+        });
+        window.focus(&focus_handle, cx);
+    }
+
     fn open_details_dialog(&self, node: NodeRecord, window: &mut Window, cx: &mut Context<Self>) {
         let title = tr(cx, TextKey::DialogDetailsTitle);
         let close_label = tr(cx, TextKey::ActionClose);
@@ -893,7 +1060,7 @@ impl ExplorerPanel {
 
     fn open_purge_confirm_dialog(
         &self,
-        item: TrashedNodeRecord,
+        node: NodeRecord,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -901,12 +1068,12 @@ impl ExplorerPanel {
         let title = format!(
             "{} “{}”?",
             tr(cx, TextKey::ActionDeletePermanently),
-            item.node.name
+            node.name
         );
         let body = tr(cx, TextKey::DialogDeletePermanentWarning);
         let confirm_label = tr(cx, TextKey::ActionDeletePermanently);
         let cancel_label = tr(cx, TextKey::ActionCancel);
-        let node_id = item.node.id;
+        let node_id = node.id;
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let send = send.clone();
@@ -1322,9 +1489,7 @@ impl ExplorerPanel {
                                         .icon(LucideIcon::ExternalLink)
                                         .tooltip(tr(cx, TextKey::ActionOpenInDrive))
                                         .on_click(cx.listener(move |this, _, _, _| {
-                                            if let Some(ref handler) = this.on_open_in_drive {
-                                                handler(node_drv.id.clone());
-                                            }
+                                            this.open_in_drive(&node_drv);
                                         })),
                                 )
                             })
@@ -1387,7 +1552,8 @@ impl ExplorerPanel {
                                         this.open_delete_dialog(node_del.clone(), window, cx);
                                     })),
                             ),
-                    ),
+                    )
+                    .context_menu(Self::node_menu(cx.entity().downgrade(), node.clone())),
             );
         }
 
@@ -1561,9 +1727,7 @@ impl ExplorerPanel {
                                             .icon(LucideIcon::ExternalLink)
                                             .tooltip(tr(cx, TextKey::ActionOpenInDrive))
                                             .on_click(cx.listener(move |this, _, _, _| {
-                                                if let Some(ref handler) = this.on_open_in_drive {
-                                                    handler(node_drv.id.clone());
-                                                }
+                                                this.open_in_drive(&node_drv);
                                             })),
                                         )
                                     })
@@ -1621,7 +1785,8 @@ impl ExplorerPanel {
                                         ),
                                     ),
                             ),
-                    ),
+                    )
+                    .context_menu(Self::node_menu(cx.entity().downgrade(), node.clone())),
             );
         }
 
@@ -1669,7 +1834,7 @@ impl ExplorerPanel {
             let purge_id = SharedString::from(format!("trash-purge-{}", item.node.id));
             let restore_node_id = item.node.id.clone();
             let send_restore = self.send_command.clone();
-            let item_purge = item.clone();
+            let node_purge = item.node.clone();
             let size_text = if is_folder && item.total_size_bytes == 0 && item.descendant_count == 0
             {
                 "—".to_owned()
@@ -1685,6 +1850,7 @@ impl ExplorerPanel {
             list = list.child(
                 h_flex()
                     .id(row_id)
+                    .debug_selector(|| format!("trash-{}", item.node.id))
                     .w_full()
                     .px_4()
                     .py_2()
@@ -1783,13 +1949,14 @@ impl ExplorerPanel {
                                     .tooltip(purge_tip)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_purge_confirm_dialog(
-                                            item_purge.clone(),
+                                            node_purge.clone(),
                                             window,
                                             cx,
                                         );
                                     })),
                             ),
-                    ),
+                    )
+                    .context_menu(Self::trash_menu(cx.entity().downgrade(), item.node.clone())),
             );
         }
 
@@ -2564,6 +2731,333 @@ mod tests {
         cx.simulate_input("x");
         cx.run_until_parked();
         assert_eq!(selected(cx), "");
+    }
+
+    /// Menunggu animasi dialog, unduhan, dan dekode selesai.
+    fn settle(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..2 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            // Dialog yang menutup baru dilepas saat frame berikutnya digambar.
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    }
+
+    fn click(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        let position = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(position, Default::default());
+        settle(cx);
+    }
+
+    fn has_dialog(cx: &mut gpui_kit::VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// Mengisi panel dengan file `(nama, ukuran)` dan pembaca file tiruan yang
+    /// mencatat setiap permintaan; file yang tidak ada di `contents` gagal dibaca.
+    fn show_files(
+        panel: &Entity<ExplorerPanel>,
+        cx: &mut gpui_kit::VisualTestContext,
+        files: &[(&str, u64)],
+        contents: HashMap<&'static str, Vec<u8>>,
+    ) -> Rc<std::cell::RefCell<Vec<String>>> {
+        let reads = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = reads.clone();
+        let nodes = files.iter().map(|&(name, size_bytes)| NodeRecord {
+            size_bytes,
+            ..child_node(name, NodeKind::File)
+        });
+        let nodes = nodes.collect();
+        panel.update(cx, |p, cx| {
+            p.set_read_file_handler(Rc::new(move |id, limit| {
+                let result = match contents.get(id.as_str()) {
+                    Some(bytes) if bytes.len() as u64 <= limit => Ok(bytes.clone().into()),
+                    _ => Err("koneksi putus".to_owned()),
+                };
+                log.borrow_mut().push(id);
+                Box::pin(async move { result })
+            }));
+            let crumbs = vec![test_node("aktif", NodeKind::Folder)];
+            p.on_explorer_snapshot(Some("aktif".to_owned()), crumbs, nodes, Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        reads
+    }
+
+    #[gpui_kit::test]
+    fn clicking_an_image_opens_the_viewer_and_arrows_walk_the_images(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (panel, _sent, cx) = test_panel(cx);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(30, 20)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let reads = show_files(
+            &panel,
+            cx,
+            &[("a.png", 9), ("b.txt", 9), ("c.png", 9), ("d.png", 9)],
+            HashMap::from([
+                ("a.png", png.clone()),
+                ("b.txt", b"halo".to_vec()),
+                ("c.png", png),
+            ]),
+        );
+        let viewer = |cx: &mut gpui_kit::VisualTestContext| {
+            panel.read_with(cx, |p, _| p.viewer.as_ref().and_then(|v| v.upgrade()))
+        };
+        let info = |cx: &mut gpui_kit::VisualTestContext| {
+            let viewer = viewer(cx).unwrap();
+            viewer.read_with(cx, |v, _| format!("{}: {}", v.node.name, v.info_text()))
+        };
+
+        for mode in [ViewMode::Table, ViewMode::Gallery] {
+            panel.update(cx, |p, cx| {
+                p.view_mode = mode;
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            click(cx, "drag-a.png");
+            assert_eq!(info(cx), "a.png: 30 × 20 · 9 B");
+            cx.simulate_keystrokes("left");
+            settle(cx);
+            assert_eq!(info(cx), "a.png: 30 × 20 · 9 B");
+            // Teks di antaranya dilewati; perbesaran kembali ke semula.
+            click(cx, "viewer-zoom-actual");
+            click(cx, "viewer-zoom-in");
+            assert_eq!(info(cx), "a.png: 30 × 20 · 9 B · 125%");
+            cx.simulate_keystrokes("right");
+            settle(cx);
+            assert_eq!(info(cx), "c.png: 30 × 20 · 9 B");
+            click(cx, "viewer-zoom-in");
+            click(cx, "viewer-rotate");
+            assert_eq!(info(cx), "c.png: 20 × 30 · 9 B");
+            // Yang gagal dibaca tetap bisa ditinggalkan.
+            click(cx, "viewer-next");
+            assert_eq!(info(cx), "d.png: 9 B");
+            click(cx, "viewer-prev");
+            assert_eq!(info(cx), "c.png: 30 × 20 · 9 B");
+            assert_eq!(
+                reads.borrow_mut().drain(..).collect::<Vec<_>>(),
+                ["a.png", "c.png", "d.png", "c.png"]
+            );
+
+            // Detail bertumpuk di atas penampil; Esc menutup satu per satu.
+            click(cx, "viewer-details");
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            assert!(has_dialog(cx) && viewer(cx).is_some());
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            assert!(!has_dialog(cx));
+            assert!(viewer(cx).is_none(), "isi file masih tertahan di RAM");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn zooming_keeps_the_picture_centred_and_the_toolbar_still(cx: &mut gpui_kit::TestAppContext) {
+        let (panel, _sent, cx) = test_panel(cx);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(3000, 4000)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let contents = HashMap::from([("a.png", png.into_inner())]);
+        show_files(&panel, cx, &[("a.png", 9)], contents);
+        click(cx, "drag-a.png");
+
+        let bounds = |cx: &mut gpui_kit::VisualTestContext, id| cx.debug_bounds(id).unwrap();
+        let (stage, button) = (bounds(cx, "viewer-stage"), bounds(cx, "viewer-zoom-in"));
+        let mut previous = px(0.0);
+        for step in 0..9 {
+            let image = bounds(cx, "viewer-image");
+            let drift = image.center() - stage.center();
+            assert!(
+                drift.x.abs() < px(1.5) && drift.y.abs() < px(1.5),
+                "langkah {step}: bergeser {drift:?}"
+            );
+            assert!(image.size.height > previous, "langkah {step}");
+            assert_eq!(bounds(cx, "viewer-zoom-in"), button, "langkah {step}");
+            previous = image.size.height;
+            click(cx, "viewer-zoom-in");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn text_is_copied_in_full_and_other_files_are_never_downloaded(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (panel, _sent, cx) = test_panel(cx);
+        const MIB: u64 = 1024 * 1024;
+        let text = "baris satu\nbaris dua — é\n";
+        let reads = show_files(
+            &panel,
+            cx,
+            &[
+                ("a.md", 9),
+                ("besar.log", 4 * MIB + 1),
+                ("besar.png", 50 * MIB + 1),
+                ("film.mp4", 9),
+                ("arsip.zip", 9),
+            ],
+            HashMap::from([("a.md", text.as_bytes().to_vec())]),
+        );
+
+        click(cx, "drag-a.md");
+        click(cx, "viewer-copy");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some(text));
+        // Mengetik tidak mengubah isi, dan Esc tetap menutup.
+        cx.simulate_input("x");
+        click(cx, "viewer-copy");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some(text));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!has_dialog(cx));
+        assert_eq!(reads.borrow_mut().drain(..).collect::<Vec<_>>(), ["a.md"]);
+
+        for name in [
+            "drag-besar.log",
+            "drag-besar.png",
+            "drag-film.mp4",
+            "drag-arsip.zip",
+        ] {
+            click(cx, name);
+            assert!(cx.debug_bounds("file-viewer").is_some(), "{name}");
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            assert!(!has_dialog(cx), "{name}");
+        }
+        assert!(reads.borrow().is_empty());
+
+        // Mengunci vault menutup penampil dan membuang isinya.
+        click(cx, "drag-a.md");
+        cx.update(|window, cx| panel.update(cx, |p, cx| p.on_vault_locked(window, cx)));
+        settle(cx);
+        assert!(!has_dialog(cx));
+        assert!(panel.read_with(cx, |p, _| p.viewer.is_none()));
+    }
+
+    /// Klik kanan pada `selector`, lalu pilih item ke-`nth` lewat keyboard.
+    fn choose_menu(cx: &mut gpui_kit::VisualTestContext, selector: &'static str, nth: usize) {
+        let position = cx.debug_bounds(selector).expect(selector).center();
+        let none = Modifiers::default();
+        cx.simulate_mouse_move(position, None, none);
+        cx.simulate_mouse_down(position, MouseButton::Right, none);
+        cx.simulate_mouse_up(position, MouseButton::Right, none);
+        settle(cx);
+        for _ in 0..nth {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+    }
+
+    #[gpui_kit::test]
+    fn right_click_menu_acts_on_the_clicked_item(cx: &mut gpui_kit::TestAppContext) {
+        let (panel, sent, cx) = test_panel(cx);
+        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = opened.clone();
+        panel.update(cx, |p, _| {
+            p.set_open_in_drive_handler(Rc::new(move |id| log.borrow_mut().push(id)));
+        });
+        let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let commands = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            sent.borrow_mut().drain(..).collect::<Vec<_>>()
+        };
+
+        for mode in [ViewMode::Table, ViewMode::Gallery] {
+            panel.update(cx, |p, cx| {
+                p.view_mode = mode;
+                p.set_mounted_drive(None, cx);
+                p.on_explorer_snapshot(
+                    Some("aktif".to_owned()),
+                    vec![test_node("aktif", NodeKind::Folder)],
+                    vec![
+                        child_node("sub", NodeKind::Folder),
+                        child_node("berkas", NodeKind::File),
+                        child_node("lain", NodeKind::File),
+                    ],
+                    Vec::new(),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+
+            // File: Pratinjau, Unduh, Pindahkan ke…, Ganti Nama, Detail, Hapus.
+            choose_menu(cx, "drag-berkas", 1);
+            assert!(cx.debug_bounds("file-viewer").is_some());
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            choose_menu(cx, "drag-berkas", 3);
+            assert!(matches!(commands(cx)[..], [EngineCommand::ListAllFolders]));
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            assert!(!has_dialog(cx));
+
+            // Item terpilih memindahkan seluruh pilihan; item lain hanya dirinya.
+            for id in ["drag-berkas", "drag-lain"] {
+                let position = cx.debug_bounds(id).unwrap().center();
+                cx.simulate_click(position, ctrl);
+            }
+            for (clicked, expected) in [("drag-lain", "berkas,lain"), ("drag-sub", "sub")] {
+                let nth = if clicked == "drag-sub" { 2 } else { 3 };
+                choose_menu(cx, clicked, nth);
+                panel.update(cx, |p, cx| p.on_all_folders_listed(Vec::new(), cx));
+                settle(cx);
+                click(cx, "move-target-root");
+                click(cx, "move-confirm");
+                let moves: Vec<_> = commands(cx)
+                    .into_iter()
+                    .filter(|c| matches!(c, EngineCommand::MoveNodes { .. }))
+                    .map(expect_move)
+                    .collect();
+                assert_eq!(moves, [(expected.to_owned(), None)]);
+            }
+
+            // "Buka di Drive" hanya ada saat drive terpasang.
+            assert!(opened.borrow().is_empty());
+            panel.update(cx, |p, cx| p.set_mounted_drive(Some('Z'), cx));
+            cx.run_until_parked();
+            choose_menu(cx, "drag-berkas", 2);
+            assert_eq!(
+                opened.borrow_mut().drain(..).collect::<Vec<_>>(),
+                ["berkas"]
+            );
+
+            // Folder: item pertama membukanya.
+            choose_menu(cx, "drag-sub", 1);
+            assert!(matches!(
+                &commands(cx)[..],
+                [EngineCommand::ListNodesFiltered { parent_id: Some(id), .. }] if id == "sub"
+            ));
+        }
+
+        // Sampah: hanya Pulihkan dan Hapus Permanen, dan klik biasa diam saja.
+        let trashed = TrashedNodeRecord {
+            node: test_node("buang", NodeKind::File),
+            original_path: String::new(),
+            total_size_bytes: 1,
+            descendant_count: 0,
+        };
+        panel.update(cx, |p, cx| {
+            p.set_filter(ExplorerFilter::Trash, cx);
+            p.on_explorer_snapshot(None, Vec::new(), Vec::new(), vec![trashed], cx);
+        });
+        commands(cx);
+        click(cx, "trash-buang");
+        assert!(!has_dialog(cx) && commands(cx).is_empty());
+        choose_menu(cx, "trash-buang", 1);
+        assert!(matches!(
+            &commands(cx)[..],
+            [EngineCommand::RestoreNode { node_id }] if node_id == "buang"
+        ));
+        choose_menu(cx, "trash-buang", 2);
+        assert!(has_dialog(cx) && commands(cx).is_empty());
     }
 
     #[test]

@@ -38,7 +38,7 @@ grammers-mtproto = "0.12"
 grammers-mtsender = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-tl-types = "0.12"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico"] }
 md5 = "0.8"
 mime_guess = "2"
 qrcodegen = "1.8"

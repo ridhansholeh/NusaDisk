@@ -11,8 +11,12 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Drop Zone Upload**: File dan folder bisa ditarik dari Windows Explorer langsung ke NusaDisk, termasuk tepat ke baris/kartu folder atau breadcrumb. Drop ditolak saat Telegram offline, di menu Sampah, dan untuk file dari drive virtual NusaDisk sendiri.
 - **Pindah File & Folder**: File dan folder di vault bisa dipindahkan dengan menariknya ke folder atau breadcrumb, atau lewat tombol **Pindahkan ke…** yang membuka daftar folder dengan pencarian. Pemindahan tidak mengunggah ulang apa pun ke Telegram. Nama yang bentrok otomatis diberi akhiran seperti `foto (2).jpg`, dan folder tidak bisa dipindahkan ke dalam subfoldernya sendiri.
 - **Pilih Banyak Item**: Beberapa file dan folder bisa dipilih sekaligus di Tabel maupun Galeri dengan kotak centang, **Ctrl+Klik**, **Shift+Klik**, atau **Ctrl+A**, lalu dipindahkan bersama dengan menariknya atau lewat **Pindahkan ke…**. **Esc** membatalkan pilihan. Judul kolom Tabel kini tetap terlihat saat daftar digulir.
+- **Pratinjau File di Dalam Aplikasi**: Klik pada file kini langsung menampilkan isinya tanpa perlu memasang drive virtual. Gambar (JPG, PNG, WebP, GIF, BMP, ICO; maks. 50 MiB) bisa diperbesar, diputar, dan dijelajahi dengan tombol **←/→**; teks dan kode (maks. 4 MiB) bisa dicari dan disalin. Format lain menampilkan kartu info. Isi file hanya berada di RAM dan dibuang saat pratinjau ditutup atau vault dikunci.
+- **Menu Klik Kanan**: File dan folder di Tabel, Galeri, dan Sampah kini punya menu klik kanan berisi aksi yang tersedia untuk item tersebut.
 
 ### Diubah
+- **Klik pada File**: Membuka pratinjau, bukan lagi dialog Detail. Detail tetap tersedia lewat tombol di baris Tabel, menu klik kanan, dan di dalam pratinjau.
+- **Kunci Vault**: Mengunci vault kini juga menutup semua dialog yang masih terbuka.
 - **Status Bar**: Mengganti `(N item)` dengan jumlah file, jumlah folder, dan total ukuran vault.
 
 ### Diperbaiki

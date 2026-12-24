@@ -5610,9 +5610,11 @@ version = "0.1.1"
 dependencies = [
  "async-channel",
  "gpui-kit",
+ "image",
  "nusadisk-core",
  "nusadisk-shared",
  "rfd",
+ "zeroize",
 ]
 
 [[package]]

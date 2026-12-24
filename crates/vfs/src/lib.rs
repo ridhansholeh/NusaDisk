@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod path;
+mod read_file;
 #[cfg(target_os = "windows")]
 mod winfsp_fs;
 
@@ -19,6 +20,7 @@ pub use path::{
     ResolvedNode, VirtualEntry, build_virtual_path_for_node, resolve_directory_entries,
     resolve_virtual_path, sanitize_windows_name,
 };
+pub use read_file::{read_node_bytes_limited, read_vault_file};
 
 /// Label volume default yang ditampilkan di Windows Explorer.
 pub const DEFAULT_VOLUME_LABEL: &str = "NusaDisk — Telegram Vault";
@@ -108,6 +110,8 @@ pub enum VfsError {
     VaultNotReady,
     #[error("WinFsp mount failed: {0}")]
     MountFailed(String),
+    #[error("file is {size} bytes, over the {limit} byte limit")]
+    FileTooLarge { size: u64, limit: u64 },
     #[error("VFS I/O error: {0}")]
     Io(String),
     #[error("WinFsp mount is only supported on Windows")]
@@ -178,6 +182,11 @@ impl VfsController {
             MountState::Mounted { drive_letter, .. } => Some(*drive_letter),
             _ => None,
         }
+    }
+
+    /// Pembaca blok bersama; dipakai juga oleh pratinjau di dalam aplikasi.
+    pub fn reader(&self) -> Arc<CachedBlockReader> {
+        Arc::clone(&self.cache)
     }
 
     pub fn cache_stats(&self) -> CacheStats {

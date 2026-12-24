@@ -44,6 +44,7 @@ use nusadisk_shared::{
 use nusadisk_transfers::TransferPanel;
 use nusadisk_vfs::{
     MountConfig, MountState, VfsController, build_virtual_path_for_node, is_winfsp_installed,
+    read_vault_file,
 };
 use tracing::{debug, error, info, warn};
 
@@ -125,6 +126,16 @@ impl NusaDiskShell {
                 {
                     open_path_in_windows(&PathBuf::from(format!("{letter}:\\{rel}")));
                 }
+            }));
+            let read_handle = engine.read_handle();
+            let vfs_ref = Arc::clone(&vfs);
+            panel.set_read_file_handler(Rc::new(move |node_id, max_bytes| {
+                let reader = vfs_ref.lock().ok().map(|v| v.reader());
+                let read = reader.map(|r| read_vault_file(&read_handle, r, node_id, max_bytes));
+                Box::pin(async move {
+                    let read = read.ok_or("cache lock poisoned")?;
+                    read.await.map_err(|err| err.to_string())
+                })
             }));
             panel
         });
@@ -925,7 +936,10 @@ impl NusaDiskShell {
         }
     }
 
-    fn lock_vault(&mut self, cx: &mut Context<Self>) {
+    fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Sebelum `unmount`, yang mengosongkan cache plaintext di RAM.
+        self.explorer
+            .update(cx, |panel, cx| panel.on_vault_locked(window, cx));
         if let Ok(mut v) = self.vfs.lock() {
             v.unmount();
         }
@@ -1111,7 +1125,9 @@ impl NusaDiskShell {
                                 .cursor_pointer()
                                 .icon(LucideIcon::Lock)
                                 .label(tr(cx, TextKey::ActionLockVault))
-                                .on_click(cx.listener(|this, _, _, cx| this.lock_vault(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.lock_vault(window, cx)),
+                                ),
                         )
                     })
                     .child(
