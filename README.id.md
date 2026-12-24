@@ -1,0 +1,125 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/nusadisk-banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/nusadisk-banner-light.svg">
+  <img alt="NusaDisk — Virtual Disk Terenkripsi Berbasis Telegram" src="assets/brand/nusadisk-banner-dark.svg" width="100%">
+</picture>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>Bahasa Indonesia</strong>
+</p>
+
+# NusaDisk — Penyimpanan Cloud Telegram Terenkripsi untuk Windows
+
+NusaDisk adalah aplikasi Windows native dan open source yang mengubah **1 Private Channel Telegram** menjadi penyimpanan cloud terenkripsi untuk foto, video, file ISO, dan arsip berukuran besar. File dienkripsi di PC Anda sebelum diunggah, lalu bisa dibuka lewat aplikasi atau sebagai drive virtual hanya-baca di Windows Explorer. Dibuat dengan Rust dan `gpui-kit`, tanpa Electron atau WebView.
+
+[**Unduh untuk Windows**](https://github.com/ridhansholeh/NusaDisk/releases/latest) · [Panduan singkat](#panduan-setup-singkat) · [Keamanan](SECURITY.md)
+
+| Mode gelap, galeri | Mode terang, daftar file |
+| :--- | :--- |
+| ![Galeri foto NusaDisk dengan thumbnail terenkripsi, mode gelap](docs/images/gallery-dark.png) | ![Daftar file NusaDisk dengan ukuran dan aksi, mode terang](docs/images/files-light.png) |
+
+<sub>Vault demo offline pada build pengembangan. Sebagian menu baru hadir di rilis berikutnya. Aplikasi tersedia dalam bahasa Indonesia dan Inggris.</sub>
+
+> **Peringatan Penting**: Penggunaan Telegram sebagai penyimpanan arsip berada di area abu-abu terhadap Terms of Service (ToS) Telegram. Trafik yang terlalu agresif berisiko memicu pembatasan atau pemblokiran akun. **Jangan gunakan akun Telegram utama**, dan selalu terapkan prinsip backup **3-2-1** (jangan jadikan Telegram satu-satunya salinan data penting).
+
+---
+
+## Fitur Utama
+
+- **Enkripsi Client-Side Wajib (`NDKB` v1)**: XChaCha20-Poly1305 dengan blok seekable tepat **1 MiB** (sejajar dengan MTProto `upload.getFile`), Argon2id KDF (64 MiB), *per-blob DEK* berbasis BLAKE3, serta Recovery Key Base32 dengan checksum.
+- **Zero-Plaintext & Tanpa Enkripsi Ulang saat Ganti Passphrase**: Root Key dibungkus KEK sehingga penggantian Master Passphrase cukup me-*rewrap* kunci dalam milidetik.
+- **Virtual Drive Windows (`readonly`)**: Berbasis driver native [WinFsp](https://winfsp.dev/) — browse folder instan dari SQLite lokal tanpa request jaringan, dilengkapi **LRU Disk Cache terenkripsi** (default `5 GiB`) dan *sequential read-ahead prefetcher*.
+- **Dual Storage Layout**: File `> 32 MiB` dipecah per chunk (maks `1 GiB`), sementara ribuan foto/file kecil `≤ 32 MiB` digabung otomatis ke **Packfile** (`256–512 MiB`) agar aman dari `FLOOD_WAIT`.
+- **Galeri Thumbnail WebP Terenkripsi**: Thumbnail foto dibuat langsung di Rust; thumbnail video menggunakan sidecar **`ffmpeg.exe` (build LGPL minimal)** yang sudah di-bundle otomatis pada paket Installer maupun Portable.
+- **Upload Paralel Multi-Koneksi Zero-Gzip**: Pool koneksi MTProto paralel (default `4`, bisa diatur `1–6`) tanpa overhead Gzip pada payload terenkripsi, plus *resumable part-level* dan telemetri kecepatan live (`MiB/s`).
+- **Bot Worker Pool (Opsional, 1–8 Bot)**: Tambahkan bot admin *readonly* via MTProto untuk mempercepat unduhan paralel dan merotasi beban `FLOOD_WAIT`.
+- **Pemulihan Penuh (Disaster Recovery)**: Snapshot SQLite (`zstd` + terenkripsi) di-pin sebagai `NUSADISK_INDEX_v1` di Private Channel agar seluruh struktur folder & thumbnail bisa dipulihkan di PC baru.
+- **Pembaruan Otomatis Terverifikasi**: Cek pembaruan via GitHub Releases dengan verifikasi kriptografis **Minisign (Ed25519) + SHA-256**, mendukung mode **Installer** dan **Portable** dengan guard pause transfer & unmount WinFsp.
+- **Tema Warm Amber / Gold & System Tray**: Mendukung mode Gelap/Terang, i18n **`id` / `en`**, serta minimize ke System Tray Windows.
+
+---
+
+## Instalasi Windows
+
+Unduh rilis terbaru dari halaman [Releases](https://github.com/ridhansholeh/NusaDisk/releases/latest) (`<versi>` adalah nomor rilis, misalnya `v0.1.1`):
+
+### Opsi 1 — Installer (Direkomendasikan)
+1. Unduh `NusaDisk-<versi>-windows-x64-setup.exe`.
+2. Jalankan installer (default **per-user** di `%LOCALAPPDATA%\Programs\NusaDisk` — bebas UAC saat auto-update).
+3. `ffmpeg.exe` (LGPL) otomatis terpasang bersama NusaDisk untuk thumbnail video.
+4. Jika driver **WinFsp** belum terdeteksi di PC Anda, installer akan menawarkan opsi untuk mengunduh & memasang MSI resmi WinFsp secara opsional.
+
+### Opsi 2 — Portable ZIP
+1. Unduh `NusaDisk-<versi>-windows-x64-portable.zip`.
+2. Ekstrak ke folder pilihan Anda (sudah mencakup `nusadisk.exe`, `ffmpeg.exe` LGPL, dan file lisensi).
+3. Jalankan `nusadisk.exe`. Untuk mengaktifkan drive virtual `Z:\`, pasang driver [WinFsp](https://winfsp.dev/rel/).
+
+### Verifikasi Checksum & Tanda Tangan Minisign (Opsional)
+
+Unduh dulu `SHA256SUMS.txt` dan `SHA256SUMS.txt.minisig` ke folder yang sama.
+
+```powershell
+# Verifikasi tanda tangan Minisign pada daftar checksum
+minisign -Vm SHA256SUMS.txt -P RWRFP++Y4LcPbMnhOnKK6XIm87kTspjh8DF4mopbqmbLcnuHtJIN3NuQ
+
+# Cocokkan hash SHA-256 installer/zip
+Get-FileHash NusaDisk-v*-windows-x64-setup.exe -Algorithm SHA256
+```
+
+---
+
+## Panduan Setup Singkat
+
+1. **Dapatkan `api_id` & `api_hash`**: Masuk ke [my.telegram.org](https://my.telegram.org) memakai akun Telegram sekunder, lalu buat aplikasi baru di menu *API development tools*.
+2. **Onboarding NusaDisk**: Pilih bahasa → login Telegram (**Kode QR** atau **Nomor HP** + OTP/2FA) → buat/pilih **1 Private Channel** → buat **Master Passphrase** (min. 8 karakter) → **simpan Recovery Key** di tempat aman offline.
+3. **Bot Worker Pool (Opsional)**: Buat 1–8 bot di `@BotFather`, masukkan ke Private Channel yang sama sebagai **admin hanya-baca**, lalu tambahkan tokennya di **Pengaturan → Bot Pool**.
+4. **Mount Drive Virtual**: Klik tombol **Pasang Drive** di sidebar kiri untuk mengakses arsip di `Z:\` (atau huruf drive pilihan Anda).
+
+---
+
+## Arsitektur Workspace (7 Crates)
+
+| Crate | Package | Peran |
+| :--- | :--- | :--- |
+| `crates/core` | `nusadisk-core` | Tokio runtime terisolasi, MTProto (`grammers`), kripto `NDKB` v1, packfile, SQLite WAL, thumbnail WebP, DPAPI, auto-updater Minisign |
+| `crates/vfs` | `nusadisk-vfs` | Mount drive Windows `readonly` berbasis `winfsp`, LRU disk cache terenkripsi, sequential read-ahead prefetcher |
+| `crates/shared` | `nusadisk-shared` | Tema **Warm Amber / Gold** (Dark & Light), i18n (`id` default, `en`), format helper |
+| `crates/explorer` | `nusadisk-explorer` | Folder Tree, DataTable / Galeri Thumbnail, Breadcrumb, native picker |
+| `crates/transfers` | `nusadisk-transfers` | Antrean transfer resumable, kontrol jeda/lanjut/batal, telemetri kecepatan & `FLOOD_WAIT` |
+| `crates/settings` | `nusadisk-settings` | Onboarding Wizard, Unlock Screen, Pengaturan bertab, Bot Pool, Keamanan & Pembaruan |
+| `crates/app` | `nusadisk` | Shell desktop GPUI, `Root` tunggal, System Tray, bridge Tokio ↔ GPUI |
+
+---
+
+## Build dari Source (Windows)
+
+Prasyarat:
+- Rust stable toolchain (edition 2024)
+- Visual Studio Build Tools (C++ workload)
+- [WinFsp](https://winfsp.dev/) (driver + SDK)
+- LLVM (`LIBCLANG_PATH=C:\Program Files\LLVM\bin`)
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p nusadisk
+```
+
+> Untuk mengaktifkan verifikasi auto-updater saat build rilis sendiri, set env `NUSADISK_UPDATE_PUBKEY` ke public key Minisign Anda. Lihat `scripts/generate-signing-key.ps1` untuk membuat keypair lokal.
+
+---
+
+## Keamanan & Pelaporan Kerentanan
+
+Silakan baca [SECURITY.md](SECURITY.md) sebelum melaporkan celah keamanan. Kontribusi sangat diterima — lihat [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Lisensi & Pihak Ketiga
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Pemberitahuan lisensi komponen pihak ketiga (termasuk **`ffmpeg.exe` LGPL** dan **WinFsp**) tersedia di [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

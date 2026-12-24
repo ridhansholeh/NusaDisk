@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="NusaDisk Origami Vault App Icon">
+  <defs>
+    <linearGradient id="nd-bg" x1="24" y1="12" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#211C16"/>
+      <stop offset="55%" stop-color="#171410"/>
+      <stop offset="100%" stop-color="#100E0B"/>
+    </linearGradient>
+    <radialGradient id="nd-glow" cx="50%" cy="32%" r="60%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.18"/>
+      <stop offset="65%" stop-color="#D97706" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#100E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="nd-rim" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.40"/>
+      <stop offset="50%" stop-color="#D97706" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="nd-ring" x1="40" y1="42" x2="216" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="nd-left" x1="84" y1="84" x2="141" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="nd-right" x1="115" y1="84" x2="172" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#nd-bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#nd-glow)"/>
+  <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="53.25" fill="none" stroke="url(#nd-rim)" stroke-width="1.5"/>
+  <g transform="translate(128 128) scale(0.95) translate(-128 -128)">
+    <path d="M 110.95 208.21 A 82 82 0 1 1 145.05 208.21" fill="none" stroke="url(#nd-ring)" stroke-width="14" stroke-linecap="butt"/>
+    <rect x="124" y="196" width="8" height="21" rx="4" fill="#FDE047"/>
+    <path d="M 100.95 186.00 A 64 64 0 1 1 155.05 186.00" fill="none" stroke="#F59E0B" stroke-width="2.5" stroke-linecap="round" opacity="0.36"/>
+    <rect x="126.5" y="54" width="3" height="8" rx="1.5" fill="#FDE047" opacity="0.7"/>
+    <polygon points="84,170 84,84 105,84 141,170 121,170 105,130 105,170" fill="url(#nd-left)"/>
+    <polygon points="115,84 135,84 151,124 151,84 172,84 172,170 151,170" fill="url(#nd-right)"/>
+  </g>
+</svg>

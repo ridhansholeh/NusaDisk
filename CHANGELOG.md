@@ -15,6 +15,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Menu Klik Kanan**: File dan folder di Tabel, Galeri, dan Sampah kini punya menu klik kanan berisi aksi yang tersedia untuk item tersebut.
 
 ### Diubah
+- **README**: `README.md` kini berbahasa Inggris dan versi Indonesia pindah ke `README.id.md`, termasuk di paket Installer dan Portable.
 - **Klik pada File**: Membuka pratinjau, bukan lagi dialog Detail. Detail tetap tersedia lewat tombol di baris Tabel, menu klik kanan, dan di dalam pratinjau.
 - **Kunci Vault**: Mengunci vault kini juga menutup semua dialog yang masih terbuka.
 - **Status Bar**: Mengganti `(N item)` dengan jumlah file, jumlah folder, dan total ukuran vault.
