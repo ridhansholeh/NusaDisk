@@ -9,6 +9,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ### Diubah
 
 ### Diperbaiki
+- **Restore/Hide System Tray Tanpa Error `RefCell already borrowed`**: Memindahkan panggilan Win32 `show_window_hwnd` keluar dari borrow aktif GPUI `App` pada `tray_task` dan mengganti `ShowWindow(..., SW_HIDE)` menjadi `ShowWindowAsync` pada `hide_window_hwnd` agar dispatch `WndProc` sinkron tidak lagi memicu konflik borrow saat menampilkan atau menyembunyikan jendela dari tray.
 
 ### Keamanan
 
