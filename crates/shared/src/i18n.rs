@@ -363,6 +363,15 @@ pub enum TextKey {
     ViewerNextPage,
     ViewerPage,
     ViewerPdfLocked,
+    ViewerPlay,
+    ViewerPause,
+    ViewerMute,
+    ViewerUnmute,
+    ViewerSeek,
+    ViewerVolume,
+    ViewerFullscreen,
+    ViewerExitFullscreen,
+    ViewerPlayerMissing,
     ViewerNotUtf8,
     ViewerUnsupportedHint,
     ViewerTooLargeHint,
@@ -709,6 +718,15 @@ impl TextKey {
         Self::ViewerNextPage,
         Self::ViewerPage,
         Self::ViewerPdfLocked,
+        Self::ViewerPlay,
+        Self::ViewerPause,
+        Self::ViewerMute,
+        Self::ViewerUnmute,
+        Self::ViewerSeek,
+        Self::ViewerVolume,
+        Self::ViewerFullscreen,
+        Self::ViewerExitFullscreen,
+        Self::ViewerPlayerMissing,
         Self::ViewerNotUtf8,
         Self::ViewerUnsupportedHint,
         Self::ViewerTooLargeHint,
@@ -1130,6 +1148,17 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::ViewerPrevPage => "Halaman Sebelumnya",
         TextKey::ViewerNextPage => "Halaman Berikutnya",
         TextKey::ViewerPage => "Nomor Halaman",
+        TextKey::ViewerPlay => "Putar",
+        TextKey::ViewerPause => "Jeda",
+        TextKey::ViewerMute => "Bisukan",
+        TextKey::ViewerUnmute => "Bunyikan",
+        TextKey::ViewerSeek => "Posisi Pemutaran",
+        TextKey::ViewerVolume => "Volume",
+        TextKey::ViewerFullscreen => "Layar Penuh (F)",
+        TextKey::ViewerExitFullscreen => "Keluar dari Layar Penuh (Esc)",
+        TextKey::ViewerPlayerMissing => {
+            "Pemutar video dan audio membutuhkan ffmpeg, yang tidak ditemukan di sebelah NusaDisk."
+        }
         TextKey::ViewerPdfLocked => {
             "PDF ini dilindungi kata sandi dan belum bisa ditampilkan di dalam NusaDisk."
         }
@@ -1561,6 +1590,17 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::ViewerPrevPage => "Previous Page",
         TextKey::ViewerNextPage => "Next Page",
         TextKey::ViewerPage => "Page Number",
+        TextKey::ViewerPlay => "Play",
+        TextKey::ViewerPause => "Pause",
+        TextKey::ViewerMute => "Mute",
+        TextKey::ViewerUnmute => "Unmute",
+        TextKey::ViewerSeek => "Playback Position",
+        TextKey::ViewerVolume => "Volume",
+        TextKey::ViewerFullscreen => "Full Screen (F)",
+        TextKey::ViewerExitFullscreen => "Exit Full Screen (Esc)",
+        TextKey::ViewerPlayerMissing => {
+            "Playing video and audio needs ffmpeg, which was not found next to NusaDisk."
+        }
         TextKey::ViewerPdfLocked => {
             "This PDF is password-protected and cannot be shown inside NusaDisk yet."
         }

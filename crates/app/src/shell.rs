@@ -36,7 +36,7 @@ use nusadisk_core::{
     telegram::TelegramSessionState,
     vault::VaultState,
 };
-use nusadisk_explorer::ExplorerPanel;
+use nusadisk_explorer::{ExplorerPanel, MediaSource};
 use nusadisk_settings::{OnboardingView, SettingsDialogView, UnlockView, open_settings_dialog};
 use nusadisk_shared::{
     ExplorerFilter, TextKey, apply_nusadisk_theme, current_locale, format_bytes, set_locale, tr,
@@ -44,7 +44,7 @@ use nusadisk_shared::{
 use nusadisk_transfers::TransferPanel;
 use nusadisk_vfs::{
     MountConfig, MountState, VfsController, build_virtual_path_for_node, is_winfsp_installed,
-    read_vault_file,
+    open_media_stream, read_vault_file,
 };
 use tracing::{debug, error, info, warn};
 
@@ -137,6 +137,20 @@ impl NusaDiskShell {
                     read.await.map_err(|err| err.to_string())
                 })
             }));
+            let read_handle = engine.read_handle();
+            let vfs_ref = Arc::clone(&vfs);
+            panel.set_open_media_handler(Rc::new(move |node_id| {
+                let reader = vfs_ref.lock().ok().map(|v| v.reader());
+                let open = reader.map(|r| open_media_stream(&read_handle, r, node_id));
+                Box::pin(async move {
+                    let open = open.ok_or("cache lock poisoned")?;
+                    let stream = open.await.map_err(|err| err.to_string())?;
+                    Ok(MediaSource {
+                        url: stream.url().to_owned(),
+                        take_error: Box::new(move || stream.take_error()),
+                    })
+                })
+            }));
             panel
         });
         let transfers = cx.new(|cx| TransferPanel::new(send_for_transfers, cx));
@@ -216,7 +230,11 @@ impl NusaDiskShell {
             let was_maximized_close = Arc::clone(&window_was_maximized);
             let vfs_close = Arc::clone(&vfs);
             let engine_close = Arc::clone(&engine);
-            window.on_window_should_close(cx, move |_, _| {
+            window.on_window_should_close(cx, move |window, _| {
+                // Video selayar penuh: jangan sampai jendela kembali dari tray tanpa bingkai.
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
                 if !quitting.load(Ordering::Acquire)
                     && min_tray.load(Ordering::Acquire)
                     && let Some(hwnd) = window_hwnd

@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+cpal.workspace = true
 gpui-kit.workspace = true
 hayro.workspace = true
 image.workspace = true
@@ -15,6 +16,9 @@ nusadisk-core.workspace = true
 nusadisk-shared.workspace = true
 rfd.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
