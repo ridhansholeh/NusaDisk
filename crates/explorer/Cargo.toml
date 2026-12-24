@@ -12,3 +12,6 @@ gpui-kit.workspace = true
 nusadisk-core.workspace = true
 nusadisk-shared.workspace = true
 rfd.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
