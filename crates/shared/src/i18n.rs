@@ -338,6 +338,9 @@ pub enum TextKey {
     ExplorerMoveRenamed,
     ExplorerMoveErrorCycle,
     ExplorerMoveError,
+    ExplorerSelectedCount,
+    ActionSelectAll,
+    ActionClearSelection,
     ExplorerDropZoneUploadTo,
     ExplorerDropZoneEmptyHint,
     ExplorerDropZoneOfflineBlocked,
@@ -663,6 +666,9 @@ impl TextKey {
         Self::ExplorerMoveRenamed,
         Self::ExplorerMoveErrorCycle,
         Self::ExplorerMoveError,
+        Self::ExplorerSelectedCount,
+        Self::ActionSelectAll,
+        Self::ActionClearSelection,
         Self::ExplorerDropZoneUploadTo,
         Self::ExplorerDropZoneEmptyHint,
         Self::ExplorerDropZoneOfflineBlocked,
@@ -1068,6 +1074,9 @@ fn translate_id(key: TextKey) -> &'static str {
             "Folder tidak bisa dipindahkan ke dirinya sendiri atau ke subfoldernya"
         }
         TextKey::ExplorerMoveError => "Gagal memindahkan:",
+        TextKey::ExplorerSelectedCount => "item dipilih",
+        TextKey::ActionSelectAll => "Pilih semua",
+        TextKey::ActionClearSelection => "Batal pilih",
         TextKey::ExplorerDropZoneUploadTo => "Lepas untuk unggah ke",
         TextKey::ExplorerDropZoneEmptyHint => {
             "Atau tarik & lepas file/folder dari Explorer ke sini"
@@ -1472,6 +1481,9 @@ fn translate_en(key: TextKey) -> &'static str {
             "A folder cannot be moved into itself or its own subfolder"
         }
         TextKey::ExplorerMoveError => "Could not move:",
+        TextKey::ExplorerSelectedCount => "selected",
+        TextKey::ActionSelectAll => "Select all",
+        TextKey::ActionClearSelection => "Clear selection",
         TextKey::ExplorerDropZoneUploadTo => "Drop to upload to",
         TextKey::ExplorerDropZoneEmptyHint => "Or drag & drop files/folders from Explorer here",
         TextKey::ExplorerDropZoneOfflineBlocked => "Connect Telegram first to upload",
