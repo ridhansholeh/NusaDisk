@@ -4,7 +4,7 @@ pub mod format;
 pub mod i18n;
 pub mod theme;
 
-pub use format::{format_bytes, format_unix_timestamp};
+pub use format::{compute_eta_secs, format_bytes, format_eta, format_unix_timestamp};
 pub use i18n::{AppLocale, Locale, TextKey, current_locale, set_locale, t, tr};
 pub use theme::apply_nusadisk_theme;
 
