@@ -20,7 +20,7 @@ use gpui_kit::{
     px, uniform_list,
 };
 use nusadisk_core::db::NodeRecord;
-use nusadisk_shared::{TextKey, tr};
+use nusadisk_shared::{TextKey, tr, with_placeholder};
 
 use crate::ExplorerPanel;
 
@@ -142,8 +142,10 @@ pub(crate) struct MovePicker {
 
 impl MovePicker {
     pub(crate) fn new(nodes: Vec<NodeRecord>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let placeholder = tr(cx, TextKey::DialogMoveSearchPlaceholder);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let search = cx.new(|cx| {
+            let input = InputState::new(window, cx);
+            with_placeholder(input, TextKey::DialogMoveSearchPlaceholder, window, cx)
+        });
         let search_sub = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 // Pilihan bisa tersaring keluar; jangan memindahkan ke folder yang tak terlihat.

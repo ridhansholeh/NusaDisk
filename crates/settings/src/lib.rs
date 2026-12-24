@@ -36,7 +36,7 @@ use nusadisk_core::{
 };
 use nusadisk_shared::{
     Locale, TextKey, apply_nusadisk_theme, current_locale, format_bytes, format_unix_timestamp,
-    set_locale, tr,
+    set_locale, tr, with_placeholder,
 };
 use nusadisk_vfs::{available_drive_letters, is_winfsp_installed};
 
@@ -114,44 +114,21 @@ impl SettingsDialogView {
         let vol_label = initial_vfs.volume_label.clone();
         let cache_max_bytes = initial_vfs.cache_limit_bytes;
         let volume_label_input = cx.new(|cx| InputState::new(window, cx).default_value(vol_label));
-        let bot_name_ph = tr(cx, TextKey::SettingsBotNamePlaceholder);
-        let bot_token_ph = tr(cx, TextKey::SettingsBotTokenPlaceholder);
-        let bot_hash_ph = tr(cx, TextKey::SettingsBotApiHashPlaceholder);
-        let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(bot_name_ph));
-        let bot_token_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(bot_token_ph)
-        });
-        let bot_api_hash_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(bot_hash_ph)
-        });
-        let old_pw_ph = tr(cx, TextKey::SecurityOldPassphraseLabel);
-        let new_pw_ph = tr(cx, TextKey::SecurityNewPassphraseLabel);
-        let confirm_pw_ph = tr(cx, TextKey::SecurityConfirmPassphraseLabel);
-        let export_pw_ph = tr(cx, TextKey::SecurityExportRecoveryPassphraseLabel);
-        let old_passphrase_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(old_pw_ph)
-        });
-        let new_passphrase_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(new_pw_ph)
-        });
-        let confirm_passphrase_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(confirm_pw_ph)
-        });
-        let export_passphrase_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(export_pw_ph)
-        });
+        let mut translated_input = |key, masked| {
+            cx.new(|cx| {
+                let input = InputState::new(window, cx).masked(masked);
+                with_placeholder(input, key, window, cx)
+            })
+        };
+        let bot_name_input = translated_input(TextKey::SettingsBotNamePlaceholder, false);
+        let bot_token_input = translated_input(TextKey::SettingsBotTokenPlaceholder, true);
+        let bot_api_hash_input = translated_input(TextKey::SettingsBotApiHashPlaceholder, true);
+        let old_passphrase_input = translated_input(TextKey::SecurityOldPassphraseLabel, true);
+        let new_passphrase_input = translated_input(TextKey::SecurityNewPassphraseLabel, true);
+        let confirm_passphrase_input =
+            translated_input(TextKey::SecurityConfirmPassphraseLabel, true);
+        let export_passphrase_input =
+            translated_input(TextKey::SecurityExportRecoveryPassphraseLabel, true);
 
         let mut drives = available_drive_letters();
         if !drives.contains(&initial_vfs.drive_letter) {
@@ -1779,6 +1756,62 @@ mod tests {
             Err(TextKey::SettingsBotApiHashRequired)
         );
         assert_eq!(validate_bot_add_inputs("123:token", "abc123"), Ok(()));
+    }
+
+    #[gpui_kit::test]
+    fn placeholders_follow_the_locale_and_keep_typed_text(cx: &mut gpui_kit::TestAppContext) {
+        use nusadisk_shared::t;
+
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SettingsDialogView::new(
+                VfsSettings::default(),
+                Rc::new(|_| {}),
+                Rc::new(|| {}),
+                Rc::new(|_| {}),
+                Rc::new(|_| {}),
+                Rc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        let inputs = view.read_with(cx, |v, _| {
+            [
+                (&v.bot_name_input, TextKey::SettingsBotNamePlaceholder),
+                (&v.bot_token_input, TextKey::SettingsBotTokenPlaceholder),
+                (
+                    &v.bot_api_hash_input,
+                    TextKey::SettingsBotApiHashPlaceholder,
+                ),
+                (&v.old_passphrase_input, TextKey::SecurityOldPassphraseLabel),
+                (&v.new_passphrase_input, TextKey::SecurityNewPassphraseLabel),
+                (
+                    &v.confirm_passphrase_input,
+                    TextKey::SecurityConfirmPassphraseLabel,
+                ),
+                (
+                    &v.export_passphrase_input,
+                    TextKey::SecurityExportRecoveryPassphraseLabel,
+                ),
+            ]
+            .map(|(input, key)| (input.clone(), key))
+        });
+        cx.update(|window, cx| {
+            for (input, _) in &inputs {
+                input.update(cx, |input, cx| input.set_value("isian", window, cx));
+            }
+        });
+
+        for locale in [Locale::En, Locale::Id] {
+            cx.update(|_, cx| set_locale(locale, cx));
+            for (input, key) in &inputs {
+                input.read_with(cx, |input, _| {
+                    let expected = t(locale, *key);
+                    assert_eq!(input.presentation().placeholder().as_ref(), expected);
+                    assert_eq!(input.value().as_ref(), "isian");
+                });
+            }
+        }
     }
 
     #[test]
