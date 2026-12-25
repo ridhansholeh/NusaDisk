@@ -1,4 +1,5 @@
 use super::*;
+use crate::crypto::decrypt_block;
 use crate::telegram::MockBlobTransport;
 use uuid::Uuid;
 

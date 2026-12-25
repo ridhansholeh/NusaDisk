@@ -4,7 +4,11 @@ use crate::packfile::{
     DEFAULT_PACKFILE_TARGET_BYTES, PackfileInput, upload_packfile_batch_streaming,
 };
 use crate::storage::download_file_decrypted_with_progress;
+use crate::storage::{StorageError, load_file_map, read_map_range};
 use crate::telegram::MockBlobTransport;
+use crate::telegram::TelegramChannelInfo;
+use std::io::Read as _;
+use std::time::Duration;
 
 const SEG: usize = SEGMENT_SIZE as usize;
 
@@ -465,14 +469,14 @@ async fn the_transfer_worker_uploads_what_the_drive_received() {
     let (internal, _internal) = async_channel::unbounded();
     let uploaded = tokio::time::timeout(
         Duration::from_secs(60),
-        crate::run_transfer_worker(
+        crate::engine::run_transfer_worker(
             vault.db_path(),
             RootKey::from_bytes(*vault.key.as_bytes()),
             vault.channel.clone(),
             vault.transport.clone(),
-            Arc::new(crate::BotWorkerPool::new()),
+            Arc::new(crate::workers::BotWorkerPool::new()),
             Arc::clone(&vault.staging),
-            crate::TransferControl::new(),
+            crate::transfer::TransferControl::new(),
             Arc::default(),
             events,
             internal,

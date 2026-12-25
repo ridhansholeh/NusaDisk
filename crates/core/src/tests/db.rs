@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::HashSet;
+use uuid::Uuid;
 
 #[test]
 fn wal_mode_foreign_keys_and_idempotent_migration() {

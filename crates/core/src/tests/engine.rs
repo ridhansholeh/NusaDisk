@@ -1,6 +1,9 @@
+use super::transfer::compute_ewma_speed_bps;
 use super::*;
+use crate::vault::{VaultState, initialize_new_vault};
 use std::time::Duration;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 fn recv_matching<T>(
     events: &Receiver<EngineEvent>,
