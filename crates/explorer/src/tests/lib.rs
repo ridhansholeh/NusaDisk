@@ -1,4 +1,6 @@
+use super::drop_zone::filter_dropped_paths;
 use super::*;
+use std::path::PathBuf;
 
 #[test]
 fn formats_blake3_digest_as_lowercase_64_hex() {

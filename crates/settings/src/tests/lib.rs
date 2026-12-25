@@ -1,4 +1,8 @@
+use super::tabs::bots::validate_bot_add_inputs;
+use super::tabs::security::validate_passphrase_change;
+use super::tabs::updates::truncate_release_notes;
 use super::*;
+use nusadisk_shared::{Locale, set_locale};
 
 #[test]
 fn validates_bot_add_inputs() {

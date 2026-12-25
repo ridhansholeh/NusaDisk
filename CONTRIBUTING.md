@@ -16,7 +16,7 @@ Terima kasih telah tertarik berkontribusi pada **NusaDisk**!
    - Dilarang mencetak `api_hash`, kode OTP, password 2FA, bot token, passphrase, atau Recovery Key ke log (`tracing`) maupun pesan error.
    - Gunakan `zeroize::Zeroizing` untuk buffer kunci dan rahasia di memori.
    - Jangan pernah melewati verifikasi tanda tangan Minisign pada auto-updater.
-3. **i18n Lengkap**: Setiap string UI baru wajib ditambahkan ke `crates/shared/src/i18n.rs` dalam **Bahasa Indonesia (`id`)** dan **Bahasa Inggris (`en`)**, menggunakan karakter elipsis Unicode (`…`), bukan `...`.
+3. **i18n Lengkap**: Setiap string UI baru wajib punya kunci di `crates/shared/src/i18n.rs` dan teks **Bahasa Indonesia** (`i18n/id.rs`) serta **Bahasa Inggris** (`i18n/en.rs`), menggunakan karakter elipsis Unicode (`…`), bukan `...`.
 4. **Tema**: Gunakan token semantik `cx.theme()` — warna literal hanya boleh berada di `crates/shared/src/theme.rs`.
 5. **Tes unit**: Letakkan di `src/tests/<modul>.rs` pada crate-nya, lalu sambungkan dari `<modul>.rs` dengan `#[path = "tests/<modul>.rs"] mod tests;` supaya kode dan tesnya tidak bertumpuk di satu file.
 
