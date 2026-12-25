@@ -279,6 +279,7 @@ pub enum TextKey {
     ActionClearCache,
     DriveCacheUsed,
     DriveReadonlyBadge,
+    DriveReadWriteBadge,
     DriveNeedsUnlockNote,
     DriveDriverInstallHint,
     SettingsTabGeneral,
@@ -293,6 +294,8 @@ pub enum TextKey {
     SettingsVolumeLabel,
     SettingsCacheLimitLabel,
     SettingsAutoMountLabel,
+    SettingsReadOnlyMountLabel,
+    SettingsReadOnlyMountHint,
     SettingsMinimizeToTrayLabel,
     SettingsLaunchAtStartupLabel,
     SettingsBotsHint,
@@ -634,6 +637,7 @@ impl TextKey {
         Self::ActionClearCache,
         Self::DriveCacheUsed,
         Self::DriveReadonlyBadge,
+        Self::DriveReadWriteBadge,
         Self::DriveNeedsUnlockNote,
         Self::DriveDriverInstallHint,
         Self::SettingsTabGeneral,
@@ -648,6 +652,8 @@ impl TextKey {
         Self::SettingsVolumeLabel,
         Self::SettingsCacheLimitLabel,
         Self::SettingsAutoMountLabel,
+        Self::SettingsReadOnlyMountLabel,
+        Self::SettingsReadOnlyMountHint,
         Self::SettingsMinimizeToTrayLabel,
         Self::SettingsLaunchAtStartupLabel,
         Self::SettingsBotsHint,
@@ -857,7 +863,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Terang",
         TextKey::SettingsDriverLabel => "Status Driver WinFsp",
         TextKey::SettingsLicenseLabel => "Lisensi Open-Source",
-        TextKey::SettingsRepoNote => "Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater",
+        TextKey::SettingsRepoNote => "Enkripsi NDKB v1, WinFsp, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Gunakan akun Telegram sekunder dan terapkan prinsip backup 3-2-1."
         }
@@ -1059,6 +1065,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::ActionClearCache => "Bersihkan Cache",
         TextKey::DriveCacheUsed => "Cache",
         TextKey::DriveReadonlyBadge => "Hanya Baca",
+        TextKey::DriveReadWriteBadge => "Baca & Tulis",
         TextKey::DriveNeedsUnlockNote => "Buka vault dan pilih channel untuk memasang drive.",
         TextKey::DriveDriverInstallHint => {
             "Pasang WinFsp dari winfsp.dev untuk mengaktifkan drive."
@@ -1075,6 +1082,10 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsVolumeLabel => "Label Volume",
         TextKey::SettingsCacheLimitLabel => "Batas Cache LRU Terenkripsi",
         TextKey::SettingsAutoMountLabel => "Pasang otomatis saat vault dibuka",
+        TextKey::SettingsReadOnlyMountLabel => "Mode hanya baca",
+        TextKey::SettingsReadOnlyMountHint => {
+            "Bila mati, folder dan nama file bisa diubah lewat drive; item yang dihapus masuk ke Sampah. Menyimpan isi file lewat drive belum didukung. Berlaku setelah drive dipasang ulang."
+        }
         TextKey::SettingsMinimizeToTrayLabel => "Sembunyikan ke System Tray saat ditutup",
         TextKey::SettingsLaunchAtStartupLabel => "Jalankan bersama Windows",
         TextKey::SettingsBotsHint => {
@@ -1301,7 +1312,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Light",
         TextKey::SettingsDriverLabel => "WinFsp Driver Status",
         TextKey::SettingsLicenseLabel => "Open-Source License",
-        TextKey::SettingsRepoNote => "NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater",
+        TextKey::SettingsRepoNote => "NDKB v1 Encryption, WinFsp, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Use a secondary Telegram account and follow the 3-2-1 backup rule."
         }
@@ -1499,6 +1510,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::ActionClearCache => "Clear Cache",
         TextKey::DriveCacheUsed => "Cache",
         TextKey::DriveReadonlyBadge => "Read-Only",
+        TextKey::DriveReadWriteBadge => "Read & Write",
         TextKey::DriveNeedsUnlockNote => "Unlock the vault and select a channel to mount.",
         TextKey::DriveDriverInstallHint => {
             "Install WinFsp from winfsp.dev to enable virtual drive."
@@ -1515,6 +1527,10 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsVolumeLabel => "Volume Label",
         TextKey::SettingsCacheLimitLabel => "Encrypted LRU Cache Limit",
         TextKey::SettingsAutoMountLabel => "Auto-mount when vault unlocks",
+        TextKey::SettingsReadOnlyMountLabel => "Read-only mode",
+        TextKey::SettingsReadOnlyMountHint => {
+            "When off, you can change folders and file names from the drive; deleted items go to the Trash. Saving file contents to the drive is not supported yet. Takes effect after the drive is mounted again."
+        }
         TextKey::SettingsMinimizeToTrayLabel => "Minimize to System Tray on close",
         TextKey::SettingsLaunchAtStartupLabel => "Launch at Windows startup",
         TextKey::SettingsBotsHint => {

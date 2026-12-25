@@ -427,7 +427,7 @@ impl NusaDiskShell {
             self.vfs_settings.drive_letter,
             self.vfs_settings.volume_label.clone(),
         ) {
-            Ok(c) => c,
+            Ok(c) => c.with_readonly(self.vfs_settings.read_only_mount),
             Err(err) => {
                 error!(?err, "invalid mount config");
                 return;
@@ -1321,7 +1321,19 @@ impl NusaDiskShell {
         } else if !has_channel {
             tr(cx, TextKey::DriveNeedsUnlockNote)
         } else {
-            tr(cx, TextKey::DriveReadonlyBadge)
+            // Mode drive yang terpasang, atau mode yang akan dipakai nanti.
+            let read_only = match &mount_state {
+                MountState::Mounted { read_only, .. } => *read_only,
+                _ => self.vfs_settings.read_only_mount,
+            };
+            tr(
+                cx,
+                if read_only {
+                    TextKey::DriveReadonlyBadge
+                } else {
+                    TextKey::DriveReadWriteBadge
+                },
+            )
         };
         let mount_button = if is_mounted {
             tr(cx, TextKey::ActionUnmountDrive)

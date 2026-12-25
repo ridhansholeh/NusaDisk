@@ -1,22 +1,27 @@
-//! Implementasi filesystem Windows `readonly` native berbasis WinFsp (`0.13`).
+//! Implementasi filesystem Windows native berbasis WinFsp (`0.13`).
 //!
-//! Seluruh operasi metadata (`get_security_by_name`, `open`, `get_file_info`,
-//! `read_directory`) dilayani 100% dari SQLite lokal (nol network call).
+//! Seluruh operasi metadata (membuka, menampilkan, membuat folder, mengganti
+//! nama, memindahkan, menghapus ke Sampah) dilayani 100% dari SQLite lokal (nol
+//! network call). Isi file belum bisa ditulis lewat drive.
 //! Pembacaan konten menggunakan [`CachedBlockReader`] + [`BotWorkerPool`].
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use nusadisk_core::VaultReadHandle;
-use nusadisk_core::db::{FileExtentRecord, NodeKind, VaultDb};
+use nusadisk_core::db::{DbError, FileExtentRecord, NodeKind, NodeRecord, VaultDb};
 use nusadisk_core::telegram::BlobTransport;
 use tracing::{info, warn};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_WRITE_DATA,
 };
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
     VolumeInfo, WideNameInfo as _,
@@ -26,11 +31,16 @@ use winfsp::{FspError, FspInit, Result as FspResult, U16CStr};
 
 use crate::cache::{CachedBlockReader, SequentialDetector};
 use crate::path::{
-    ResolvedNode, node_index_number, resolve_directory_entries, resolve_virtual_path,
-    unix_to_win_filetime,
+    ResolvedNode, is_os_junk, node_index_number, resolve_directory_entries, resolve_virtual_path,
+    sanitize_windows_name, split_parent, unix_to_win_filetime, win_filetime_to_unix,
 };
 use crate::{MountConfig, VfsError};
 
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32 as i32;
+const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
+const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101_u32 as i32;
 const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
 const STATUS_MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2_u32 as i32;
@@ -39,7 +49,11 @@ const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103_u32 as i32;
 const STATUS_UNEXPECTED_IO_ERROR: i32 = 0xC000_00E9_u32 as i32;
 
 const SECTOR_SIZE: u16 = 4096;
-const VIRTUAL_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB tampilan kapasitas
+const PIB: u64 = 1 << 50;
+
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+/// Penghapusan yang berjarak kurang dari ini dianggap satu perintah hapus.
+const DELETE_BATCH_GAP: Duration = Duration::from_secs(10);
 
 static WINFSP_INIT: OnceLock<Result<FspInit, String>> = OnceLock::new();
 
@@ -122,19 +136,51 @@ fn align_up_4096(size: u64) -> u64 {
     }
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Kapasitas yang ditampilkan Windows. Telegram tidak punya kuota tetap, jadi
+/// mulai 1 PiB dan drive tidak pernah tampak terisi lebih dari separuh.
+fn display_capacity(used: u64) -> u64 {
+    used.saturating_mul(2).max(PIB)
+}
+
+fn nt<T>(status: i32) -> FspResult<T> {
+    Err(FspError::NTSTATUS(status))
+}
+
+fn io_error<E: std::fmt::Display>(err: E) -> FspError {
+    warn!(%err, "VFS metadata operation failed");
+    FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR)
+}
+
+fn attributes(is_dir: bool, read_only: bool) -> u32 {
+    let kind = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_ARCHIVE
+    };
+    kind | if read_only {
+        FILE_ATTRIBUTE_READONLY
+    } else {
+        0
+    }
+}
+
 fn populate_file_info(
     info: &mut FileInfo,
     is_dir: bool,
+    read_only: bool,
     size_bytes: u64,
     created_at: i64,
     modified_at: i64,
     index_number: u64,
 ) {
-    info.file_attributes = if is_dir {
-        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY
-    } else {
-        FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY
-    };
+    info.file_attributes = attributes(is_dir, read_only);
     info.reparse_tag = 0;
     info.file_size = if is_dir { 0 } else { size_bytes };
     info.allocation_size = if is_dir { 0 } else { align_up_4096(size_bytes) };
@@ -167,6 +213,117 @@ pub struct NusaDiskFs {
     cache: Arc<CachedBlockReader>,
     volume_label: String,
     created_at: i64,
+    read_only: bool,
+    recently_deleted: Mutex<DeleteBatch>,
+}
+
+/// Item yang dihapus beruntun lewat drive, untuk menyatukan folder dengan isinya
+/// di Sampah.
+#[derive(Default)]
+struct DeleteBatch {
+    last: Option<Instant>,
+    ids: HashSet<String>,
+}
+
+impl NusaDiskFs {
+    fn db(&self) -> FspResult<MutexGuard<'_, VaultDb>> {
+        self.db.lock().map_err(io_error)
+    }
+
+    fn ensure_writable(&self) -> FspResult<()> {
+        if self.read_only {
+            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        }
+        Ok(())
+    }
+
+    /// Konteks handle untuk `node`, atau root vault bila `None`.
+    fn context(&self, node: Option<NodeRecord>, extents: Vec<FileExtentRecord>) -> NusaFileContext {
+        let (is_dir, size_bytes, created_at, modified_at) = match &node {
+            Some(n) => (
+                n.kind == NodeKind::Folder,
+                n.size_bytes,
+                n.created_at,
+                n.modified_at,
+            ),
+            None => (true, 0, self.created_at, self.created_at),
+        };
+        let node_id = node.map(|n| n.id);
+        NusaFileContext {
+            index_number: node_index_number(node_id.as_deref()),
+            node_id,
+            is_dir,
+            size_bytes,
+            created_at,
+            modified_at,
+            extents,
+            dir_buffer: DirBuffer::new(),
+            seq_detector: Mutex::new(SequentialDetector::default()),
+        }
+    }
+
+    fn fill_info(&self, context: &NusaFileContext, info: &mut FileInfo) {
+        // Waktunya bisa sudah diubah lewat handle lain.
+        let fresh = context
+            .node_id
+            .as_deref()
+            .and_then(|id| self.db().ok()?.get_node(id).ok()?);
+        let (created_at, modified_at) = fresh
+            .map_or((context.created_at, context.modified_at), |n| {
+                (n.created_at, n.modified_at)
+            });
+        populate_file_info(
+            info,
+            context.is_dir,
+            self.read_only,
+            context.size_bytes,
+            created_at,
+            modified_at,
+            context.index_number,
+        );
+    }
+
+    /// ID folder induk (`None` = root) dan nama akhir dari path yang akan dibuat.
+    fn target_of<'p>(&self, db: &VaultDb, path: &'p str) -> FspResult<(Option<String>, &'p str)> {
+        let Some((parent, name)) = split_parent(path) else {
+            return nt(STATUS_OBJECT_NAME_COLLISION);
+        };
+        if sanitize_windows_name(name) != name {
+            return nt(STATUS_OBJECT_NAME_INVALID);
+        }
+        match resolve_virtual_path(db, parent).map_err(io_error)? {
+            Some(ResolvedNode::Root) => Ok((None, name)),
+            Some(ResolvedNode::Entry(entry)) if entry.node.kind == NodeKind::Folder => {
+                Ok((Some(entry.node.id), name))
+            }
+            _ => nt(STATUS_OBJECT_PATH_NOT_FOUND),
+        }
+    }
+
+    fn move_to_trash(&self, context: &NusaFileContext, node_id: &str) -> FspResult<()> {
+        let mut db = self.db()?;
+        let mut batch = self.recently_deleted.lock().map_err(io_error)?;
+        if batch.last.is_none_or(|at| at.elapsed() > DELETE_BATCH_GAP) {
+            batch.ids.clear();
+        }
+        if context.is_dir {
+            // Terisi lagi sejak Windows memeriksanya.
+            if !db
+                .list_children(Some(node_id))
+                .map_err(io_error)?
+                .is_empty()
+            {
+                return nt(STATUS_DIRECTORY_NOT_EMPTY);
+            }
+            db.soft_delete_folder_with(node_id, &batch.ids, unix_now())
+        } else {
+            db.soft_delete_node(node_id, unix_now())
+        }
+        .map_err(io_error)?;
+        batch.ids.insert(node_id.to_owned());
+        batch.last = Some(Instant::now());
+        Ok(())
+    }
 }
 
 impl FileSystemContext for NusaDiskFs {
@@ -186,111 +343,80 @@ impl FileSystemContext for NusaDiskFs {
         let resolved = resolve_virtual_path(&db, &path_str)
             .map_err(|_| FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
 
-        match resolved {
-            Some(ResolvedNode::Root) => Ok(FileSecurity {
-                reparse: false,
-                sz_security_descriptor: 0,
-                attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY,
-            }),
-            Some(ResolvedNode::Entry(entry)) => Ok(FileSecurity {
-                reparse: false,
-                sz_security_descriptor: 0,
-                attributes: if entry.node.kind == NodeKind::Folder {
-                    FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY
-                } else {
-                    FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY
-                },
-            }),
-            None => Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND)),
-        }
+        let is_dir = match resolved {
+            Some(ResolvedNode::Root) => true,
+            Some(ResolvedNode::Entry(entry)) => entry.node.kind == NodeKind::Folder,
+            None => return nt(STATUS_OBJECT_NAME_NOT_FOUND),
+        };
+        Ok(FileSecurity {
+            reparse: false,
+            sz_security_descriptor: 0,
+            attributes: attributes(is_dir, self.read_only),
+        })
     }
 
     fn open(
         &self,
         file_name: &U16CStr,
         _create_options: u32,
-        _granted_access: u32,
+        granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
-        let path_str = file_name.to_string_lossy();
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
-        let resolved = resolve_virtual_path(&db, &path_str)
-            .map_err(|_| FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
-
-        match resolved {
-            Some(ResolvedNode::Root) => {
-                let index_number = node_index_number(None);
-                populate_file_info(
-                    file_info.as_mut(),
-                    true,
-                    0,
-                    self.created_at,
-                    self.created_at,
-                    index_number,
-                );
-                Ok(NusaFileContext {
-                    node_id: None,
-                    is_dir: true,
-                    size_bytes: 0,
-                    created_at: self.created_at,
-                    modified_at: self.created_at,
-                    index_number,
-                    extents: Vec::new(),
-                    dir_buffer: DirBuffer::new(),
-                    seq_detector: Mutex::new(SequentialDetector::default()),
-                })
-            }
-            Some(ResolvedNode::Entry(entry)) => {
-                let is_dir = entry.node.kind == NodeKind::Folder;
-                let extents = if is_dir {
-                    Vec::new()
-                } else {
-                    db.get_file_extents(&entry.node.id)
-                        .map_err(|_| FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?
-                };
-                let index_number = node_index_number(Some(&entry.node.id));
-                populate_file_info(
-                    file_info.as_mut(),
-                    is_dir,
-                    entry.node.size_bytes,
-                    entry.node.created_at,
-                    entry.node.modified_at,
-                    index_number,
-                );
-                Ok(NusaFileContext {
-                    node_id: Some(entry.node.id),
-                    is_dir,
-                    size_bytes: entry.node.size_bytes,
-                    created_at: entry.node.created_at,
-                    modified_at: entry.node.modified_at,
-                    index_number,
-                    extents,
-                    dir_buffer: DirBuffer::new(),
-                    seq_detector: Mutex::new(SequentialDetector::default()),
-                })
-            }
-            None => Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND)),
-        }
+        let db = self.db()?;
+        let context =
+            match resolve_virtual_path(&db, &file_name.to_string_lossy()).map_err(io_error)? {
+                Some(ResolvedNode::Root) => self.context(None, Vec::new()),
+                Some(ResolvedNode::Entry(entry)) if entry.node.kind == NodeKind::Folder => {
+                    self.context(Some(entry.node), Vec::new())
+                }
+                Some(ResolvedNode::Entry(entry)) => {
+                    // Ditolak sejak dibuka, supaya aplikasi membuka file sebagai
+                    // hanya-baca dan tidak baru gagal saat menyimpan.
+                    if granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0 {
+                        return nt(STATUS_MEDIA_WRITE_PROTECTED);
+                    }
+                    let extents = db.get_file_extents(&entry.node.id).map_err(io_error)?;
+                    self.context(Some(entry.node), extents)
+                }
+                None => return nt(STATUS_OBJECT_NAME_NOT_FOUND),
+            };
+        drop(db);
+        self.fill_info(&context, file_info.as_mut());
+        Ok(context)
     }
 
     fn close(&self, _context: Self::FileContext) {}
+
+    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        if !FspCleanupFlags::FspCleanupDelete.is_flagged(flags) || self.read_only {
+            return;
+        }
+        let Some(node_id) = context.node_id.as_deref() else {
+            return;
+        };
+        // Windows tidak menerima galat di tahap ini; penyebabnya sudah tercatat.
+        if self.move_to_trash(context, node_id).is_ok() {
+            self.read_handle.notify_drive_changed();
+        }
+    }
+
+    fn flush(
+        &self,
+        context: Option<&Self::FileContext>,
+        file_info: &mut FileInfo,
+    ) -> FspResult<()> {
+        if let Some(context) = context {
+            self.fill_info(context, file_info);
+        }
+        Ok(())
+    }
 
     fn get_file_info(
         &self,
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        populate_file_info(
-            file_info,
-            context.is_dir,
-            context.size_bytes,
-            context.created_at,
-            context.modified_at,
-            context.index_number,
-        );
+        self.fill_info(context, file_info);
         Ok(())
     }
 
@@ -321,6 +447,7 @@ impl FileSystemContext for NusaDiskFs {
                     populate_file_info(
                         info.file_info_mut(),
                         true,
+                        self.read_only,
                         0,
                         context.created_at,
                         context.modified_at,
@@ -335,6 +462,7 @@ impl FileSystemContext for NusaDiskFs {
                     populate_file_info(
                         info.file_info_mut(),
                         entry.node.kind == NodeKind::Folder,
+                        self.read_only,
                         entry.node.size_bytes,
                         entry.node.created_at,
                         entry.node.modified_at,
@@ -411,25 +539,49 @@ impl FileSystemContext for NusaDiskFs {
             .ok()
             .and_then(|db| db.total_active_file_bytes().ok())
             .unwrap_or(0);
-        out_volume_info.total_size = used.saturating_add(VIRTUAL_HEADROOM_BYTES);
-        out_volume_info.free_size = 0;
+        out_volume_info.total_size = display_capacity(used);
+        out_volume_info.free_size = out_volume_info.total_size - used;
         out_volume_info.set_volume_label(&self.volume_label);
         Ok(())
     }
 
     fn create(
         &self,
-        _file_name: &U16CStr,
-        _create_options: u32,
+        file_name: &U16CStr,
+        create_options: u32,
         _granted_access: u32,
         _file_attributes: u32,
         _security_descriptor: Option<&[c_void]>,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
         _extra_buffer_is_reparse_point: bool,
-        _file_info: &mut OpenFileInfo,
+        file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.ensure_writable()?;
+        let path = file_name.to_string_lossy();
+        let db = self.db()?;
+        let (parent_id, name) = self.target_of(&db, &path)?;
+        if resolve_virtual_path(&db, &path)
+            .map_err(io_error)?
+            .is_some()
+        {
+            return nt(STATUS_OBJECT_NAME_COLLISION);
+        }
+        if create_options & FILE_DIRECTORY_FILE == 0 {
+            // File baru menyusul bersama penampungan tulis.
+            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        }
+        if is_os_junk(name) {
+            return nt(STATUS_ACCESS_DENIED);
+        }
+        let node = db
+            .create_folder(parent_id.as_deref(), name, unix_now())
+            .map_err(io_error)?;
+        drop(db);
+        self.read_handle.notify_drive_changed();
+        let context = self.context(Some(node), Vec::new());
+        self.fill_info(&context, file_info.as_mut());
+        Ok(context)
     }
 
     fn write(
@@ -446,15 +598,28 @@ impl FileSystemContext for NusaDiskFs {
 
     fn set_basic_info(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         _file_attributes: u32,
-        _creation_time: u64,
+        creation_time: u64,
         _last_access_time: u64,
-        _last_write_time: u64,
+        last_write_time: u64,
         _last_change_time: u64,
-        _file_info: &mut FileInfo,
+        file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.ensure_writable()?;
+        // Atribut seperti Hidden tidak disimpan vault, jadi diabaikan.
+        let times = (
+            win_filetime_to_unix(creation_time),
+            win_filetime_to_unix(last_write_time),
+        );
+        if let (Some(node_id), true) = (&context.node_id, times != (None, None)) {
+            self.db()?
+                .set_node_times(node_id, times.0, times.1)
+                .map_err(io_error)?;
+            self.read_handle.notify_drive_changed();
+        }
+        self.fill_info(context, file_info);
+        Ok(())
     }
 
     fn set_file_size(
@@ -469,21 +634,75 @@ impl FileSystemContext for NusaDiskFs {
 
     fn rename(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         _file_name: &U16CStr,
-        _new_file_name: &U16CStr,
-        _replace_if_exists: bool,
+        new_file_name: &U16CStr,
+        replace_if_exists: bool,
     ) -> FspResult<()> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.ensure_writable()?;
+        let Some(node_id) = context.node_id.as_deref() else {
+            return nt(STATUS_ACCESS_DENIED);
+        };
+        let path = new_file_name.to_string_lossy();
+        let mut db = self.db()?;
+        let (parent_id, name) = self.target_of(&db, &path)?;
+        let replaced = match resolve_virtual_path(&db, &path).map_err(io_error)? {
+            Some(ResolvedNode::Entry(entry)) if entry.node.id != node_id => {
+                if !replace_if_exists {
+                    return nt(STATUS_OBJECT_NAME_COLLISION);
+                }
+                if context.is_dir || entry.node.kind == NodeKind::Folder {
+                    return nt(STATUS_ACCESS_DENIED);
+                }
+                Some(entry.node.id)
+            }
+            _ => None,
+        };
+        // Pindah tanpa ganti nama: pertahankan nama asli seperti "Foto:2026",
+        // yang di Windows tampil sebagai "Foto_2026".
+        let original = db
+            .get_node(node_id)
+            .map_err(io_error)?
+            .map(|n| n.name)
+            .filter(|original| sanitize_windows_name(original) == name);
+        db.relocate_node(
+            node_id,
+            parent_id.as_deref(),
+            original.as_deref().unwrap_or(name),
+            replaced.as_deref(),
+            unix_now(),
+        )
+        .map_err(|err| match err {
+            DbError::NameTaken(_) => FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION),
+            DbError::MoveIntoDescendant(_) => FspError::NTSTATUS(STATUS_ACCESS_DENIED),
+            err => io_error(err),
+        })?;
+        self.read_handle.notify_drive_changed();
+        Ok(())
     }
 
     fn set_delete(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         _file_name: &U16CStr,
-        _delete_file: bool,
+        delete_file: bool,
     ) -> FspResult<()> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.ensure_writable()?;
+        let Some(node_id) = context.node_id.as_deref() else {
+            return nt(STATUS_ACCESS_DENIED);
+        };
+        // Hanya izin; pemindahan ke Sampah terjadi di `cleanup`.
+        if delete_file
+            && context.is_dir
+            && !self
+                .db()?
+                .list_children(Some(node_id))
+                .map_err(io_error)?
+                .is_empty()
+        {
+            return nt(STATUS_DIRECTORY_NOT_EMPTY);
+        }
+        Ok(())
     }
 
     fn overwrite(
@@ -513,10 +732,7 @@ impl MountedHost {
         let db =
             VaultDb::open(read_handle.db_path()).map_err(|err| VfsError::Io(err.to_string()))?;
 
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let created_at = unix_now();
 
         let fs = NusaDiskFs {
             db: Mutex::new(db),
@@ -524,6 +740,8 @@ impl MountedHost {
             cache,
             volume_label: config.volume_label().to_owned(),
             created_at,
+            read_only: config.is_readonly(),
+            recently_deleted: Mutex::default(),
         };
 
         let mut volume_params = VolumeParams::new();
@@ -536,7 +754,7 @@ impl MountedHost {
             .case_sensitive_search(false)
             .case_preserved_names(true)
             .unicode_on_disk(true)
-            .read_only_volume(true)
+            .read_only_volume(config.is_readonly())
             .filesystem_name("NusaDisk");
 
         let mut host: FileSystemHost<NusaDiskFs> = FileSystemHost::new(volume_params, fs)
@@ -554,7 +772,8 @@ impl MountedHost {
         info!(
             drive = %config.drive_letter(),
             label = %config.volume_label(),
-            "NusaDisk WinFsp readonly drive mounted"
+            read_only = config.is_readonly(),
+            "NusaDisk WinFsp drive mounted"
         );
         Ok(Self { host })
     }
@@ -562,6 +781,158 @@ impl MountedHost {
     pub fn unmount(mut self) {
         self.host.unmount();
         self.host.stop();
-        info!("NusaDisk WinFsp readonly drive unmounted");
+        info!("NusaDisk WinFsp drive unmounted");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, FileTimes, OpenOptions};
+    use std::io::ErrorKind;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::path::Path;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use nusadisk_core::EngineHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    use super::*;
+    use crate::available_drive_letters;
+
+    const ERROR_WRITE_PROTECT: i32 = 19;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+
+    #[test]
+    fn capacity_shows_the_contents_but_never_fills_up() {
+        assert_eq!(display_capacity(0), PIB);
+        assert_eq!(display_capacity(40 << 30), PIB);
+        assert_eq!(display_capacity(PIB), 2 * PIB);
+        assert!(display_capacity(i64::MAX as u64) > i64::MAX as u64);
+    }
+
+    /// Kapasitas total dan ruang kosong seperti yang dilihat Windows.
+    fn capacity(root: &Path) -> (u64, u64) {
+        let wide = to_wide_null(&root.to_string_lossy());
+        let (mut total, mut free) = (0u64, 0u64);
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), &mut total, &mut free)
+        };
+        assert_ne!(ok, 0);
+        (total, free)
+    }
+
+    /// Memasang drive sungguhan dengan vault sementara dan memakainya lewat API
+    /// file Windows biasa.
+    #[test]
+    #[ignore = "butuh driver WinFsp: cargo test -p nusadisk-vfs -- --ignored"]
+    fn mounted_drive_manages_folders_and_names() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-drive-{}", std::process::id()));
+        let engine = EngineHandle::start_with_data_dir(dir.clone()).unwrap();
+        let mount = |readonly| {
+            let letter = available_drive_letters()[0];
+            let config = MountConfig::new(letter, "Uji")
+                .unwrap()
+                .with_readonly(readonly);
+            let cache = Arc::new(CachedBlockReader::new(dir.join("cache"), 1024 * 1024));
+            let host = MountedHost::mount(&config, engine.read_handle(), cache).unwrap();
+            (host, PathBuf::from(format!("{letter}:\\")))
+        };
+        // Vault kosong pun tetap terbaca sebagai drive yang sah.
+        let (host, root) = mount(true);
+        assert_eq!(capacity(&root), (PIB, PIB));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        host.unmount();
+
+        let (host, root) = mount(false);
+        let mut db = VaultDb::open(engine.read_handle().db_path()).unwrap();
+        let add_file = |db: &VaultDb, folder: &Path, name: &str, hash: u8| {
+            let path = folder.strip_prefix(&root).unwrap();
+            let Some(ResolvedNode::Entry(parent)) =
+                resolve_virtual_path(db, &path.to_string_lossy()).unwrap()
+            else {
+                panic!("folder {path:?} tidak ada di vault");
+            };
+            db.create_file_node(Some(&parent.node.id), name, 0, None, &[hash; 32], 1)
+                .unwrap()
+                .id
+        };
+
+        // Membuat folder.
+        let (a, sub) = (root.join("A"), root.join("A").join("Sub"));
+        fs::create_dir_all(&sub).unwrap();
+        let taken = fs::create_dir(root.join("a")).unwrap_err();
+        assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
+        assert!(fs::create_dir(root.join("$RECYCLE.BIN")).is_err());
+        assert!(fs::create_dir(root.join("Tidak Ada").join("X")).is_err());
+
+        // Isi file belum bisa ditulis, dan file lama tidak tersentuh.
+        let one = add_file(&db, &a, "satu.txt", 1);
+        let write_new = fs::write(root.join("baru.txt"), b"x").unwrap_err();
+        assert_eq!(write_new.raw_os_error(), Some(ERROR_WRITE_PROTECT));
+        let write_old = fs::write(a.join("satu.txt"), b"x").unwrap_err();
+        assert_eq!(write_old.raw_os_error(), Some(ERROR_WRITE_PROTECT));
+        assert!(db.get_node(&one).unwrap().is_some());
+
+        // Pindah + ganti nama, ganti huruf besar/kecil, dan menimpa.
+        fs::rename(a.join("satu.txt"), sub.join("dua.txt")).unwrap();
+        fs::rename(sub.join("dua.txt"), sub.join("DUA.txt")).unwrap();
+        assert_eq!(db.get_node(&one).unwrap().unwrap().name, "DUA.txt");
+        let two = add_file(&db, &a, "pengganti.txt", 2);
+        fs::rename(a.join("pengganti.txt"), sub.join("DUA.txt")).unwrap();
+        assert!(db.get_node(&one).unwrap().is_none(), "yang lama di Sampah");
+        assert!(fs::rename(&a, sub.join("A")).is_err(), "ke dalam dirinya");
+
+        // Waktu ubah.
+        let time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(sub.join("DUA.txt"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(time))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(sub.join("DUA.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            time
+        );
+
+        // Folder berisi ditolak; hapus rekursif menjadi satu entri Sampah yang utuh.
+        let not_empty = fs::remove_dir(&a).unwrap_err();
+        assert_eq!(not_empty.kind(), ErrorKind::DirectoryNotEmpty);
+        let Some(ResolvedNode::Entry(folder)) = resolve_virtual_path(&db, "A").unwrap() else {
+            panic!("A harus masih ada");
+        };
+        // Lewati pergantian detik, supaya pengelompokan benar-benar diuji.
+        fs::remove_file(sub.join("DUA.txt")).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::remove_dir_all(&a).unwrap();
+        assert!(!a.exists());
+        let trash = db.list_trashed_nodes(None).unwrap();
+        let whole = trash.iter().find(|t| t.node.id == folder.node.id).unwrap();
+        // Entri kedua adalah file yang tadi ditimpa.
+        assert_eq!((trash.len(), whole.descendant_count), (2, 2));
+        db.restore_node(&folder.node.id, 1).unwrap();
+        assert!(db.get_node(&two).unwrap().is_some());
+        let used = 5 * 1024 * 1024 * 1024;
+        db.create_file_node(Some(&folder.node.id), "besar.bin", used, None, &[9; 32], 1)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1100)); // cache info Windows: 1 detik
+        assert!(sub.join("DUA.txt").exists());
+        // Bagian terpakai yang tampil di Explorer sama dengan isi vault.
+        assert_eq!(capacity(&root), (PIB, PIB - used));
+        host.unmount();
+
+        // Mode hanya baca.
+        let (host, root) = mount(true);
+        assert_eq!(capacity(&root), (PIB, PIB - used));
+        assert!(fs::create_dir(root.join("B")).is_err());
+        assert!(fs::rename(root.join("A"), root.join("B")).is_err());
+        assert!(fs::remove_dir_all(root.join("A")).is_err());
+        assert!(root.join("A").join("Sub").join("DUA.txt").exists());
+        host.unmount();
+        drop((db, engine));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

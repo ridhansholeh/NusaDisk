@@ -66,6 +66,30 @@ pub fn sanitize_windows_name(raw: &str) -> String {
     cleaned
 }
 
+/// Nama yang dibuat Windows sendiri di setiap drive; tidak boleh masuk vault.
+const OS_JUNK_NAMES: &[&str] = &[
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "desktop.ini",
+    "Thumbs.db",
+    ".DS_Store",
+    "Autorun.inf",
+];
+
+pub fn is_os_junk(name: &str) -> bool {
+    OS_JUNK_NAMES
+        .iter()
+        .any(|junk| name.eq_ignore_ascii_case(junk))
+}
+
+/// Memisahkan path virtual menjadi folder induk dan nama terakhirnya.
+/// `None` untuk root.
+pub fn split_parent(win_path: &str) -> Option<(&str, &str)> {
+    let trimmed = win_path.trim_end_matches('\\');
+    let (parent, name) = trimmed.rsplit_once('\\').unwrap_or(("", trimmed));
+    (!name.is_empty()).then_some((parent, name))
+}
+
 /// Memecah nama file menjadi `(stem, extension_with_dot)` untuk disambiguasi tabrakan.
 fn split_stem_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -144,7 +168,7 @@ pub fn resolve_virtual_path(
         let entries = resolve_directory_entries(children);
         let Some(matched) = entries
             .into_iter()
-            .find(|e| e.virtual_name.eq_ignore_ascii_case(comp))
+            .find(|e| e.virtual_name.to_lowercase() == comp.to_lowercase())
         else {
             return Ok(None);
         };
@@ -193,6 +217,12 @@ pub fn build_virtual_path_for_node(
 pub fn unix_to_win_filetime(unix_secs: i64) -> u64 {
     let secs = unix_secs.saturating_add(WINDOWS_EPOCH_DIFF_SECS).max(0) as u64;
     secs.saturating_mul(10_000_000)
+}
+
+/// Kebalikan [`unix_to_win_filetime`]; `0` berarti "tidak berubah" di Windows.
+pub fn win_filetime_to_unix(filetime: u64) -> Option<i64> {
+    let secs = i64::try_from(filetime / 10_000_000).ok()?;
+    (filetime != 0).then_some(secs - WINDOWS_EPOCH_DIFF_SECS)
 }
 
 /// Menghasilkan `index_number` 64-bit stabil untuk sebuah node (root = `1`).
@@ -287,6 +317,21 @@ mod tests {
                 .as_deref(),
             Some(r"Foto_2026\liburan.jpg")
         );
-        assert!(unix_to_win_filetime(1_700_000_000) > 0);
+        let time = unix_to_win_filetime(1_700_000_000);
+        assert_eq!(win_filetime_to_unix(time), Some(1_700_000_000));
+        assert_eq!(win_filetime_to_unix(0), None);
+
+        // Huruf besar/kecil juga diabaikan di luar ASCII, seperti di Windows.
+        db.create_folder(None, "Élan", 100).unwrap();
+        assert!(resolve_virtual_path(&db, r"\éLAN").unwrap().is_some());
+    }
+
+    #[test]
+    fn splits_paths_and_spots_names_windows_creates_itself() {
+        assert_eq!(split_parent(r"\Foto\2026"), Some((r"\Foto", "2026")));
+        assert_eq!(split_parent(r"\Foto"), Some(("", "Foto")));
+        assert_eq!(split_parent(r"\"), None);
+        assert!(is_os_junk("$Recycle.Bin") && is_os_junk("thumbs.db"));
+        assert!(!is_os_junk("Foto"));
     }
 }

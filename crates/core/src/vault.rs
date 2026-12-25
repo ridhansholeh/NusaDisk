@@ -45,6 +45,9 @@ pub struct VfsSettings {
     pub volume_label: String,
     pub cache_limit_bytes: u64,
     pub auto_mount: bool,
+    /// Drive hanya bisa dibaca; bawaannya bisa ditulis.
+    #[serde(default)]
+    pub read_only_mount: bool,
     pub minimize_to_tray: bool,
     pub launch_at_startup: bool,
     #[serde(default = "default_upload_connections")]
@@ -64,6 +67,7 @@ impl Default for VfsSettings {
             volume_label: "NusaDisk — Telegram Vault".to_owned(),
             cache_limit_bytes: DEFAULT_CACHE_LIMIT_BYTES,
             auto_mount: false,
+            read_only_mount: false,
             minimize_to_tray: true,
             launch_at_startup: false,
             upload_connections: DEFAULT_UPLOAD_CONNECTIONS,
@@ -306,6 +310,7 @@ mod tests {
             volume_label: "Arsip Keluarga".to_owned(),
             cache_limit_bytes: 10 * 1024 * 1024 * 1024,
             auto_mount: true,
+            read_only_mount: true,
             minimize_to_tray: false,
             launch_at_startup: true,
             upload_connections: 6,
@@ -333,6 +338,7 @@ mod tests {
         assert_eq!(loaded.drive_letter, 'X');
         assert_eq!(loaded.upload_connections, DEFAULT_UPLOAD_CONNECTIONS);
         assert_eq!(loaded.normalized_upload_connections(), 4);
+        assert!(!loaded.read_only_mount);
         assert!(loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version, None);
         assert_eq!(loaded.last_update_check_at, None);

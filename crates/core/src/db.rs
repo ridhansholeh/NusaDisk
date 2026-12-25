@@ -121,6 +121,8 @@ pub enum DbError {
     TargetNotAFolder(String),
     #[error("cannot move folder into itself or its own subfolder: {0}")]
     MoveIntoDescendant(String),
+    #[error("name already used in the target folder: {0}")]
+    NameTaken(String),
     #[error("corrupt column value in {0}")]
     InvalidData(&'static str),
     #[error("integer conversion overflow: {0}")]
@@ -776,6 +778,59 @@ impl VaultDb {
         Ok(())
     }
 
+    /// Memindahkan folder ke Sampah bersama anak-anaknya yang baru saja dihapus
+    /// satu per satu (`trashed`). Windows menghapus isi folder lebih dulu; tanpa
+    /// penyatuan ini, memulihkan folder menghasilkan folder kosong.
+    pub fn soft_delete_folder_with(
+        &mut self,
+        folder_id: &str,
+        trashed: &HashSet<String>,
+        now: i64,
+    ) -> Result<(), DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.soft_delete_node(folder_id, now)?;
+        let children = tx
+            .prepare(
+                "SELECT c.id, c.deleted_at, f.deleted_at
+                 FROM nodes c INNER JOIN nodes f ON f.id = c.parent_id
+                 WHERE f.id = ?1 AND c.deleted_at IS NOT NULL AND c.deleted_at != f.deleted_at",
+            )?
+            .query_map(params![folder_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (child_id, own_time, folder_time) in children {
+            if !trashed.contains(&child_id) {
+                continue;
+            }
+            let joined = tx.execute(
+                "WITH RECURSIVE subtree(id) AS (
+                     SELECT ?1
+                     UNION ALL
+                     SELECT n.id FROM nodes n
+                     INNER JOIN subtree s ON n.parent_id = s.id
+                     WHERE n.deleted_at = ?2
+                 )
+                 UPDATE nodes SET deleted_at = ?3 WHERE id IN (SELECT id FROM subtree)",
+                params![child_id, own_time, folder_time],
+            );
+            match joined {
+                // Nama yang sama dihapus dua kali: yang ini tetap entri terpisah.
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::ConstraintViolation => {}
+                other => {
+                    other?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Mengembalikan hash BLAKE3 milik sebuah node file aktif.
     pub fn find_node_blake3_hash(&self, node_id: &str) -> Result<Option<[u8; 32]>, DbError> {
         let bytes_opt: Option<Option<Vec<u8>>> = self
@@ -950,30 +1005,7 @@ impl VaultDb {
         // (antrean transfer) tidak menggagalkan transaksi di tengah jalan.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
 
-        // Tujuan beserta seluruh induknya; folder di rantai ini tidak boleh ikut pindah.
-        let mut target_chain = HashSet::new();
-        if let Some(target_id) = target_parent_id {
-            let target = self
-                .get_node(target_id)?
-                .ok_or_else(|| DbError::NodeNotFound(target_id.to_owned()))?;
-            if target.kind != NodeKind::Folder {
-                return Err(DbError::TargetNotAFolder(target_id.to_owned()));
-            }
-            let mut stmt = tx.prepare(
-                "WITH RECURSIVE chain(id) AS (
-                     SELECT ?1
-                     UNION
-                     SELECT n.parent_id FROM nodes n
-                     INNER JOIN chain c ON n.id = c.id
-                     WHERE n.parent_id IS NOT NULL
-                 )
-                 SELECT id FROM chain",
-            )?;
-            target_chain = stmt
-                .query_map(params![target_id], |row| row.get::<_, String>(0))?
-                .collect::<Result<_, _>>()?;
-        }
-
+        let target_chain = self.move_target_chain(target_parent_id)?;
         let mut outcome = MoveOutcome::default();
         let mut seen = HashSet::new();
         for node_id in node_ids {
@@ -1002,6 +1034,89 @@ impl VaultDb {
         }
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// Tujuan pindah beserta seluruh induknya; folder di rantai ini tidak boleh
+    /// ikut pindah ke tujuan itu.
+    fn move_target_chain(
+        &self,
+        target_parent_id: Option<&str>,
+    ) -> Result<HashSet<String>, DbError> {
+        let Some(target_id) = target_parent_id else {
+            return Ok(HashSet::new());
+        };
+        let target = self
+            .get_node(target_id)?
+            .ok_or_else(|| DbError::NodeNotFound(target_id.to_owned()))?;
+        if target.kind != NodeKind::Folder {
+            return Err(DbError::TargetNotAFolder(target_id.to_owned()));
+        }
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE chain(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT n.parent_id FROM nodes n
+                 INNER JOIN chain c ON n.id = c.id
+                 WHERE n.parent_id IS NOT NULL
+             )
+             SELECT id FROM chain",
+        )?;
+        let chain = stmt
+            .query_map(params![target_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(chain)
+    }
+
+    /// Memindahkan dan/atau mengganti nama satu node persis ke `name`, seperti
+    /// rename di Windows: nama yang terpakai ditolak dengan [`DbError::NameTaken`],
+    /// bukan diberi akhiran. `replaced_id` (item lama di tujuan) masuk Sampah
+    /// dalam transaksi yang sama. Waktu ubah node tidak berganti.
+    pub fn relocate_node(
+        &mut self,
+        node_id: &str,
+        target_parent_id: Option<&str>,
+        name: &str,
+        replaced_id: Option<&str>,
+        now: i64,
+    ) -> Result<(), DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if self.get_node(node_id)?.is_none() {
+            return Err(DbError::NodeNotFound(node_id.to_owned()));
+        }
+        if self.move_target_chain(target_parent_id)?.contains(node_id) {
+            return Err(DbError::MoveIntoDescendant(node_id.to_owned()));
+        }
+        if let Some(replaced_id) = replaced_id {
+            self.soft_delete_node(replaced_id, now)?;
+        }
+        if self
+            .find_child_by_name(target_parent_id, name)?
+            .is_some_and(|taken| taken.id != node_id)
+        {
+            return Err(DbError::NameTaken(name.to_owned()));
+        }
+        tx.execute(
+            "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3",
+            params![target_parent_id, name, node_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mengisi waktu dibuat/diubah milik node aktif; `None` berarti tidak berubah.
+    pub fn set_node_times(
+        &self,
+        node_id: &str,
+        created_at: Option<i64>,
+        modified_at: Option<i64>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE nodes
+             SET created_at = COALESCE(?1, created_at), modified_at = COALESCE(?2, modified_at)
+             WHERE id = ?3 AND deleted_at IS NULL",
+            params![created_at, modified_at, node_id],
+        )?;
+        Ok(())
     }
 
     /// Nama bebas pertama di `parent_id`: `foto.jpg`, `foto (2).jpg`, `foto (3).jpg`, …
@@ -2553,6 +2668,97 @@ mod tests {
 
     fn ids(nodes: &[&NodeRecord]) -> Vec<String> {
         nodes.iter().map(|n| n.id.clone()).collect()
+    }
+
+    #[test]
+    fn relocate_node_uses_the_exact_name_or_refuses() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let a = db.create_folder(None, "A", 1).unwrap();
+        let b = db.create_folder(None, "B", 1).unwrap();
+        let sub = db.create_folder(Some(&a.id), "Sub", 1).unwrap();
+        let file = |db: &VaultDb, parent: &str, name: &str, hash: u8| {
+            db.create_file_node(Some(parent), name, 1, None, &[hash; 32], 7)
+                .unwrap()
+        };
+        let one = file(&db, &a.id, "satu.txt", 1);
+        let two = file(&db, &b.id, "Dua.txt", 2);
+
+        // Pindah sekaligus ganti nama; waktu ubah tetap.
+        db.relocate_node(&one.id, Some(&b.id), "tiga.txt", None, 50)
+            .unwrap();
+        let moved = db.get_node(&one.id).unwrap().unwrap();
+        assert_eq!(
+            (moved.parent_id, moved.name.as_str(), moved.modified_at),
+            (Some(b.id.clone()), "tiga.txt", 7)
+        );
+        // Ganti huruf besar/kecil pada nama sendiri diizinkan.
+        db.relocate_node(&one.id, Some(&b.id), "Tiga.txt", None, 50)
+            .unwrap();
+        // Bentrok ditolak tanpa akhiran "(2)".
+        assert!(matches!(
+            db.relocate_node(&one.id, Some(&b.id), "dua.txt", None, 50),
+            Err(DbError::NameTaken(_))
+        ));
+        assert_eq!(db.get_node(&one.id).unwrap().unwrap().name, "Tiga.txt");
+        // Menimpa: yang lama masuk Sampah.
+        db.relocate_node(&one.id, Some(&b.id), "Dua.txt", Some(&two.id), 60)
+            .unwrap();
+        assert!(db.get_node(&two.id).unwrap().is_none());
+        assert_eq!(db.list_trashed_nodes(None).unwrap()[0].node.id, two.id);
+        // Folder tidak bisa masuk ke dalam dirinya, dan item lama tidak ikut terbuang.
+        assert!(matches!(
+            db.relocate_node(&a.id, Some(&sub.id), "A", None, 70),
+            Err(DbError::MoveIntoDescendant(_))
+        ));
+        assert!(matches!(
+            db.relocate_node(&a.id, Some(&one.id), "A", None, 70),
+            Err(DbError::TargetNotAFolder(_))
+        ));
+
+        db.set_node_times(&one.id, None, Some(99)).unwrap();
+        let node = db.get_node(&one.id).unwrap().unwrap();
+        assert_eq!((node.created_at, node.modified_at), (7, 99));
+    }
+
+    #[test]
+    fn folder_emptied_one_by_one_is_restored_whole() {
+        let mut db = VaultDb::open_in_memory().expect("open memory db");
+        let album = db.create_folder(None, "Album", 1).unwrap();
+        let sub = db.create_folder(Some(&album.id), "Sub", 1).unwrap();
+        let file = |db: &VaultDb, parent: &str, name: &str, hash: u8| {
+            db.create_file_node(Some(parent), name, 1, None, &[hash; 32], 1)
+                .unwrap()
+        };
+        let long_gone = file(&db, &album.id, "lama.jpg", 1);
+        let top = file(&db, &album.id, "atas.jpg", 2);
+        let twin = file(&db, &album.id, "atas.jpg", 3);
+        let deep = file(&db, &sub.id, "dalam.jpg", 4);
+        db.soft_delete_node(&long_gone.id, 50).unwrap();
+
+        // Urutan Windows: isi dulu, baru foldernya, dengan detik yang berbeda.
+        let mut trashed = HashSet::new();
+        db.soft_delete_node(&deep.id, 100).unwrap();
+        trashed.insert(deep.id.clone());
+        db.soft_delete_folder_with(&sub.id, &trashed, 101).unwrap();
+        trashed.insert(sub.id.clone());
+        for (id, at) in [(&top.id, 102), (&twin.id, 103)] {
+            db.soft_delete_node(id, at).unwrap();
+            trashed.insert(id.clone());
+        }
+        db.soft_delete_folder_with(&album.id, &trashed, 104)
+            .unwrap();
+
+        // Sampah: folder utuh, file yang dihapus jauh sebelumnya, dan nama kembar.
+        let items = db.list_trashed_nodes(None).unwrap();
+        assert_eq!(items.len(), 3);
+        let whole = items.iter().find(|t| t.node.id == album.id).unwrap();
+        assert_eq!(whole.descendant_count, 3);
+
+        db.restore_node(&album.id, 200).unwrap();
+        for id in [&sub.id, &deep.id] {
+            assert!(db.get_node(id).unwrap().is_some());
+        }
+        assert!(db.get_node(&long_gone.id).unwrap().is_none());
     }
 
     #[test]

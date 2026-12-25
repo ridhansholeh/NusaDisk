@@ -92,9 +92,16 @@ pub struct VaultReadHandle {
     data_dir: PathBuf,
     rt_handle: tokio::runtime::Handle,
     session: Arc<RwLock<Option<VaultReadSession>>>,
+    drive_changed: Arc<tokio::sync::Notify>,
 }
 
 impl VaultReadHandle {
+    /// Memberi tahu engine bahwa drive virtual mengubah isi database. Panggilan
+    /// beruntun digabung, jadi menghapus ribuan file tidak membanjiri engine.
+    pub fn notify_drive_changed(&self) {
+        self.drive_changed.notify_one();
+    }
+
     pub fn db_path(&self) -> &std::path::Path {
         &self.db_path
     }
@@ -117,6 +124,9 @@ impl VaultReadHandle {
         }
     }
 }
+
+/// Jeda penggabungan perubahan beruntun dari drive virtual.
+const DRIVE_CHANGE_DELAY: Duration = Duration::from_millis(250);
 
 /// Kapasitas default channel perintah dari UI ke engine.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -821,6 +831,7 @@ impl EngineHandle {
                     data_dir: thread_data_dir.clone(),
                     rt_handle: runtime.handle().clone(),
                     session: Arc::new(RwLock::new(None)),
+                    drive_changed: Arc::default(),
                 };
                 let _ = ready_tx.send(Ok(read_handle.clone()));
                 runtime.block_on(run_engine_loop(
@@ -895,6 +906,8 @@ enum InternalEvent {
         api_id: i32,
         user_display: String,
     },
+    /// Isi database diubah lewat drive virtual.
+    DriveChanged,
     TransferWorkerFinished {
         uploaded_any: bool,
     },
@@ -1828,6 +1841,16 @@ async fn run_engine_loop(
         .and_then(|d| load_telegram_api_id(d).ok().flatten());
     let vfs_settings = db.as_ref().map(load_vfs_settings).unwrap_or_default();
     let (internal_tx, internal_rx) = unbounded::<InternalEvent>();
+    let (drive_changed, drive_tx) = (read_handle.drive_changed.clone(), internal_tx.clone());
+    tokio::spawn(async move {
+        loop {
+            drive_changed.notified().await;
+            tokio::time::sleep(DRIVE_CHANGE_DELAY).await;
+            if drive_tx.send(InternalEvent::DriveChanged).await.is_err() {
+                break;
+            }
+        }
+    });
     if let Some(ref d) = db {
         let _ = d.reset_interrupted_jobs_to_queued(unix_now());
     }
@@ -1957,6 +1980,19 @@ async fn run_engine_loop(
                         InternalEvent::TransferJobUploaded => {
                             let (p, c, s) = ctx.last_filter.clone();
                             ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+                        }
+                        InternalEvent::DriveChanged => {
+                            // Folder yang sedang dibuka bisa saja ikut terhapus.
+                            let (parent, category, search) = ctx.last_filter.clone();
+                            let parent = parent.filter(|id| {
+                                ctx.db
+                                    .as_ref()
+                                    .is_some_and(|db| matches!(db.get_node(id), Ok(Some(_))))
+                            });
+                            ctx.last_filter.0 = parent.clone();
+                            ctx.emit_explorer_snapshot(parent, category, search, &event_tx)
+                                .await;
+                            ctx.schedule_debounced_backup(&internal_tx);
                         }
                         InternalEvent::TransferWorkerFinished { uploaded_any } => {
                             ctx.transfer_task = None;
@@ -4889,6 +4925,40 @@ mod tests {
         assert_eq!(stats.active_folder_count, 3);
 
         // Lock vault.
+        // Perubahan dari drive virtual sampai ke Explorer, yang kembali ke root
+        // bila folder yang sedang dibuka dihapus.
+        let drive_db = VaultDb::open_existing(engine.read_handle().db_path()).unwrap();
+        let opened = drive_db.create_folder(None, "Dibuka", 1).unwrap().id;
+        engine
+            .send(EngineCommand::ListNodesFiltered {
+                parent_id: Some(opened.clone()),
+                category: None,
+                search: None,
+            })
+            .unwrap();
+        drive_db
+            .create_folder(Some(&opened), "Dari Drive", 1)
+            .unwrap();
+        engine.read_handle().notify_drive_changed();
+        recv_matching(&events, |ev| match ev {
+            EngineEvent::ExplorerSnapshot { nodes, .. } => {
+                nodes.iter().any(|n| n.name == "Dari Drive").then_some(())
+            }
+            _ => None,
+        });
+        drive_db.soft_delete_node(&opened, 5).unwrap();
+        engine.read_handle().notify_drive_changed();
+        recv_matching(&events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::ExplorerSnapshot {
+                    parent_id: None,
+                    ..
+                }
+            )
+            .then_some(())
+        });
+
         engine.send(EngineCommand::LockVault).unwrap();
         recv_matching(&events, |ev| {
             matches!(
