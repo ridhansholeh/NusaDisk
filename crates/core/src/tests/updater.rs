@@ -1,0 +1,191 @@
+use super::*;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+
+fn make_signed_fixture(
+    data: &[u8],
+    prehashed: bool,
+    trusted_comment: &str,
+) -> (String, String, Ed25519KeyPair) {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let key_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+    let mut pub_raw = Vec::with_capacity(42);
+    pub_raw.extend_from_slice(b"Ed");
+    pub_raw.extend_from_slice(&key_id);
+    pub_raw.extend_from_slice(kp.public_key().as_ref());
+    let pub_b64 = BASE64.encode(pub_raw);
+
+    let (alg, sig) = if prehashed {
+        let digest = Blake2b512::digest(data);
+        (b"ED", kp.sign(&digest))
+    } else {
+        (b"Ed", kp.sign(data))
+    };
+
+    let mut sig_raw = Vec::with_capacity(74);
+    sig_raw.extend_from_slice(alg);
+    sig_raw.extend_from_slice(&key_id);
+    sig_raw.extend_from_slice(sig.as_ref());
+
+    let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+    global_msg.extend_from_slice(sig.as_ref());
+    global_msg.extend_from_slice(trusted_comment.as_bytes());
+    let global_sig = kp.sign(&global_msg);
+
+    let minisig = format!(
+        "untrusted comment: signature from nusadisk test\n{}\ntrusted comment: {}\n{}\n",
+        BASE64.encode(sig_raw),
+        trusted_comment,
+        BASE64.encode(global_sig.as_ref()),
+    );
+    (pub_b64, minisig, kp)
+}
+
+#[test]
+fn minisign_verifies_ed_and_prehashed_ed_signatures_and_rejects_tampering() {
+    let payload = b"0123456789abcdef  NusaDisk-v0.2.0-windows-x64-setup.exe\n";
+
+    let (pub_ed, sig_ed, _) = make_signed_fixture(payload, false, "timestamp:123 file:sums");
+    verify_minisign_signature(&pub_ed, &sig_ed, payload).expect("Ed signature should verify");
+
+    // Pubkey dalam format 2-baris .pub juga didukung.
+    let pub_file = format!("untrusted comment: minisign public key\n{pub_ed}\n");
+    verify_minisign_signature(&pub_file, &sig_ed, payload).expect("2-line pubkey ok");
+
+    let (pub_pre, sig_pre, _) = make_signed_fixture(payload, true, "timestamp:456 file:sums");
+    verify_minisign_signature(&pub_pre, &sig_pre, payload)
+        .expect("ED prehashed signature should verify");
+
+    // Tamper data -> gagal.
+    let mut tampered_data = payload.to_vec();
+    tampered_data[0] ^= 0x01;
+    assert!(verify_minisign_signature(&pub_ed, &sig_ed, &tampered_data).is_err());
+
+    // Tamper trusted comment -> global signature gagal.
+    let tampered_comment = sig_ed.replace("timestamp:123", "timestamp:999");
+    assert!(verify_minisign_signature(&pub_ed, &tampered_comment, payload).is_err());
+
+    // Key mismatch -> ditolak.
+    assert!(matches!(
+        verify_minisign_signature(&pub_pre, &sig_ed, payload),
+        Err(UpdaterError::SignatureVerificationFailed) | Err(UpdaterError::KeyIdMismatch)
+    ));
+}
+
+#[test]
+fn sha256sums_parser_and_file_verification() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-sha256-{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("NusaDisk-v0.2.0-windows-x64-setup.exe");
+    fs::write(&file_path, b"hello nusadisk release").unwrap();
+
+    let digest = Sha256::digest(b"hello nusadisk release");
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let sums = format!(
+        "{hex}  NusaDisk-v0.2.0-windows-x64-setup.exe\n\
+             0000000000000000000000000000000000000000000000000000000000000000 *other.zip\n"
+    );
+
+    let parsed = parse_sha256sums(&sums, "NusaDisk-v0.2.0-windows-x64-setup.exe").unwrap();
+    assert_eq!(parsed, hex);
+    verify_file_sha256(&file_path, &parsed).expect("matching sha256 should pass");
+    assert!(matches!(
+        verify_file_sha256(
+            &file_path,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        ),
+        Err(UpdaterError::ChecksumMismatch { .. })
+    ));
+    assert!(matches!(
+        parse_sha256sums(&sums, "missing.zip"),
+        Err(UpdaterError::ChecksumNotFound(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn semver_release_parsing_selects_installer_or_portable_and_skips_older_or_prerelease() {
+    let json = r#"{
+            "tag_name": "v0.2.0",
+            "body": "Perbaikan performa dan stabilitas.",
+            "html_url": "https://github.com/ridhansholeh/NusaDisk/releases/tag/v0.2.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "NusaDisk-v0.2.0-windows-x64-setup.exe",
+                    "browser_download_url": "https://github.com/ridhansholeh/NusaDisk/releases/download/v0.2.0/NusaDisk-v0.2.0-windows-x64-setup.exe",
+                    "size": 123456
+                },
+                {
+                    "name": "NusaDisk-v0.2.0-windows-x64-portable.zip",
+                    "browser_download_url": "https://github.com/ridhansholeh/NusaDisk/releases/download/v0.2.0/NusaDisk-v0.2.0-windows-x64-portable.zip",
+                    "size": 234567
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/ridhansholeh/NusaDisk/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "size": 256
+                },
+                {
+                    "name": "SHA256SUMS.txt.minisig",
+                    "browser_download_url": "https://github.com/ridhansholeh/NusaDisk/releases/download/v0.2.0/SHA256SUMS.txt.minisig",
+                    "size": 312
+                }
+            ]
+        }"#;
+
+    let inst = parse_github_release_json(json, "0.1.0", InstallMode::Installer)
+        .unwrap()
+        .expect("installer update expected");
+    assert_eq!(inst.version, "0.2.0");
+    assert_eq!(inst.asset_name, "NusaDisk-v0.2.0-windows-x64-setup.exe");
+
+    let port = parse_github_release_json(json, "0.1.0", InstallMode::Portable)
+        .unwrap()
+        .expect("portable update expected");
+    assert_eq!(port.asset_name, "NusaDisk-v0.2.0-windows-x64-portable.zip");
+
+    // Versi sama atau lebih baru -> tidak ada update.
+    assert!(
+        parse_github_release_json(json, "0.2.0", InstallMode::Installer)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        parse_github_release_json(json, "0.3.0", InstallMode::Installer)
+            .unwrap()
+            .is_none()
+    );
+
+    // Prerelease dilewati.
+    let prerelease_json = json.replace("\"prerelease\": false", "\"prerelease\": true");
+    assert!(
+        parse_github_release_json(&prerelease_json, "0.1.0", InstallMode::Installer)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn download_url_validation_rejects_http_and_foreign_hosts() {
+    assert!(
+        validate_github_https_url(
+            "https://github.com/ridhansholeh/NusaDisk/releases/download/v0.2.0/app.exe"
+        )
+        .is_ok()
+    );
+    assert!(validate_github_https_url("https://objects.githubusercontent.com/abc/def").is_ok());
+    assert!(
+        validate_github_https_url(
+            "http://github.com/ridhansholeh/NusaDisk/releases/download/v0.2.0/app.exe"
+        )
+        .is_err()
+    );
+    assert!(validate_github_https_url("https://evil.example.com/app.exe").is_err());
+    assert!(validate_github_https_url("https://github.com.evil.com/app.exe").is_err());
+}
