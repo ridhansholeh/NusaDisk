@@ -121,6 +121,8 @@ pub enum VfsError {
     MountFailed(String),
     #[error("file is {size} bytes, over the {limit} byte limit")]
     FileTooLarge { size: u64, limit: u64 },
+    #[error("this file is still being uploaded; try again when it finishes")]
+    StillUploading,
     #[error("Telegram FLOOD_WAIT: wait {seconds}s")]
     FloodWait { seconds: u64 },
     #[error("VFS I/O error: {0}")]

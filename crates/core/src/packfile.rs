@@ -12,7 +12,8 @@ use crate::crypto::{
     block_count_for_plaintext, derive_blob_dek, encrypt_block,
 };
 use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, VaultDb};
-use crate::storage::{StorageError, ciphertext_size_for_plaintext};
+use crate::staging::{StagedFile, Staging, staged_mime, store_staged_thumbnail};
+use crate::storage::{ReadSeek, StorageError, ciphertext_size_for_plaintext};
 use crate::telegram::{BlobTransport, CiphertextPartSource, TelegramChannelInfo, TelegramError};
 use crate::thumbnail::maybe_generate_and_store_thumbnail;
 
@@ -22,12 +23,24 @@ pub const PACKFILE_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_PACKFILE_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Deskripsi satu file masukan untuk batch packfile.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PackfileInput {
     pub local_path: PathBuf,
+    /// File dari penampungan drive virtual; `local_path` diabaikan dan node yang
+    /// sudah ada diselesaikan, bukan dibuat baru.
+    pub staged: Option<Arc<StagedFile>>,
     pub parent_id: Option<String>,
     pub file_name: String,
     pub mime_type: Option<String>,
+}
+
+impl PackfileInput {
+    fn open(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+        Ok(match &self.staged {
+            Some(file) => Box::new(file.reader()),
+            None => Box::new(File::open(&self.local_path)?),
+        })
+    }
 }
 
 /// Ringkasan hasil unggahan satu atau lebih packfile.
@@ -49,7 +62,7 @@ struct PreparedEntry {
 /// berbasis seek `O(log N)` + cache 1 blok `1 MiB`, sehingga hemat RAM (< 4 MiB)
 /// dan langsung kompatibel dengan multi-koneksi `upload_encrypted_stream`.
 pub struct PackfilePartSource {
-    entries: Vec<(PathBuf, u64, u64)>,
+    entries: Vec<(PackfileInput, u64, u64)>,
     total_plain: u64,
     dek: [u8; 32],
     blob_id: [u8; BLOB_ID_LEN],
@@ -60,7 +73,7 @@ pub struct PackfilePartSource {
 
 impl PackfilePartSource {
     pub fn new(
-        entries: Vec<(PathBuf, u64, u64)>,
+        entries: Vec<(PackfileInput, u64, u64)>,
         total_plain: u64,
         dek: [u8; 32],
         blob_id: [u8; BLOB_ID_LEN],
@@ -109,7 +122,7 @@ impl PackfilePartSource {
                 .partition_point(|(_, start, len)| start.saturating_add(*len) <= block_pt_start);
 
             while filled < want && entry_idx < self.entries.len() {
-                let (ref path, start, len) = self.entries[entry_idx];
+                let (ref input, start, len) = self.entries[entry_idx];
                 let cursor = block_pt_start.saturating_add(filled as u64);
                 let in_file_offset = cursor.saturating_sub(start);
                 let avail_in_file = len.saturating_sub(in_file_offset);
@@ -118,7 +131,7 @@ impl PackfilePartSource {
                     continue;
                 }
                 let to_read = (want - filled).min(avail_in_file as usize);
-                let mut file = File::open(path)?;
+                let mut file = input.open()?;
                 if in_file_offset > 0 {
                     file.seek(SeekFrom::Start(in_file_offset))?;
                 }
@@ -194,7 +207,7 @@ struct PreparedBatch {
     start_idx: usize,
     end_idx: usize,
     total_plain: u64,
-    entries: Vec<(PathBuf, u64, u64)>,
+    entries: Vec<(PackfileInput, u64, u64)>,
     offsets: Vec<(u64, u64)>,
 }
 
@@ -220,7 +233,7 @@ fn prepare_packfile_batches(
         let mut offsets = Vec::with_capacity(batch_end - idx);
         let mut cursor = 0u64;
         for entry in &to_pack[idx..batch_end] {
-            entries.push((entry.input.local_path.clone(), cursor, entry.plain_size));
+            entries.push((entry.input.clone(), cursor, entry.plain_size));
             offsets.push((cursor, entry.plain_size));
             cursor = cursor.saturating_add(entry.plain_size);
         }
@@ -242,6 +255,7 @@ fn prepare_packfile_batches(
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_packfile_batch_streaming(
     db_path: &Path,
+    staging: &Staging,
     transport: &dyn BlobTransport,
     root_key: &RootKey,
     channel: &TelegramChannelInfo,
@@ -259,7 +273,7 @@ pub async fn upload_packfile_batch_streaming(
             if abort_hash() {
                 return Err(StorageError::Telegram(TelegramError::Cancelled));
             }
-            let (blake3_hash, plain_size) = hash_file_blake3(&input.local_path)?;
+            let (blake3_hash, plain_size) = hash_input(&input)?;
             prepared.push(PreparedEntry {
                 input,
                 blake3_hash,
@@ -281,7 +295,17 @@ pub async fn upload_packfile_batch_streaming(
     {
         let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
         for entry in hashed {
-            if let Some(existing) = db.find_active_file_by_hash(&entry.blake3_hash)? {
+            let existing = db.find_active_file_by_hash(&entry.blake3_hash)?;
+            if let (Some(existing), Some(file)) = (&existing, &entry.input.staged) {
+                store_staged_thumbnail(&db, root_key, file, now);
+                let mime = staged_mime(&db, file.node_id())?;
+                db.finish_staged_as_copy(file.node_id(), &existing.id, &entry.blake3_hash, &mime)?;
+                staging.finish(file);
+                nodes.extend(db.get_node(file.node_id())?);
+                deduplicated_count += 1;
+                bytes_done = bytes_done.saturating_add(entry.plain_size);
+                on_progress(bytes_done);
+            } else if let Some(existing) = existing {
                 let node = db.deduplicate_file(
                     entry.input.parent_id.as_deref(),
                     &entry.input.file_name,
@@ -365,6 +389,24 @@ pub async fn upload_packfile_batch_streaming(
         blobs_uploaded += 1;
 
         for (entry, (blob_offset, length)) in to_pack[start_idx..end_idx].iter().zip(offsets) {
+            if let Some(file) = &entry.input.staged {
+                let extent = FileExtentRecord {
+                    node_id: file.node_id().to_owned(),
+                    extent_index: 0,
+                    blob_id,
+                    blob_offset,
+                    length,
+                };
+                store_staged_thumbnail(&db, root_key, file, now);
+                let mime = staged_mime(&db, file.node_id())?;
+                db.finish_staged_file(file.node_id(), &entry.blake3_hash, &mime, &[extent])?;
+                staging.finish(file);
+                nodes.extend(db.get_node(file.node_id())?);
+                packed_file_count += 1;
+                bytes_done = bytes_done.saturating_add(length);
+                on_progress(bytes_done);
+                continue;
+            }
             let node = db.create_file_node(
                 entry.input.parent_id.as_deref(),
                 &entry.input.file_name,
@@ -431,7 +473,7 @@ where
     let mut bytes_done = 0u64;
 
     for input in inputs {
-        let (blake3_hash, plain_size) = hash_file_blake3(&input.local_path)?;
+        let (blake3_hash, plain_size) = hash_input(input)?;
         if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
             let node = db.deduplicate_file(
                 input.parent_id.as_deref(),
@@ -545,8 +587,8 @@ where
     })
 }
 
-fn hash_file_blake3(path: &Path) -> Result<([u8; 32], u64), StorageError> {
-    let mut file = File::open(path)?;
+fn hash_input(input: &PackfileInput) -> Result<([u8; 32], u64), StorageError> {
+    let mut file = input.open()?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -585,6 +627,7 @@ mod tests {
             expected_payloads.push(data);
             inputs.push(PackfileInput {
                 local_path: path,
+                staged: None,
                 parent_id: None,
                 file_name: format!("foto-{i:02}.bin"),
                 mime_type: Some("application/octet-stream".to_owned()),
@@ -673,14 +716,15 @@ mod tests {
             let data: Vec<u8> = (0..sz).map(|j| ((j * 17 + i * 13) % 256) as u8).collect();
             std::fs::write(&path, &data).unwrap();
             combined.extend_from_slice(&data);
-            entries.push((path.clone(), cursor, sz as u64));
-            cursor += sz as u64;
             inputs.push(PackfileInput {
                 local_path: path,
+                staged: None,
                 parent_id: None,
                 file_name: format!("part-{i}.bin"),
                 mime_type: Some("application/octet-stream".to_owned()),
             });
+            entries.push((inputs[i].clone(), cursor, sz as u64));
+            cursor += sz as u64;
         }
 
         let root_key = RootKey::generate();
@@ -715,6 +759,7 @@ mod tests {
         let prog_cb = Arc::clone(&progress_calls);
         let outcome = upload_packfile_batch_streaming(
             &db_path,
+            &Staging::new(dir.join("staging")),
             &transport,
             &root_key,
             &channel,

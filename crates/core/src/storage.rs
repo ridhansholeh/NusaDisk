@@ -70,11 +70,15 @@ pub struct UploadResumeState {
     pub active_chunk: Option<ActiveChunkResume>,
 }
 
+/// Isi file yang akan diunggah, dari disk maupun dari penampungan terenkripsi.
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
 /// Sumber ciphertext `NDKB` v1 berbasis seek O(1) per part `512 KiB`.
 /// Karena `CIPHERTEXT_BLOCK_SIZE == 2 * TELEGRAM_UPLOAD_PART_SIZE`, setiap
 /// blok `1 MiB` hanya dibaca dan dienkripsi 1 kali untuk dua part berurutan.
 pub struct NdkbPartSource {
-    file: File,
+    file: Box<dyn ReadSeek>,
     file_offset: u64,
     plain_size: u64,
     dek: [u8; 32],
@@ -86,7 +90,7 @@ pub struct NdkbPartSource {
 
 impl NdkbPartSource {
     pub fn new(
-        file: File,
+        file: Box<dyn ReadSeek>,
         file_offset: u64,
         plain_size: u64,
         dek: [u8; 32],
@@ -201,6 +205,8 @@ pub enum StorageError {
     BlobNotFound,
     #[error("file integrity verification failed (BLAKE3 mismatch)")]
     HashMismatch,
+    #[error("file has not finished uploading to Telegram yet")]
+    StillUploading,
     #[error("node has no stored BLAKE3 hash: {0}")]
     MissingHash(String),
 }
@@ -533,7 +539,7 @@ pub async fn upload_file_encrypted_with_progress(
                     transport,
                     root_key,
                     channel,
-                    local_path,
+                    Box::new(File::open(local_path)?),
                     offset,
                     take,
                     extent_index,
@@ -668,11 +674,11 @@ pub async fn upload_file_encrypted_with_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn encrypt_and_upload_stream_slice(
+pub(crate) async fn encrypt_and_upload_stream_slice(
     transport: &dyn BlobTransport,
     root_key: &RootKey,
     channel: &TelegramChannelInfo,
-    local_path: &Path,
+    file: Box<dyn ReadSeek>,
     file_offset: u64,
     plain_size: u64,
     extent_index: u32,
@@ -684,7 +690,6 @@ async fn encrypt_and_upload_stream_slice(
     should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<(BlobRecord, FileExtentRecord), StorageError> {
     let dek = derive_blob_dek(root_key, &blob_id);
-    let file = File::open(local_path)?;
     let part_source =
         NdkbPartSource::new(file, file_offset, plain_size, *dek, blob_id, nonce_prefix);
     let total_cipher_size = ciphertext_size_for_plaintext(plain_size);
@@ -1105,7 +1110,9 @@ pub async fn read_file_range(
 }
 
 fn find_node_hash(db: &VaultDb, node_id: &str) -> Result<[u8; 32], StorageError> {
-    // Gunakan helper publik lewat list_children / lookup langsung — tambahkan fallback bila perlu.
+    if db.is_staged(node_id)? {
+        return Err(StorageError::StillUploading);
+    }
     db.find_node_blake3_hash(node_id)?
         .ok_or_else(|| StorageError::MissingHash(node_id.to_owned()))
 }

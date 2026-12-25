@@ -101,6 +101,20 @@ CREATE TABLE IF NOT EXISTS pending_telegram_deletes (
     PRIMARY KEY (channel_id, message_id)
 );
 
+-- Hanya lokal: file yang ditulis lewat drive dan belum selesai diunggah.
+-- `closed_at` kosong selama file masih ditulis.
+CREATE TABLE IF NOT EXISTS staged_files (
+    node_id     TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    closed_at   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS staged_segments (
+    node_id     TEXT NOT NULL REFERENCES staged_files(node_id) ON DELETE CASCADE,
+    segment     INTEGER NOT NULL,
+    hash        BLOB NOT NULL,
+    PRIMARY KEY (node_id, segment)
+);
+
 CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id, kind, name) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_nodes_hash ON nodes(blake3_hash) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_extents_blob ON file_extents(blob_id);
@@ -166,6 +180,13 @@ pub struct NodeRecord {
     pub created_at: i64,
     pub modified_at: i64,
     pub deleted_at: Option<i64>,
+}
+
+impl TransferJobRecord {
+    /// Unggahan file yang ditulis lewat drive virtual.
+    pub fn is_staged_upload(&self) -> bool {
+        self.direction == TransferDirection::Upload && self.node_id.is_some()
+    }
 }
 
 /// Representasi baris tabel `pending_telegram_deletes` untuk antrean hapus
@@ -500,23 +521,7 @@ impl VaultDb {
 
     /// Menyimpan metadata blob terenkripsi yang berada di Private Channel.
     pub fn insert_blob(&self, blob: &BlobRecord) -> Result<(), DbError> {
-        let plain_i64 = to_i64(blob.plain_size, "blobs.plain_size")?;
-        let cipher_i64 = to_i64(blob.cipher_size, "blobs.cipher_size")?;
-        self.conn.execute(
-            "INSERT INTO blobs (id, channel_id, message_id, nonce_prefix, plain_size, cipher_size, is_packfile, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                blob.id.as_slice(),
-                blob.channel_id,
-                blob.message_id,
-                blob.nonce_prefix.as_slice(),
-                plain_i64,
-                cipher_i64,
-                i64::from(blob.is_packfile),
-                blob.created_at
-            ],
-        )?;
-        Ok(())
+        insert_blob_row(&self.conn, blob)
     }
 
     /// Mengambil metadata blob berdasarkan `blob_id`.
@@ -539,21 +544,7 @@ impl VaultDb {
         extents: &[FileExtentRecord],
     ) -> Result<(), DbError> {
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO file_extents (node_id, extent_index, blob_id, blob_offset, length)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for ext in extents {
-                stmt.execute(params![
-                    node_id,
-                    i64::from(ext.extent_index),
-                    ext.blob_id.as_slice(),
-                    to_i64(ext.blob_offset, "file_extents.blob_offset")?,
-                    to_i64(ext.length, "file_extents.length")?,
-                ])?;
-            }
-        }
+        insert_extent_rows(&tx, node_id, extents)?;
         tx.commit()?;
         Ok(())
     }
@@ -1816,8 +1807,267 @@ impl VaultDb {
     /// pada salinan snapshot database sebelum diunggah.
     pub fn sanitize_for_snapshot(&self) -> Result<(), DbError> {
         self.conn
-            .execute_batch("DELETE FROM bot_workers; DELETE FROM transfer_jobs; VACUUM;")?;
+            // Isi file yang belum selesai diunggah hanya ada di komputer ini.
+            .execute_batch(
+                "DELETE FROM bot_workers; DELETE FROM transfer_jobs;
+                 DELETE FROM nodes WHERE id IN (SELECT node_id FROM staged_files); VACUUM;",
+            )?;
         Ok(())
+    }
+
+    /// Membuat file kosong yang isinya menyusul lewat penampungan lokal.
+    pub fn create_staged_file(
+        &mut self,
+        parent_id: Option<&str>,
+        name: &str,
+        now: i64,
+    ) -> Result<NodeRecord, DbError> {
+        let id = Uuid::now_v7().to_string();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO nodes (id, parent_id, name, kind, size_bytes, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            params![id, parent_id, name, NodeKind::File.as_str(), now],
+        )?;
+        tx.execute("INSERT INTO staged_files (node_id) VALUES (?1)", [&id])?;
+        tx.commit()?;
+        Ok(NodeRecord {
+            id,
+            parent_id: parent_id.map(str::to_owned),
+            name: name.to_owned(),
+            kind: NodeKind::File,
+            size_bytes: 0,
+            mime_type: None,
+            blake3_hash: None,
+            created_at: now,
+            modified_at: now,
+            deleted_at: None,
+        })
+    }
+
+    /// Menandai file sedang ditulis (lagi) dan menarik job unggahnya yang belum
+    /// jalan. File kosong yang sudah selesai dimasukkan kembali ke penampungan.
+    pub fn reopen_staged_file(&mut self, node_id: &str) -> Result<(), DbError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO staged_files (node_id) VALUES (?1)
+             ON CONFLICT (node_id) DO UPDATE SET closed_at = NULL",
+            [node_id],
+        )?;
+        tx.execute(
+            "UPDATE nodes SET blake3_hash = NULL WHERE id = ?1",
+            [node_id],
+        )?;
+        tx.execute(
+            "DELETE FROM transfer_jobs WHERE node_id = ?1 AND direction = 'upload'",
+            [node_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mencatat ukuran file yang masih ditulis supaya tampil di daftar folder.
+    pub fn set_staged_size(&self, node_id: &str, size: u64) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE nodes SET size_bytes = ?2 WHERE id = ?1",
+            params![node_id, to_i64(size, "nodes.size_bytes")?],
+        )?;
+        Ok(())
+    }
+
+    /// File selesai ditulis dan siap diunggah.
+    pub fn close_staged_file(&mut self, node_id: &str, size: u64, now: i64) -> Result<(), DbError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE staged_files SET closed_at = ?2 WHERE node_id = ?1",
+            params![node_id, now],
+        )?;
+        tx.execute(
+            "UPDATE nodes SET size_bytes = ?2 WHERE id = ?1",
+            params![node_id, to_i64(size, "nodes.size_bytes")?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_staged(&self, node_id: &str) -> Result<bool, DbError> {
+        self.exists("SELECT 1 FROM staged_files WHERE node_id = ?1", node_id)
+    }
+
+    /// Apakah file belum pernah selesai ditulis.
+    pub fn is_being_written(&self, node_id: &str) -> Result<bool, DbError> {
+        self.exists(
+            "SELECT 1 FROM staged_files WHERE node_id = ?1 AND closed_at IS NULL",
+            node_id,
+        )
+    }
+
+    fn exists(&self, sql: &str, id: &str) -> Result<bool, DbError> {
+        Ok(self.conn.prepare_cached(sql)?.exists([id])?)
+    }
+
+    pub fn unfinished_staged_files(&self) -> Result<Vec<String>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT node_id FROM staged_files WHERE closed_at IS NULL")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// File yang sudah tertutup sampai `closed_before` dan belum punya job unggah.
+    pub fn staged_files_to_queue(&self, closed_before: i64) -> Result<Vec<NodeRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.id, n.parent_id, n.name, n.kind, n.size_bytes, n.mime_type, n.blake3_hash, n.created_at, n.modified_at, n.deleted_at
+             FROM staged_files s
+             INNER JOIN nodes n ON n.id = s.node_id
+             WHERE s.closed_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM transfer_jobs j
+                   WHERE j.node_id = s.node_id AND j.direction = 'upload'
+                     AND j.status NOT IN ('completed', 'cancelled'))
+             ORDER BY s.closed_at, n.id",
+        )?;
+        let rows = stmt.query_map([closed_before], row_to_node)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Apakah ada file di penampungan yang tertutup setelah `time`.
+    pub fn has_staged_closed_after(&self, time: i64) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM staged_files WHERE closed_at > ?1")?
+            .exists([time])?)
+    }
+
+    /// Memastikan `job` milik file yang sedang ditulis ada di antrean. Job yang gagal
+    /// diganti bila terakhir berubah sebelum `retry_before`. Mengembalikan `false`
+    /// bila pengguna menjedanya.
+    pub fn ensure_staged_upload(
+        &self,
+        job: &TransferJobRecord,
+        retry_before: i64,
+    ) -> Result<bool, DbError> {
+        let last: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT status, updated_at FROM transfer_jobs
+                 WHERE node_id = ?1 AND direction = 'upload' ORDER BY id DESC LIMIT 1",
+                [&job.node_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((status, updated_at)) = last {
+            match TransferStatus::parse(&status)? {
+                TransferStatus::Paused => return Ok(false),
+                TransferStatus::Failed if updated_at >= retry_before => return Ok(true),
+                TransferStatus::Queued | TransferStatus::Running | TransferStatus::WaitingFlood => {
+                    return Ok(true);
+                }
+                _ => self.conn.execute(
+                    "DELETE FROM transfer_jobs WHERE node_id = ?1 AND direction = 'upload'",
+                    [&job.node_id],
+                )?,
+            };
+        }
+        self.insert_transfer_job(job)?;
+        Ok(true)
+    }
+
+    /// Apakah ada unggahan dari penampungan yang masih berjalan, selain milik
+    /// `except`.
+    pub fn has_active_uploads(&self, except: Option<&str>) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM transfer_jobs
+                 WHERE direction = 'upload' AND node_id IS NOT NULL AND node_id IS NOT ?1
+                   AND status IN ('queued', 'running', 'waiting_flood')",
+            )?
+            .exists([except])?)
+    }
+
+    /// Hash per segmen yang sudah diunggah.
+    pub fn staged_segment_hashes(
+        &self,
+        node_id: &str,
+    ) -> Result<std::collections::HashMap<u32, [u8; 32]>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT segment, hash FROM staged_segments WHERE node_id = ?1")?;
+        let rows = stmt.query_map([node_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Mencatat satu segmen yang sudah berada di Telegram. Bila filenya sudah
+    /// dihapus permanen, pesannya diantrekan untuk dihapus dan hasilnya `false`.
+    pub fn add_staged_segment(
+        &mut self,
+        node_id: &str,
+        blob: &BlobRecord,
+        extent: &FileExtentRecord,
+        hash: &[u8; 32],
+    ) -> Result<bool, DbError> {
+        let tx = self.conn.transaction()?;
+        if tx.execute(
+            "INSERT INTO staged_segments (node_id, segment, hash)
+             SELECT node_id, ?2, ?3 FROM staged_files WHERE node_id = ?1",
+            params![node_id, extent.extent_index, hash],
+        )? == 0
+        {
+            tx.rollback()?;
+            self.enqueue_pending_telegram_deletes(
+                blob.channel_id,
+                &[blob.message_id],
+                "blob",
+                blob.created_at,
+            )?;
+            return Ok(false);
+        }
+        insert_blob_row(&tx, blob)?;
+        insert_extent_rows(&tx, node_id, std::slice::from_ref(extent))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Menyelesaikan file dari penampungan: seluruh isinya kini di Telegram.
+    /// `false` bila filenya sudah dihapus permanen.
+    pub fn finish_staged_file(
+        &mut self,
+        node_id: &str,
+        blake3_hash: &[u8; 32],
+        mime_type: &str,
+        extents: &[FileExtentRecord],
+    ) -> Result<bool, DbError> {
+        let tx = self.conn.transaction()?;
+        let found = finish_staged_row(&tx, node_id, blake3_hash, mime_type)?;
+        if found {
+            insert_extent_rows(&tx, node_id, extents)?;
+        }
+        tx.commit()?;
+        Ok(found)
+    }
+
+    /// Seperti [`Self::finish_staged_file`], tetapi memakai isi `source_id` yang
+    /// sama persis.
+    pub fn finish_staged_as_copy(
+        &mut self,
+        node_id: &str,
+        source_id: &str,
+        blake3_hash: &[u8; 32],
+        mime_type: &str,
+    ) -> Result<bool, DbError> {
+        let tx = self.conn.transaction()?;
+        let found = finish_staged_row(&tx, node_id, blake3_hash, mime_type)?;
+        if found {
+            tx.execute(
+                "INSERT INTO file_extents (node_id, extent_index, blob_id, blob_offset, length)
+                 SELECT ?1, extent_index, blob_id, blob_offset, length
+                 FROM file_extents WHERE node_id = ?2",
+                [node_id, source_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(found)
     }
 
     /// Mengekspor snapshot konsisten database ke `dest_path` memakai `VACUUM INTO`.
@@ -1839,6 +2089,59 @@ impl VaultDb {
             .query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
         Ok(result.eq_ignore_ascii_case("ok"))
     }
+}
+
+fn finish_staged_row(
+    tx: &Transaction<'_>,
+    node_id: &str,
+    blake3_hash: &[u8; 32],
+    mime_type: &str,
+) -> Result<bool, DbError> {
+    tx.execute("DELETE FROM staged_files WHERE node_id = ?1", [node_id])?;
+    let updated = tx.execute(
+        "UPDATE nodes SET blake3_hash = ?2, mime_type = ?3 WHERE id = ?1",
+        params![node_id, blake3_hash, mime_type],
+    )?;
+    Ok(updated > 0)
+}
+
+fn insert_blob_row(conn: &Connection, blob: &BlobRecord) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO blobs (id, channel_id, message_id, nonce_prefix, plain_size, cipher_size, is_packfile, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            blob.id.as_slice(),
+            blob.channel_id,
+            blob.message_id,
+            blob.nonce_prefix.as_slice(),
+            to_i64(blob.plain_size, "blobs.plain_size")?,
+            to_i64(blob.cipher_size, "blobs.cipher_size")?,
+            i64::from(blob.is_packfile),
+            blob.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_extent_rows(
+    conn: &Connection,
+    node_id: &str,
+    extents: &[FileExtentRecord],
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO file_extents (node_id, extent_index, blob_id, blob_offset, length)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for ext in extents {
+        stmt.execute(params![
+            node_id,
+            i64::from(ext.extent_index),
+            ext.blob_id.as_slice(),
+            to_i64(ext.blob_offset, "file_extents.blob_offset")?,
+            to_i64(ext.length, "file_extents.length")?,
+        ])?;
+    }
+    Ok(())
 }
 
 fn execute_purge_tx(

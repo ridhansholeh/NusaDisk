@@ -11,6 +11,7 @@ pub mod db;
 pub mod packfile;
 pub mod recovery;
 pub mod security;
+pub mod staging;
 pub mod storage;
 pub mod telegram;
 pub mod thumbnail;
@@ -45,6 +46,7 @@ use crate::recovery::{
     BACKUP_DEBOUNCE_SECS, INDEX_SNAPSHOT_CAPTION_PREFIX, META_PENDING_PIN_MSG_ID,
     backup_index_snapshot_with_retention, load_last_snapshot_meta, restore_index_snapshot_to_path,
 };
+use crate::staging::{ClaimOutcome, Staging, UPLOAD_DELAY_SECS, UploadClaim, upload_staged_file};
 use crate::storage::{
     DEFAULT_MAX_BLOB_PLAIN_SIZE, StorageError, download_file_decrypted,
     download_file_decrypted_with_progress, upload_file_encrypted,
@@ -93,9 +95,15 @@ pub struct VaultReadHandle {
     rt_handle: tokio::runtime::Handle,
     session: Arc<RwLock<Option<VaultReadSession>>>,
     drive_changed: Arc<tokio::sync::Notify>,
+    staging: Arc<Staging>,
 }
 
 impl VaultReadHandle {
+    /// Penampungan file yang ditulis lewat drive virtual.
+    pub fn staging(&self) -> &Arc<Staging> {
+        &self.staging
+    }
+
     /// Memberi tahu engine bahwa drive virtual mengubah isi database. Panggilan
     /// beruntun digabung, jadi menghapus ribuan file tidak membanjiri engine.
     pub fn notify_drive_changed(&self) {
@@ -832,6 +840,7 @@ impl EngineHandle {
                     rt_handle: runtime.handle().clone(),
                     session: Arc::new(RwLock::new(None)),
                     drive_changed: Arc::default(),
+                    staging: Arc::new(Staging::new(thread_data_dir.join("staging"))),
                 };
                 let _ = ready_tx.send(Ok(read_handle.clone()));
                 runtime.block_on(run_engine_loop(
@@ -994,6 +1003,7 @@ impl EngineContext {
             }));
         } else {
             self.read_handle.set_session(None);
+            self.read_handle.staging.lock();
         }
     }
 
@@ -1569,6 +1579,59 @@ impl EngineContext {
         });
     }
 
+    /// Mengantrekan file baru dari drive virtual yang sudah selesai ditulis.
+    async fn queue_drive_uploads(
+        &mut self,
+        internal_tx: &Sender<InternalEvent>,
+        event_tx: &Sender<EngineEvent>,
+    ) {
+        let Some(db) = self.db.as_mut() else {
+            return;
+        };
+        let now = unix_now();
+        let ready = now - UPLOAD_DELAY_SECS;
+        let queued = self.read_handle.staging.queue_uploads(db, ready, now);
+        if let Err(err) = &queued {
+            warn!(?err, "failed to queue drive uploads");
+        }
+        if db.has_staged_closed_after(ready).unwrap_or(false) {
+            let handle = self.read_handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(UPLOAD_DELAY_SECS as u64)).await;
+                handle.notify_drive_changed();
+            });
+        }
+        let active = db.has_active_uploads(None).unwrap_or(false);
+        if queued.is_ok_and(|count| count > 0) {
+            self.emit_transfer_queue(event_tx).await;
+        }
+        if active {
+            self.start_transfer_worker_if_idle(internal_tx, event_tx)
+                .await;
+        }
+    }
+
+    fn pause_transfer(&self, job_id: &str) {
+        self.transfer_control.pause(job_id);
+        if let Some(db) = self.db.as_ref()
+            && let Ok(Some(job)) = db.get_transfer_job(job_id)
+            && matches!(
+                job.status,
+                TransferStatus::Queued | TransferStatus::Running | TransferStatus::WaitingFlood
+            )
+        {
+            let _ = db.update_transfer_job(
+                job_id,
+                TransferStatus::Paused,
+                job.bytes_done,
+                job.bytes_total,
+                job.resume_state.as_deref(),
+                None,
+                unix_now(),
+            );
+        }
+    }
+
     async fn start_transfer_worker_if_idle(
         &mut self,
         internal_tx: &Sender<InternalEvent>,
@@ -1594,6 +1657,7 @@ impl EngineContext {
         let control = self.transfer_control.clone();
         let wake = Arc::clone(&self.transfer_wake);
         let worker_pool = Arc::clone(&self.worker_pool);
+        let staging = Arc::clone(&self.read_handle.staging);
         let worker_event_tx = event_tx.clone();
         let worker_internal_tx = internal_tx.clone();
 
@@ -1610,6 +1674,7 @@ impl EngineContext {
                     channel,
                     transport,
                     worker_pool,
+                    staging,
                     control,
                     wake,
                     worker_event_tx,
@@ -1851,8 +1916,17 @@ async fn run_engine_loop(
             }
         }
     });
-    if let Some(ref d) = db {
-        let _ = d.reset_interrupted_jobs_to_queued(unix_now());
+    let mut db = db;
+    if let Some(d) = db.as_mut() {
+        let now = unix_now();
+        let _ = d.reset_interrupted_jobs_to_queued(now);
+        let recovered = read_handle
+            .staging
+            .recover(d, now)
+            .and_then(|()| read_handle.staging.queue_uploads(d, now, now));
+        if let Err(err) = recovered {
+            warn!(?err, "failed to restore pending drive uploads");
+        }
     }
     let (last_snap_at, last_snap_msg) = db
         .as_ref()
@@ -1992,6 +2066,7 @@ async fn run_engine_loop(
                             ctx.last_filter.0 = parent.clone();
                             ctx.emit_explorer_snapshot(parent, category, search, &event_tx)
                                 .await;
+                            ctx.queue_drive_uploads(&internal_tx, &event_tx).await;
                             ctx.schedule_debounced_backup(&internal_tx);
                         }
                         InternalEvent::TransferWorkerFinished { uploaded_any } => {
@@ -3005,26 +3080,7 @@ async fn run_engine_loop(
                     .await;
             }
             EngineCommand::PauseTransfer { job_id } => {
-                ctx.transfer_control.pause(&job_id);
-                if let Some(db) = ctx.db.as_ref()
-                    && let Ok(Some(job)) = db.get_transfer_job(&job_id)
-                    && matches!(
-                        job.status,
-                        TransferStatus::Queued
-                            | TransferStatus::Running
-                            | TransferStatus::WaitingFlood
-                    )
-                {
-                    let _ = db.update_transfer_job(
-                        &job_id,
-                        TransferStatus::Paused,
-                        job.bytes_done,
-                        job.bytes_total,
-                        job.resume_state.as_deref(),
-                        None,
-                        unix_now(),
-                    );
-                }
+                ctx.pause_transfer(&job_id);
                 ctx.emit_transfer_queue(&event_tx).await;
             }
             EngineCommand::ResumeTransfer { job_id } => {
@@ -3048,6 +3104,18 @@ async fn run_engine_loop(
                     .await;
             }
             EngineCommand::CancelTransfer { job_id } => {
+                let only_copy_is_local = ctx
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.get_transfer_job(&job_id).ok()?)
+                    .is_some_and(|job| job.is_staged_upload());
+                if only_copy_is_local {
+                    // Membatalkannya akan menghilangkan isi file, jadi hanya
+                    // dijeda; file dibuang dengan menghapusnya.
+                    ctx.pause_transfer(&job_id);
+                    ctx.emit_transfer_queue(&event_tx).await;
+                    continue;
+                }
                 ctx.transfer_control.cancel(&job_id);
                 if let Some(db) = ctx.db.as_ref()
                     && let Ok(Some(job)) = db.get_transfer_job(&job_id)
@@ -3977,8 +4045,9 @@ async fn run_transfer_worker(
     db_path: PathBuf,
     root_key: RootKey,
     channel: TelegramChannelInfo,
-    transport: Arc<GrammersTransport>,
+    transport: Arc<dyn BlobTransport>,
     worker_pool: Arc<BotWorkerPool>,
+    staging: Arc<Staging>,
     control: TransferControl,
     wake: Arc<tokio::sync::Notify>,
     event_tx: Sender<EngineEvent>,
@@ -4004,6 +4073,9 @@ async fn run_transfer_worker(
             }
         }
 
+        // Dilepas lagi di akhir putaran bila tidak kebagian slot.
+        let mut claims = HashMap::<String, UploadClaim>::new();
+        let mut busy = false;
         let queued = {
             let Ok(db) = open_transfer_db(&db_path) else {
                 break;
@@ -4041,6 +4113,53 @@ async fn run_transfer_worker(
                     );
                     continue;
                 }
+                if job.is_staged_upload()
+                    && let Some(node_id) = &job.node_id
+                {
+                    match staging.claim(&db, &root_key, node_id) {
+                        Ok(ClaimOutcome::Ready(claim)) => {
+                            claims.insert(job.id.clone(), claim);
+                        }
+                        Ok(ClaimOutcome::Gone) => {
+                            let uploaded = matches!(
+                                db.get_node(node_id),
+                                Ok(Some(node)) if node.blake3_hash.is_some()
+                            );
+                            let (status, done) = if uploaded {
+                                (TransferStatus::Completed, job.bytes_total)
+                            } else {
+                                (TransferStatus::Cancelled, job.bytes_done)
+                            };
+                            let _ = db.update_transfer_job(
+                                &job.id,
+                                status,
+                                done,
+                                job.bytes_total,
+                                None,
+                                None,
+                                unix_now(),
+                            );
+                            continue;
+                        }
+                        Ok(ClaimOutcome::Busy) => {
+                            busy = true;
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(job_id = %job.id, ?err, "staged file cannot be opened");
+                            let _ = db.update_transfer_job(
+                                &job.id,
+                                TransferStatus::Failed,
+                                job.bytes_done,
+                                job.bytes_total,
+                                None,
+                                Some(&err.to_string()),
+                                unix_now(),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 pending.push(job);
             }
             pending
@@ -4066,6 +4185,7 @@ async fn run_transfer_worker(
         {
             scheduled_any = true;
             let batch = std::mem::take(&mut small_uploads);
+            let batch_claims: Vec<_> = batch.iter().map(|job| claims.remove(&job.id)).collect();
             let batch_ids: Vec<String> = batch.iter().map(|j| j.id.clone()).collect();
             for id in &batch_ids {
                 active_ids.insert(id.clone());
@@ -4094,12 +4214,13 @@ async fn run_transfer_worker(
             let ev_tx = event_tx.clone();
             let int_tx = internal_tx.clone();
             let metrics_c = Arc::clone(&live_metrics);
+            let staging_c = Arc::clone(&staging);
 
             tasks.spawn(async move {
                 let _permit = permit;
                 let mut inputs = Vec::with_capacity(batch.len());
                 let mut batch_sizes: Vec<(String, u64)> = Vec::with_capacity(batch.len());
-                for job in &batch {
+                for (job, claim) in batch.iter().zip(&batch_claims) {
                     let path = PathBuf::from(&job.local_path);
                     let file_name = path
                         .file_name()
@@ -4112,6 +4233,7 @@ async fn run_transfer_worker(
                         .to_owned();
                     inputs.push(PackfileInput {
                         local_path: path,
+                        staged: claim.as_ref().map(|claim| Arc::clone(claim.file())),
                         parent_id: job.target_parent.clone(),
                         file_name,
                         mime_type: Some(mime),
@@ -4201,6 +4323,7 @@ async fn run_transfer_worker(
 
                 let res = upload_packfile_batch_streaming(
                     &db_path_c,
+                    &staging_c,
                     tp_c.as_ref(),
                     &rk_c,
                     &ch_c,
@@ -4346,6 +4469,7 @@ async fn run_transfer_worker(
                         let _ = emit(&ev_tx, EngineEvent::TransferQueueUpdated { jobs }).await;
                     }
                 }
+                drop(batch_claims);
                 (batch_ids, uploaded)
             });
         }
@@ -4382,6 +4506,8 @@ async fn run_transfer_worker(
             let ev_tx = event_tx.clone();
             let int_tx = internal_tx.clone();
             let metrics_c = Arc::clone(&live_metrics);
+            let staging_c = Arc::clone(&staging);
+            let claim = claims.remove(&job.id);
 
             tasks.spawn(async move {
                 let _permit = permit;
@@ -4467,6 +4593,40 @@ async fn run_transfer_worker(
 
                 let mut job_uploaded = false;
                 let res: Result<(), StorageError> = match job.direction {
+                    TransferDirection::Upload if let Some(claim) = &claim => {
+                        match upload_staged_file(
+                            &db_path_c,
+                            &staging_c,
+                            tp_up.as_ref(),
+                            &rk_c,
+                            &ch_c,
+                            claim,
+                            unix_now(),
+                            on_progress,
+                            should_abort,
+                        )
+                        .await
+                        {
+                            Ok(done) => {
+                                job_uploaded = true;
+                                let blake3_hex =
+                                    blake3::Hash::from_bytes(done.hash).to_hex().to_string();
+                                let _ = emit(
+                                    &ev_tx,
+                                    EngineEvent::TransferFinished {
+                                        direction: TransferDirection::Upload,
+                                        name: job.local_path.clone(),
+                                        blake3_hex,
+                                        deduplicated: done.deduplicated,
+                                    },
+                                )
+                                .await;
+                                let _ = int_tx.try_send(InternalEvent::TransferJobUploaded);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     TransferDirection::Upload => {
                         let path = PathBuf::from(&job.local_path);
                         match upload_file_encrypted_with_progress(
@@ -4681,11 +4841,17 @@ async fn run_transfer_worker(
                             .await;
                     }
                 }
+                drop(claim);
                 (vec![job.id], job_uploaded)
             });
         }
 
+        drop(claims);
         if tasks.is_empty() && !scheduled_any {
+            if busy {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             break;
         }
         tokio::select! {

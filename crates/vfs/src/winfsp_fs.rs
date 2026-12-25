@@ -2,22 +2,25 @@
 //!
 //! Seluruh operasi metadata (membuka, menampilkan, membuat folder, mengganti
 //! nama, memindahkan, menghapus ke Sampah) dilayani 100% dari SQLite lokal (nol
-//! network call). Isi file belum bisa ditulis lewat drive.
+//! network call). File baru ditulis ke [`Staging`] yang terenkripsi lalu diunggah
+//! engine di latar belakang; isi file yang sudah diunggah belum bisa diubah.
 //! Pembacaan konten menggunakan [`CachedBlockReader`] + [`BotWorkerPool`].
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use nusadisk_core::VaultReadHandle;
 use nusadisk_core::db::{DbError, FileExtentRecord, NodeKind, NodeRecord, VaultDb};
+use nusadisk_core::staging::{SEGMENT_SIZE, StagedFile, StagedRead, is_temp_name, new_staged_job};
 use nusadisk_core::telegram::BlobTransport;
 use tracing::{info, warn};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-    FILE_WRITE_DATA,
+    FILE_WRITE_DATA, GetDiskFreeSpaceExW,
 };
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -40,6 +43,9 @@ const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
 const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
+const STATUS_SHARING_VIOLATION: i32 = 0xC000_0043_u32 as i32;
+const STATUS_DISK_FULL: i32 = 0xC000_007F_u32 as i32;
+const STATUS_DEVICE_NOT_READY: i32 = 0xC000_00A3_u32 as i32;
 const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101_u32 as i32;
 const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
@@ -54,6 +60,19 @@ const PIB: u64 = 1 << 50;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// Penghapusan yang berjarak kurang dari ini dianggap satu perintah hapus.
 const DELETE_BATCH_GAP: Duration = Duration::from_secs(10);
+
+/// Sisa disk lokal yang tidak pernah dipakai penampungan.
+const MIN_LOCAL_FREE: u64 = 1 << 30;
+/// Penulisan ditahan paling lama sekian selama tidak ada ruang yang terbebas.
+/// Explorer terbukti tetap menunggu lebih dari 10 menit.
+/// Tes menulis dari proses yang sama; bila gagal di tengah penahanan, prosesnya
+/// baru bisa berakhir setelah batas ini.
+const MAX_WRITE_HOLD: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 600 });
+/// Batas yang sama saat Telegram terputus.
+const MAX_OFFLINE_HOLD: Duration = Duration::from_secs(30);
+
+/// Jeda sebelum unggahan yang gagal dicoba lagi selama penulisan ditahan.
+const UPLOAD_RETRY_SECS: i64 = 15;
 
 static WINFSP_INIT: OnceLock<Result<FspInit, String>> = OnceLock::new();
 
@@ -149,6 +168,29 @@ fn display_capacity(used: u64) -> u64 {
     used.saturating_mul(2).max(PIB)
 }
 
+/// Sisa ruang disk tempat `path` berada.
+fn local_free_bytes(path: &Path) -> Option<u64> {
+    let mut free = 0u64;
+    let wide = to_wide_null(&path.to_string_lossy());
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+fn staging_error(err: std::io::Error) -> FspError {
+    match err.kind() {
+        std::io::ErrorKind::StorageFull => FspError::NTSTATUS(STATUS_DISK_FULL),
+        std::io::ErrorKind::ResourceBusy => FspError::NTSTATUS(STATUS_SHARING_VIOLATION),
+        _ => io_error(err),
+    }
+}
+
 fn nt<T>(status: i32) -> FspResult<T> {
     Err(FspError::NTSTATUS(status))
 }
@@ -205,6 +247,12 @@ pub struct NusaFileContext {
     extents: Vec<FileExtentRecord>,
     dir_buffer: DirBuffer,
     seq_detector: Mutex<SequentialDetector>,
+    /// Isi file yang belum selesai diunggah.
+    staged: Option<Arc<StagedFile>>,
+    /// Handle ini terdaftar sebagai penulis `staged`.
+    writer: bool,
+    /// File dibuat lewat handle ini.
+    created: bool,
 }
 
 pub struct NusaDiskFs {
@@ -215,6 +263,20 @@ pub struct NusaDiskFs {
     created_at: i64,
     read_only: bool,
     recently_deleted: Mutex<DeleteBatch>,
+    /// Drive sedang dilepas; penulisan yang ditahan harus segera menyerah.
+    stopping: Arc<AtomicBool>,
+    /// Batas penampungan khusus tes; normalnya hanya dibatasi sisa disk.
+    staging_limit: u64,
+}
+
+impl Drop for NusaDiskFs {
+    fn drop(&mut self) {
+        if let Ok(mut db) = self.db.lock() {
+            self.read_handle
+                .staging()
+                .discard_open_files(&mut db, unix_now());
+        }
+    }
 }
 
 /// Item yang dihapus beruntun lewat drive, untuk menyatukan folder dengan isinya
@@ -259,7 +321,195 @@ impl NusaDiskFs {
             extents,
             dir_buffer: DirBuffer::new(),
             seq_detector: Mutex::new(SequentialDetector::default()),
+            staged: None,
+            writer: false,
+            created: false,
         }
+    }
+
+    fn staged(&self, db: &VaultDb, node_id: &str) -> FspResult<Option<Arc<StagedFile>>> {
+        let Some(session) = self.read_handle.session() else {
+            return Ok(None);
+        };
+        self.read_handle
+            .staging()
+            .get(db, &session.root_key, node_id)
+            .map_err(io_error)
+    }
+
+    /// Mendaftarkan handle penulis untuk file yang sudah ada.
+    fn begin_write(
+        &self,
+        db: &mut VaultDb,
+        node: &NodeRecord,
+        has_extents: bool,
+    ) -> FspResult<Arc<StagedFile>> {
+        self.ensure_writable()?;
+        let mut staged = self.staged(db, &node.id)?;
+        if staged.is_none() && node.size_bytes == 0 && !has_extents {
+            // File kosong seperti dari menu New; tidak ada isi lama yang hilang.
+            db.reopen_staged_file(&node.id).map_err(io_error)?;
+            staged = self.staged(db, &node.id)?;
+        }
+        // Ditolak sejak dibuka, supaya aplikasi membuka file sebagai hanya-baca
+        // dan tidak baru gagal saat menyimpan.
+        let Some(file) = staged else {
+            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        };
+        if !file.begin_write() {
+            return nt(STATUS_SHARING_VIOLATION);
+        }
+        if let Err(err) = db.reopen_staged_file(&node.id) {
+            let _ = file.end_write();
+            return Err(io_error(err));
+        }
+        Ok(file)
+    }
+
+    /// Menahan penulisan sampai penampungan muat, sambil mendorong bagian yang
+    /// sudah lengkap ke Telegram.
+    fn make_room(&self, file: &Arc<StagedFile>, incoming: u64) -> FspResult<()> {
+        let staging = self.read_handle.staging();
+        let has_room = || {
+            let staged = staging.used_bytes() + incoming;
+            // Penampungan tidak pernah memakai lebih dari separuh ruang yang ada.
+            staged <= self.staging_limit
+                && local_free_bytes(self.read_handle.data_dir()).is_none_or(|free| {
+                    free >= MIN_LOCAL_FREE.saturating_add(incoming) && staged <= free
+                })
+        };
+        let (mut lowest, mut since) = (u64::MAX, Instant::now());
+        for poll in 0u32.. {
+            if has_room() {
+                break;
+            }
+            let used = staging.used_bytes();
+            if used < lowest {
+                (lowest, since) = (used, Instant::now());
+            }
+            let online = self
+                .read_handle
+                .session()
+                .is_some_and(|session| session.transport.can_upload());
+            let limit = if online {
+                MAX_WRITE_HOLD
+            } else {
+                MAX_OFFLINE_HOLD
+            };
+            if self.stopping.load(Ordering::Acquire)
+                || since.elapsed() > limit
+                // Ruang dicek 5x per detik, tetapi antrean cukup sekali.
+                || (poll % 5 == 0 && !self.release_space(file)?)
+            {
+                warn!(used, online, "drive write refused: local disk is full");
+                return nt(STATUS_DISK_FULL);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    /// Mengantrekan semua yang bisa diunggah sekarang. `false` bila tidak ada lagi
+    /// yang bisa mengosongkan penampungan.
+    fn release_space(&self, file: &Arc<StagedFile>) -> FspResult<bool> {
+        let (id, now) = (file.node_id(), unix_now());
+        file.start_rolling();
+        let mut db = self.db()?;
+        self.read_handle
+            .staging()
+            .queue_uploads(&mut db, now, now)
+            .map_err(io_error)?;
+        let mut active = db.has_active_uploads(Some(id)).map_err(io_error)?;
+        if file.can_free_space() {
+            let name = db.get_node(id).map_err(io_error)?.map(|node| node.name);
+            let job = new_staged_job(id, &name.unwrap_or_default(), file.size(), now);
+            active |= db
+                .ensure_staged_upload(&job, now - UPLOAD_RETRY_SECS)
+                .map_err(io_error)?;
+        }
+        drop(db);
+        self.read_handle.notify_drive_changed();
+        Ok(active)
+    }
+
+    fn read_extents(
+        &self,
+        context: &NusaFileContext,
+        extents: &[FileExtentRecord],
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> FspResult<usize> {
+        let session = self
+            .read_handle
+            .session()
+            .ok_or(FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
+        let channel = session
+            .channel
+            .ok_or(FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
+        let rt_handle = self.read_handle.rt_handle().clone();
+        let transport: Arc<dyn BlobTransport> = session.transport;
+        let bytes = rt_handle.block_on(self.cache.read_range(
+            extents,
+            |blob_id| {
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| "database mutex poisoned".to_owned())?;
+                db.get_blob(blob_id).map_err(|err| err.to_string())
+            },
+            transport,
+            &session.root_key,
+            &channel,
+            offset,
+            buffer.len(),
+            Some(&context.seq_detector),
+            Some(&rt_handle),
+        ));
+        match bytes {
+            Ok(data) => {
+                let count = data.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&data[..count]);
+                Ok(count)
+            }
+            Err(err) => {
+                warn!(offset, len = buffer.len(), ?err, "VFS block read failed");
+                Err(FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))
+            }
+        }
+    }
+
+    /// Membaca bagian file dari penampungan yang isinya sudah di Telegram.
+    fn read_departed(
+        &self,
+        context: &NusaFileContext,
+        node_id: &str,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> FspResult<usize> {
+        let (partial, extents) = {
+            let db = self.db()?;
+            let partial = db.is_staged(node_id).map_err(io_error)?;
+            (partial, db.get_file_extents(node_id).map_err(io_error)?)
+        };
+        if !partial {
+            return self.read_extents(context, &extents, buffer, offset);
+        }
+        // Selama belum selesai, setiap extent adalah satu segmen utuh.
+        let segment = offset / SEGMENT_SIZE;
+        let Some(extent) = extents
+            .iter()
+            .find(|extent| u64::from(extent.extent_index) == segment)
+        else {
+            return Err(io_error("uploaded part of the file is missing"));
+        };
+        let start = offset % SEGMENT_SIZE;
+        let len = buffer.len().min((extent.length - start) as usize);
+        self.read_extents(
+            context,
+            std::slice::from_ref(extent),
+            &mut buffer[..len],
+            start,
+        )
     }
 
     fn fill_info(&self, context: &NusaFileContext, info: &mut FileInfo) {
@@ -276,7 +526,10 @@ impl NusaDiskFs {
             info,
             context.is_dir,
             self.read_only,
-            context.size_bytes,
+            context
+                .staged
+                .as_ref()
+                .map_or(context.size_bytes, |file| file.size()),
             created_at,
             modified_at,
             context.index_number,
@@ -298,6 +551,23 @@ impl NusaDiskFs {
             }
             _ => nt(STATUS_OBJECT_PATH_NOT_FOUND),
         }
+    }
+
+    /// Salinan yang batal dan file sementara langsung dibuang; selain itu ke Sampah.
+    fn delete(&self, context: &NusaFileContext, node_id: &str) -> FspResult<()> {
+        if context.staged.is_some() {
+            let mut db = self.db()?;
+            let node = db.get_node(node_id).map_err(io_error)?;
+            let unfinished = context.created && db.is_being_written(node_id).map_err(io_error)?;
+            if unfinished || node.is_some_and(|node| is_temp_name(&node.name)) {
+                return self
+                    .read_handle
+                    .staging()
+                    .discard(&mut db, node_id, unix_now())
+                    .map_err(io_error);
+            }
+        }
+        self.move_to_trash(context, node_id)
     }
 
     fn move_to_trash(&self, context: &NusaFileContext, node_id: &str) -> FspResult<()> {
@@ -362,7 +632,7 @@ impl FileSystemContext for NusaDiskFs {
         granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
-        let db = self.db()?;
+        let mut db = self.db()?;
         let context =
             match resolve_virtual_path(&db, &file_name.to_string_lossy()).map_err(io_error)? {
                 Some(ResolvedNode::Root) => self.context(None, Vec::new()),
@@ -370,13 +640,18 @@ impl FileSystemContext for NusaDiskFs {
                     self.context(Some(entry.node), Vec::new())
                 }
                 Some(ResolvedNode::Entry(entry)) => {
-                    // Ditolak sejak dibuka, supaya aplikasi membuka file sebagai
-                    // hanya-baca dan tidak baru gagal saat menyimpan.
-                    if granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0 {
-                        return nt(STATUS_MEDIA_WRITE_PROTECTED);
-                    }
                     let extents = db.get_file_extents(&entry.node.id).map_err(io_error)?;
-                    self.context(Some(entry.node), extents)
+                    let writer = granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+                    let staged = if writer {
+                        Some(self.begin_write(&mut db, &entry.node, !extents.is_empty())?)
+                    } else {
+                        self.staged(&db, &entry.node.id)?
+                    };
+                    NusaFileContext {
+                        staged,
+                        writer,
+                        ..self.context(Some(entry.node), extents)
+                    }
                 }
                 None => return nt(STATUS_OBJECT_NAME_NOT_FOUND),
             };
@@ -385,17 +660,41 @@ impl FileSystemContext for NusaDiskFs {
         Ok(context)
     }
 
-    fn close(&self, _context: Self::FileContext) {}
-
-    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        if !FspCleanupFlags::FspCleanupDelete.is_flagged(flags) || self.read_only {
-            return;
-        }
-        let Some(node_id) = context.node_id.as_deref() else {
+    fn close(&self, context: Self::FileContext) {
+        let (Some(file), true) = (&context.staged, context.writer) else {
             return;
         };
+        let closed = match file.end_write() {
+            Ok(false) => return,
+            Ok(true) => self.db().and_then(|mut db| {
+                db.close_staged_file(file.node_id(), file.size(), unix_now())
+                    .map_err(io_error)
+            }),
+            Err(err) => Err(staging_error(err)),
+        };
+        match closed {
+            Ok(()) => self.read_handle.notify_drive_changed(),
+            // Windows tidak menerima galat di tahap ini.
+            Err(err) => warn!(?err, "a new file could not be finished"),
+        }
+    }
+
+    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        let (Some(node_id), false) = (context.node_id.as_deref(), self.read_only) else {
+            return;
+        };
+        if !FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+            // Tidak diminta bila aplikasi sudah mengatur waktunya sendiri.
+            if context.writer && FspCleanupFlags::FspCleanupSetLastWriteTime.is_flagged(flags) {
+                let _ = self.db().and_then(|db| {
+                    db.set_node_times(node_id, None, Some(unix_now()))
+                        .map_err(io_error)
+                });
+            }
+            return;
+        }
         // Windows tidak menerima galat di tahap ini; penyebabnya sudah tercatat.
-        if self.move_to_trash(context, node_id).is_ok() {
+        if self.delete(context, node_id).is_ok() {
             self.read_handle.notify_drive_changed();
         }
     }
@@ -406,6 +705,9 @@ impl FileSystemContext for NusaDiskFs {
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
         if let Some(context) = context {
+            if let Some(file) = &context.staged {
+                file.flush().map_err(staging_error)?;
+            }
             self.fill_info(context, file_info);
         }
         Ok(())
@@ -483,53 +785,33 @@ impl FileSystemContext for NusaDiskFs {
         if context.is_dir {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY));
         }
-        if offset >= context.size_bytes || buffer.is_empty() {
+        let size = context
+            .staged
+            .as_ref()
+            .map_or(context.size_bytes, |file| file.size());
+        if offset >= size || buffer.is_empty() {
             return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
         }
-        let session = self
-            .read_handle
-            .session()
-            .ok_or(FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
-        let channel = session
-            .channel
-            .ok_or(FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
-
-        let remaining = context.size_bytes.saturating_sub(offset) as usize;
-        let to_read = buffer.len().min(remaining);
-        let rt_handle = self.read_handle.rt_handle().clone();
-        let transport: Arc<dyn BlobTransport> = session.transport;
-        let root_key = session.root_key;
-        let cache = Arc::clone(&self.cache);
-
-        let bytes = rt_handle.block_on(cache.read_range(
-            &context.extents,
-            |blob_id| {
-                let db = self
-                    .db
-                    .lock()
-                    .map_err(|_| "database mutex poisoned".to_owned())?;
-                db.get_blob(blob_id).map_err(|err| err.to_string())
-            },
-            transport,
-            &root_key,
-            &channel,
-            offset,
-            to_read,
-            Some(&context.seq_detector),
-            Some(&rt_handle),
-        ));
-
-        match bytes {
-            Ok(data) => {
-                let count = data.len().min(buffer.len());
-                buffer[..count].copy_from_slice(&data[..count]);
-                Ok(count as u32)
+        let left = usize::try_from(size - offset).unwrap_or(usize::MAX);
+        let want = buffer.len().min(left);
+        let buffer = &mut buffer[..want];
+        let Some(file) = &context.staged else {
+            let count = self.read_extents(context, &context.extents, buffer, offset)?;
+            return Ok(count as u32);
+        };
+        let mut done = 0;
+        while done < want {
+            let (rest, at) = (&mut buffer[done..], offset + done as u64);
+            let count = match file.read_at(rest, at).map_err(staging_error)? {
+                StagedRead::Local(count) => count,
+                StagedRead::Uploaded => self.read_departed(context, file.node_id(), rest, at)?,
+            };
+            if count == 0 {
+                break;
             }
-            Err(err) => {
-                warn!(offset, to_read, ?err, "VFS block read failed");
-                Err(FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))
-            }
+            done += count;
         }
+        Ok(done as u32)
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> FspResult<()> {
@@ -559,7 +841,7 @@ impl FileSystemContext for NusaDiskFs {
     ) -> FspResult<Self::FileContext> {
         self.ensure_writable()?;
         let path = file_name.to_string_lossy();
-        let db = self.db()?;
+        let mut db = self.db()?;
         let (parent_id, name) = self.target_of(&db, &path)?;
         if resolve_virtual_path(&db, &path)
             .map_err(io_error)?
@@ -567,33 +849,62 @@ impl FileSystemContext for NusaDiskFs {
         {
             return nt(STATUS_OBJECT_NAME_COLLISION);
         }
-        if create_options & FILE_DIRECTORY_FILE == 0 {
-            // File baru menyusul bersama penampungan tulis.
-            return nt(STATUS_MEDIA_WRITE_PROTECTED);
-        }
         if is_os_junk(name) {
             return nt(STATUS_ACCESS_DENIED);
         }
-        let node = db
-            .create_folder(parent_id.as_deref(), name, unix_now())
-            .map_err(io_error)?;
+        let context = if create_options & FILE_DIRECTORY_FILE != 0 {
+            let node = db
+                .create_folder(parent_id.as_deref(), name, unix_now())
+                .map_err(io_error)?;
+            self.context(Some(node), Vec::new())
+        } else {
+            if self.read_handle.session().is_none() {
+                return nt(STATUS_DEVICE_NOT_READY);
+            }
+            let node = db
+                .create_staged_file(parent_id.as_deref(), name, unix_now())
+                .map_err(io_error)?;
+            NusaFileContext {
+                staged: Some(self.begin_write(&mut db, &node, false)?),
+                writer: true,
+                created: true,
+                ..self.context(Some(node), Vec::new())
+            }
+        };
         drop(db);
         self.read_handle.notify_drive_changed();
-        let context = self.context(Some(node), Vec::new());
         self.fill_info(&context, file_info.as_mut());
         Ok(context)
     }
 
     fn write(
         &self,
-        _context: &Self::FileContext,
-        _buffer: &[u8],
-        _offset: u64,
-        _write_to_eof: bool,
-        _constrained_io: bool,
-        _file_info: &mut FileInfo,
+        context: &Self::FileContext,
+        mut buffer: &[u8],
+        mut offset: u64,
+        write_to_eof: bool,
+        constrained_io: bool,
+        file_info: &mut FileInfo,
     ) -> FspResult<u32> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.ensure_writable()?;
+        let (Some(file), true) = (&context.staged, context.writer) else {
+            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        };
+        let size = file.size();
+        if write_to_eof {
+            offset = size;
+        }
+        if constrained_io {
+            // Tulisan dari cache Windows tidak boleh memperbesar file.
+            let left = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
+            buffer = &buffer[..buffer.len().min(left)];
+        }
+        if !buffer.is_empty() {
+            self.make_room(file, buffer.len() as u64)?;
+            file.write_at(buffer, offset).map_err(staging_error)?;
+        }
+        self.fill_info(context, file_info);
+        Ok(buffer.len() as u32)
     }
 
     fn set_basic_info(
@@ -624,12 +935,25 @@ impl FileSystemContext for NusaDiskFs {
 
     fn set_file_size(
         &self,
-        _context: &Self::FileContext,
-        _new_size: u64,
-        _set_allocation_size: bool,
-        _file_info: &mut FileInfo,
+        context: &Self::FileContext,
+        new_size: u64,
+        set_allocation_size: bool,
+        file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.ensure_writable()?;
+        let (Some(file), true) = (&context.staged, context.writer) else {
+            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        };
+        let size = file.size();
+        // Memesan ruang tidak mengubah ukuran, kecuali bila lebih kecil dari isinya.
+        if new_size < size || (new_size > size && !set_allocation_size) {
+            file.set_len(new_size).map_err(staging_error)?;
+            self.db()?
+                .set_staged_size(file.node_id(), new_size)
+                .map_err(io_error)?;
+        }
+        self.fill_info(context, file_info);
+        Ok(())
     }
 
     fn rename(
@@ -707,19 +1031,20 @@ impl FileSystemContext for NusaDiskFs {
 
     fn overwrite(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         _file_attributes: u32,
         _replace_file_attributes: bool,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
-        _file_info: &mut FileInfo,
+        file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED))
+        self.set_file_size(context, 0, false, file_info)
     }
 }
 
 pub struct MountedHost {
     host: FileSystemHost<NusaDiskFs>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl MountedHost {
@@ -727,6 +1052,15 @@ impl MountedHost {
         config: &MountConfig,
         read_handle: VaultReadHandle,
         cache: Arc<CachedBlockReader>,
+    ) -> Result<Self, VfsError> {
+        Self::mount_limited(config, read_handle, cache, u64::MAX)
+    }
+
+    fn mount_limited(
+        config: &MountConfig,
+        read_handle: VaultReadHandle,
+        cache: Arc<CachedBlockReader>,
+        staging_limit: u64,
     ) -> Result<Self, VfsError> {
         let _init = ensure_winfsp_initialized()?;
         let db =
@@ -742,7 +1076,10 @@ impl MountedHost {
             created_at,
             read_only: config.is_readonly(),
             recently_deleted: Mutex::default(),
+            stopping: Arc::default(),
+            staging_limit,
         };
+        let stopping = Arc::clone(&fs.stopping);
 
         let mut volume_params = VolumeParams::new();
         volume_params
@@ -755,6 +1092,9 @@ impl MountedHost {
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .read_only_volume(config.is_readonly())
+            // Tanpa ini Windows menunda `close` selama isinya masih di cache, dan
+            // file baru tidak kunjung diunggah.
+            .flush_and_purge_on_cleanup(true)
             .filesystem_name("NusaDisk");
 
         let mut host: FileSystemHost<NusaDiskFs> = FileSystemHost::new(volume_params, fs)
@@ -775,10 +1115,11 @@ impl MountedHost {
             read_only = config.is_readonly(),
             "NusaDisk WinFsp drive mounted"
         );
-        Ok(Self { host })
+        Ok(Self { host, stopping })
     }
 
     pub fn unmount(mut self) {
+        self.stopping.store(true, Ordering::Release);
         self.host.unmount();
         self.host.stop();
         info!("NusaDisk WinFsp drive unmounted");
@@ -788,18 +1129,24 @@ impl MountedHost {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, FileTimes, OpenOptions};
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Write as _};
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use nusadisk_core::EngineHandle;
+    use nusadisk_core::db::{TransferDirection, TransferStatus};
+    use nusadisk_core::staging::{ClaimOutcome, upload_staged_file};
+    use nusadisk_core::telegram::{MockBlobTransport, TelegramChannelInfo};
+    use nusadisk_core::vault::VaultState;
+    use nusadisk_core::{EngineCommand, EngineEvent, EngineHandle};
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
     use super::*;
     use crate::available_drive_letters;
 
     const ERROR_WRITE_PROTECT: i32 = 19;
+    const ERROR_DISK_FULL: i32 = 112;
+    const MIB: u64 = 1 << 20;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 
     #[test]
@@ -865,10 +1212,10 @@ mod tests {
         assert!(fs::create_dir(root.join("$RECYCLE.BIN")).is_err());
         assert!(fs::create_dir(root.join("Tidak Ada").join("X")).is_err());
 
-        // Isi file belum bisa ditulis, dan file lama tidak tersentuh.
+        // Vault terkunci tidak menerima file baru, dan file lama tidak tersentuh.
         let one = add_file(&db, &a, "satu.txt", 1);
-        let write_new = fs::write(root.join("baru.txt"), b"x").unwrap_err();
-        assert_eq!(write_new.raw_os_error(), Some(ERROR_WRITE_PROTECT));
+        assert!(fs::write(root.join("baru.txt"), b"x").is_err());
+        assert!(!root.join("baru.txt").exists());
         let write_old = fs::write(a.join("satu.txt"), b"x").unwrap_err();
         assert_eq!(write_old.raw_os_error(), Some(ERROR_WRITE_PROTECT));
         assert!(db.get_node(&one).unwrap().is_some());
@@ -931,6 +1278,235 @@ mod tests {
         assert!(fs::rename(root.join("A"), root.join("B")).is_err());
         assert!(fs::remove_dir_all(root.join("A")).is_err());
         assert!(root.join("A").join("Sub").join("DUA.txt").exists());
+        host.unmount();
+        drop((db, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Vault terbuka dengan Telegram tiruan.
+    fn open_vault(dir: &Path) -> (EngineHandle, Arc<MockBlobTransport>) {
+        let engine = EngineHandle::start_with_data_dir(dir.to_owned()).unwrap();
+        let events = engine.events();
+        engine
+            .send(EngineCommand::InitializeVault {
+                passphrase: "hanya-untuk-tes".to_owned(),
+                channel: Some(TelegramChannelInfo {
+                    channel_id: 7,
+                    access_hash: 1,
+                    title: "Uji".to_owned(),
+                }),
+            })
+            .unwrap();
+        while !matches!(
+            events.recv_blocking().unwrap(),
+            EngineEvent::VaultStateChanged(VaultState::Unlocked { .. })
+        ) {}
+        let telegram = Arc::new(MockBlobTransport::new());
+        while engine.read_handle().session().is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let session = engine.read_handle().session().unwrap();
+        session.transport.set_fallback(Some(telegram.clone()));
+        (engine, telegram)
+    }
+
+    /// Menggantikan worker engine: mengunggah semua yang ada di antrean.
+    async fn upload_queue(handle: &VaultReadHandle, telegram: &MockBlobTransport) {
+        let db = VaultDb::open(handle.db_path()).unwrap();
+        let session = handle.session().unwrap();
+        for job in db.list_transfer_jobs(100).unwrap() {
+            if job.status != TransferStatus::Queued {
+                continue;
+            }
+            assert_eq!(job.direction, TransferDirection::Upload);
+            let id = job.node_id.as_deref().unwrap();
+            let claim = handle.staging().claim(&db, &session.root_key, id).unwrap();
+            let ClaimOutcome::Ready(claim) = claim else {
+                continue;
+            };
+            let set = |status| {
+                let (done, total) = (job.bytes_done, job.bytes_total);
+                db.update_transfer_job(&job.id, status, done, total, None, None, 1)
+                    .unwrap();
+            };
+            set(TransferStatus::Running);
+            let done = upload_staged_file(
+                handle.db_path(),
+                handle.staging(),
+                telegram,
+                &session.root_key,
+                session.channel.as_ref().unwrap(),
+                &claim,
+                1,
+                Arc::new(|_| {}),
+                Arc::new(|| false),
+            )
+            .await;
+            set(if done.is_ok() {
+                TransferStatus::Completed
+            } else {
+                TransferStatus::Failed
+            });
+        }
+    }
+
+    fn db_jobs(handle: &VaultReadHandle) -> Vec<nusadisk_core::db::TransferJobRecord> {
+        let db = VaultDb::open(handle.db_path()).unwrap();
+        db.list_transfer_jobs(100).unwrap()
+    }
+
+    fn pause(handle: &VaultReadHandle, id: &str) {
+        let db = VaultDb::open(handle.db_path()).unwrap();
+        db.update_transfer_job(id, TransferStatus::Paused, 0, 0, None, None, 1)
+            .unwrap();
+    }
+
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..1200 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("tidak terjadi: {what}");
+    }
+
+    #[test]
+    #[ignore = "memasang drive WinFsp sungguhan; jalankan dengan --ignored"]
+    fn mounted_drive_stores_new_files() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-tulis-{}", std::process::id()));
+        let (engine, telegram) = open_vault(&dir);
+        let handle = engine.read_handle();
+        let mount = |limit| {
+            let letter = *available_drive_letters().last().unwrap();
+            let config = MountConfig::new(letter, "Uji").unwrap();
+            let cache = Arc::new(CachedBlockReader::new(dir.join("cache"), 64 * MIB));
+            let host =
+                MountedHost::mount_limited(&config, engine.read_handle(), cache, limit).unwrap();
+            (host, PathBuf::from(format!("{letter}:\\")))
+        };
+        let (host, root) = mount(u64::MAX);
+        let db = VaultDb::open(handle.db_path()).unwrap();
+        let find = |name: &str| match resolve_virtual_path(&db, name).unwrap() {
+            Some(ResolvedNode::Entry(entry)) => Some(entry.node),
+            _ => None,
+        };
+        let queued = |name: &str| {
+            db_jobs(&handle)
+                .iter()
+                .any(|job| job.local_path == name && job.status == TransferStatus::Queued)
+        };
+        let upload = || {
+            handle
+                .rt_handle()
+                .block_on(upload_queue(&handle, &telegram))
+        };
+
+        // Tulis, baca kembali, dan tambahi sebelum diunggah.
+        let note = root.join("catatan.txt");
+        fs::write(&note, b"baris satu\n").unwrap();
+        let mut append = OpenOptions::new().append(true).open(&note).unwrap();
+        append.write_all(b"baris dua\n").unwrap();
+        drop(append);
+        assert_eq!(fs::read(&note).unwrap(), b"baris satu\nbaris dua\n");
+        assert_eq!(fs::metadata(&note).unwrap().len(), 21);
+        fs::write(root.join("kosong.txt"), b"").unwrap();
+
+        // Simpan ala editor: file sementara tidak diunggah sampai diganti nama.
+        fs::write(root.join("surat.tmp"), b"isi surat").unwrap();
+        fs::write(root.join("buang.tmp"), b"x").unwrap();
+        fs::remove_file(root.join("buang.tmp")).unwrap();
+        wait_until("catatan masuk antrean", || queued("catatan.txt"));
+        assert!(!queued("surat.tmp"));
+        fs::rename(root.join("surat.tmp"), root.join("surat.txt")).unwrap();
+        wait_until("surat masuk antrean", || queued("surat.txt"));
+        assert!(db.list_trashed_nodes(None).unwrap().is_empty());
+
+        upload();
+        for (name, text) in [
+            ("catatan.txt", "baris satu\nbaris dua\n"),
+            ("surat.txt", "isi surat"),
+        ] {
+            assert!(find(name).unwrap().blake3_hash.is_some(), "{name}");
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), text);
+        }
+        assert_eq!(handle.staging().used_bytes(), 0);
+        let change = OpenOptions::new().append(true).open(&note).unwrap_err();
+        assert_eq!(change.raw_os_error(), Some(ERROR_WRITE_PROTECT));
+
+        // File kosong yang sudah selesai (menu New) masih bisa diisi.
+        wait_until("file kosong selesai", || {
+            !db.is_staged(&find("kosong.txt").unwrap().id).unwrap()
+        });
+        fs::write(root.join("kosong.txt"), b"diisi").unwrap();
+        wait_until("isian masuk antrean", || queued("kosong.txt"));
+        upload();
+        assert_eq!(fs::read(root.join("kosong.txt")).unwrap(), b"diisi");
+
+        // Dihapus sebelum sempat diunggah: ke Sampah, dan tetap diunggah.
+        fs::write(root.join("sayang.txt"), b"jangan hilang").unwrap();
+        let kept = find("sayang.txt").unwrap().id;
+        fs::remove_file(root.join("sayang.txt")).unwrap();
+        wait_until("sayang masuk antrean", || queued("sayang.txt"));
+        upload();
+        let kept = db.list_trashed_nodes(None).unwrap()[0].node.id == kept;
+        assert!(kept && handle.staging().used_bytes() == 0);
+
+        // Drive dilepas saat file masih ditulis.
+        let mut cut = fs::File::create(root.join("putus.bin")).unwrap();
+        cut.write_all(b"setengah").unwrap();
+        host.unmount();
+        drop(cut);
+        assert!(find("putus.bin").is_none());
+
+        // Penampungan hanya 140 MiB, file-nya 200 MiB.
+        let (host, root) = mount(140 * MIB);
+        let source = dir.join("besar.bin");
+        let bytes: Vec<u8> = (0..200 * MIB / 8 + 1)
+            .flat_map(|n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes())
+            .collect();
+        fs::write(&source, &bytes).unwrap();
+        // Tidak ada yang mengunggah: ditolak, dan sisa salinannya tidak tertinggal.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_until("besar mulai berangkat", || queued("penuh.bin"));
+                for job in db_jobs(&handle) {
+                    if job.local_path == "penuh.bin" {
+                        pause(&handle, &job.id);
+                    }
+                }
+            });
+            let full = fs::copy(&source, root.join("penuh.bin")).unwrap_err();
+            assert_eq!(full.raw_os_error(), Some(ERROR_DISK_FULL));
+        });
+        wait_until("sisa salinan dibuang", || find("penuh.bin").is_none());
+        assert_eq!(handle.staging().used_bytes(), 0);
+        assert_eq!(db.list_trashed_nodes(None).unwrap().len(), 1);
+
+        let stop = AtomicBool::new(false);
+        let most = std::thread::scope(|scope| {
+            let uploader = scope.spawn(|| {
+                let mut most = 0;
+                while !stop.load(Ordering::Acquire) {
+                    most = most.max(handle.staging().used_bytes());
+                    upload();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                most
+            });
+            fs::copy(&source, root.join("besar.bin")).unwrap();
+            // Sebagian sudah di Telegram, sebagian masih di penampungan.
+            assert!(fs::read(root.join("besar.bin")).unwrap() == bytes);
+            wait_until("besar selesai", || {
+                find("besar.bin").unwrap().blake3_hash.is_some()
+            });
+            stop.store(true, Ordering::Release);
+            uploader.join().unwrap()
+        });
+        assert!(most <= 140 * MIB, "{most}");
+        let hash = find("besar.bin").unwrap().blake3_hash;
+        assert_eq!(hash, Some(*blake3::hash(&bytes).as_bytes()));
+        assert!(fs::read(root.join("besar.bin")).unwrap() == bytes);
         host.unmount();
         drop((db, engine));
         let _ = fs::remove_dir_all(&dir);
