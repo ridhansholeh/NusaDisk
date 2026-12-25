@@ -1,0 +1,633 @@
+//! Tampilan tiap langkah onboarding.
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::Input;
+use gpui_kit::{ClipboardItem, black, white};
+use nusadisk_shared::{Locale, current_locale, set_locale};
+
+use super::*;
+
+impl OnboardingView {
+    pub(super) fn render_step_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = current_locale(cx);
+        v_flex()
+            .gap_4()
+            .child(
+                Alert::warning(
+                    "onboarding-disclaimer",
+                    tr(cx, TextKey::OnboardingDisclaimerBody),
+                )
+                .title(tr(cx, TextKey::OnboardingDisclaimerTitle)),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(cx, TextKey::SettingsLanguageLabel)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("onboard-lang-id")
+                                    .selected(locale == Locale::Id)
+                                    .label(Locale::Id.display_name())
+                                    .on_click(|_, _, cx| set_locale(Locale::Id, cx)),
+                            )
+                            .child(
+                                Button::new("onboard-lang-en")
+                                    .selected(locale == Locale::En)
+                                    .label(Locale::En.display_name())
+                                    .on_click(|_, _, cx| set_locale(Locale::En, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("onboard-step0-next")
+                        .primary()
+                        .label(tr(cx, TextKey::ActionNext))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.step = 1;
+                            this.error_message = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+    }
+
+    pub(super) fn render_step_telegram(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.pending_action.is_some();
+        let mut content = v_flex().gap_3().child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(cx, TextKey::OnboardingTelegramHint)),
+        );
+
+        match self.auth_stage {
+            AuthStage::Credentials => {
+                let is_qr = self.login_method == LoginMethod::QrCode;
+                content =
+                    content
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("onboard-login-mode-qr")
+                                        .flex_1()
+                                        .outline()
+                                        .disabled(busy)
+                                        .selected(is_qr)
+                                        .icon(LucideIcon::QrCode)
+                                        .label(tr(cx, TextKey::OnboardingLoginMethodQr))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.login_method = LoginMethod::QrCode;
+                                            this.error_message = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("onboard-login-mode-phone")
+                                        .flex_1()
+                                        .outline()
+                                        .disabled(busy)
+                                        .selected(!is_qr)
+                                        .icon(LucideIcon::Smartphone)
+                                        .label(tr(cx, TextKey::OnboardingLoginMethodPhone))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.login_method = LoginMethod::Phone;
+                                            this.error_message = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(field_row(
+                            tr(cx, TextKey::OnboardingApiIdLabel),
+                            Input::new(&self.api_id_input),
+                            cx,
+                        ))
+                        .child(field_row(
+                            tr(cx, TextKey::OnboardingApiHashLabel),
+                            Input::new(&self.api_hash_input).mask_toggle(),
+                            cx,
+                        ))
+                        .when(!is_qr, |this| {
+                            this.child(field_row(
+                                tr(cx, TextKey::OnboardingPhoneLabel),
+                                Input::new(&self.phone_input),
+                                cx,
+                            ))
+                        })
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .gap_2()
+                                .child(if self.reconnect_mode {
+                                    div().into_any_element()
+                                } else {
+                                    Button::new("onboard-skip-telegram")
+                                        .ghost()
+                                        .disabled(busy)
+                                        .label(tr(cx, TextKey::OnboardingSkipTelegram))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step = 3;
+                                            this.error_message = None;
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                })
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(if self.reconnect_mode {
+                                            Button::new("onboard-reconnect-cancel")
+                                                .outline()
+                                                .disabled(busy)
+                                                .label(tr(cx, TextKey::OnboardingCancelQr))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    (this.send_command)(
+                                                        EngineCommand::TelegramCancelQrLogin,
+                                                    );
+                                                    this.reconnect_mode = false;
+                                                    this.error_message = None;
+                                                    (this.on_complete)(cx);
+                                                    cx.notify();
+                                                }))
+                                        } else {
+                                            Button::new("onboard-step1-back")
+                                                .outline()
+                                                .disabled(busy)
+                                                .label(tr(cx, TextKey::ActionBack))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step = 0;
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .child(if is_qr {
+                                            Button::new("onboard-start-qr")
+                                                .primary()
+                                                .icon(LucideIcon::QrCode)
+                                                .loading(
+                                                    self.pending_action
+                                                        == Some(PendingAction::StartingQr),
+                                                )
+                                                .label(tr(cx, TextKey::OnboardingShowQr))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_qr_login(cx)
+                                                }))
+                                        } else {
+                                            Button::new("onboard-send-code")
+                                                .primary()
+                                                .loading(
+                                                    self.pending_action
+                                                        == Some(PendingAction::SendingCode),
+                                                )
+                                                .label(tr(cx, TextKey::OnboardingSendCode))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.request_code(cx)
+                                                }))
+                                        }),
+                                ),
+                        );
+            }
+            AuthStage::QrPending => {
+                content = content
+                    .when_some(self.qr_svg_bytes.as_ref(), |this, qr_bytes| {
+                        this.child(
+                            v_flex().w_full().items_center().py_1().child(
+                                div()
+                                    .p_3()
+                                    .rounded(cx.theme().radius_lg)
+                                    .bg(white())
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        svg().data(qr_bytes).size(px(208.0)).text_color(black()),
+                                    ),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(tr(cx, TextKey::OnboardingQrInstructions)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .py_1()
+                            .child(Spinner::new().small().color(cx.theme().primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(cx, TextKey::OnboardingQrWaiting)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Button::new("onboard-cancel-qr")
+                                    .outline()
+                                    .label(tr(cx, TextKey::OnboardingCancelQr))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_qr_login(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("onboard-qr-switch-phone")
+                                    .ghost()
+                                    .icon(LucideIcon::Smartphone)
+                                    .label(tr(cx, TextKey::OnboardingSwitchToPhone))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_qr_login(true, cx);
+                                    })),
+                            ),
+                    );
+            }
+            AuthStage::CodeSent => {
+                content = content
+                    .child(field_row(
+                        tr(cx, TextKey::OnboardingCodeLabel),
+                        Input::new(&self.code_input),
+                        cx,
+                    ))
+                    .child(
+                        h_flex().justify_end().gap_2().child(
+                            Button::new("onboard-verify-code")
+                                .primary()
+                                .loading(self.pending_action == Some(PendingAction::VerifyingCode))
+                                .label(tr(cx, TextKey::OnboardingVerifyCode))
+                                .on_click(cx.listener(|this, _, _, cx| this.submit_code(cx))),
+                        ),
+                    );
+            }
+            AuthStage::NeedsPassword2fa => {
+                let hint_text = self
+                    .password_hint
+                    .as_deref()
+                    .map(|h| format!("{} ({h})", tr(cx, TextKey::OnboardingPassword2faLabel)))
+                    .unwrap_or_else(|| tr(cx, TextKey::OnboardingPassword2faLabel).to_owned());
+                content = content
+                    .child(field_row(
+                        hint_text,
+                        Input::new(&self.password_2fa_input).mask_toggle(),
+                        cx,
+                    ))
+                    .child(
+                        h_flex().justify_end().gap_2().child(
+                            Button::new("onboard-verify-2fa")
+                                .primary()
+                                .loading(self.pending_action == Some(PendingAction::Verifying2fa))
+                                .label(tr(cx, TextKey::OnboardingVerify2fa))
+                                .on_click(cx.listener(|this, _, _, cx| this.submit_2fa(cx))),
+                        ),
+                    );
+            }
+            AuthStage::Authorized => {
+                let user = self.authorized_user.as_deref().unwrap_or("Telegram");
+                content = content
+                    .child(Alert::success("onboard-auth-ok", format!("{user} ✓")))
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("onboard-auth-next")
+                                .primary()
+                                .disabled(busy)
+                                .label(tr(cx, TextKey::ActionNext))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step = 2;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+            }
+        }
+        content
+    }
+
+    pub(super) fn render_step_channel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.pending_action.is_some();
+        let mut list = v_flex().gap_1p5();
+        if self.channels.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(cx, TextKey::OnboardingNoChannelsYet)),
+            );
+        } else {
+            for ch in &self.channels {
+                let is_selected = self
+                    .selected_channel
+                    .as_ref()
+                    .is_some_and(|sel| sel.channel_id == ch.channel_id);
+                let ch_clone = ch.clone();
+                let id_str = format!("onboard-ch-{}", ch.channel_id);
+                list = list.child(
+                    Button::new(gpui_kit::SharedString::from(id_str))
+                        .w_full()
+                        .justify_start()
+                        .outline()
+                        .disabled(busy)
+                        .selected(is_selected)
+                        .icon(LucideIcon::HardDrive)
+                        .label(ch.title.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_channel = Some(ch_clone.clone());
+                            this.found_snapshot = None;
+                            this.show_restore_form = false;
+                            (this.send_command)(EngineCommand::TelegramSelectChannel {
+                                channel: ch_clone.clone(),
+                            });
+                            (this.send_command)(EngineCommand::CheckChannelSnapshot {
+                                channel: ch_clone.clone(),
+                            });
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(cx, TextKey::OnboardingChannelHint)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(div().flex_1().child(field_row(
+                        tr(cx, TextKey::OnboardingChannelTitleLabel),
+                        Input::new(&self.channel_title_input),
+                        cx,
+                    )))
+                    .child(
+                        Button::new("onboard-create-channel")
+                            .primary()
+                            .loading(self.pending_action == Some(PendingAction::CreatingChannel))
+                            .label(tr(cx, TextKey::OnboardingCreateChannel))
+                            .on_click(cx.listener(|this, _, _, cx| this.create_channel(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(cx, TextKey::OnboardingChannelAvatarNote)),
+            )
+            .child(list)
+            .when_some(self.found_snapshot.as_ref(), |this, (_, _, _caption)| {
+                let restore_label = if self.restore_use_recovery_key {
+                    tr(cx, TextKey::UnlockRecoveryLabel)
+                } else {
+                    tr(cx, TextKey::UnlockPassphraseLabel)
+                };
+                let toggle_label = if self.restore_use_recovery_key {
+                    tr(cx, TextKey::UnlockUsePassphrase)
+                } else {
+                    tr(cx, TextKey::UnlockUseRecoveryKey)
+                };
+                this.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().muted)
+                        .child(
+                            Alert::info(
+                                "onboard-snapshot-found",
+                                tr(cx, TextKey::OnboardingSnapshotFoundBody),
+                            )
+                            .title(tr(cx, TextKey::OnboardingSnapshotFoundTitle)),
+                        )
+                        .when(!self.show_restore_form, |box_el| {
+                            box_el.child(
+                                h_flex().justify_end().child(
+                                    Button::new("onboard-open-restore")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label(tr(cx, TextKey::OnboardingRestoreVault))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_restore_form = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        })
+                        .when(self.show_restore_form, |box_el| {
+                            box_el
+                                .child(field_row(
+                                    restore_label,
+                                    Input::new(&self.restore_credential_input).mask_toggle(),
+                                    cx,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child(
+                                            Button::new("onboard-restore-toggle")
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(busy)
+                                                .label(toggle_label)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.restore_use_recovery_key =
+                                                        !this.restore_use_recovery_key;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("onboard-restore-submit")
+                                                .small()
+                                                .primary()
+                                                .loading(
+                                                    self.pending_action
+                                                        == Some(PendingAction::RestoringVault),
+                                                )
+                                                .label(tr(cx, TextKey::OnboardingRestoreSubmit))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit_restore(cx)
+                                                })),
+                                        ),
+                                )
+                        }),
+                )
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        Button::new("onboard-refresh-channels")
+                            .ghost()
+                            .icon(LucideIcon::RefreshCw)
+                            .loading(self.pending_action == Some(PendingAction::ListingChannels))
+                            .label(tr(cx, TextKey::OnboardingRefreshChannels))
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_channels(cx))),
+                    )
+                    .child(
+                        Button::new("onboard-step2-next")
+                            .primary()
+                            .disabled(busy)
+                            .label(if self.reconnect_mode {
+                                tr(cx, TextKey::ActionEnterWorkspace)
+                            } else {
+                                tr(cx, TextKey::ActionNext)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.reconnect_mode {
+                                    this.reconnect_mode = false;
+                                    this.reconnect_needs_channel = false;
+                                    this.error_message = None;
+                                    (this.on_complete)(cx);
+                                } else {
+                                    this.step = 3;
+                                    this.error_message = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    pub(super) fn render_step_security(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(recovery_key) = &self.recovery_key {
+            let rk_copy = recovery_key.clone();
+            let copy_label = if self.recovery_copied {
+                tr(cx, TextKey::ActionCopied)
+            } else {
+                tr(cx, TextKey::ActionCopyRecoveryKey)
+            };
+            let on_complete = self.on_complete.clone();
+            return v_flex()
+                .gap_3()
+                .child(
+                    Alert::warning(
+                        "onboard-recovery-warning",
+                        tr(cx, TextKey::OnboardingRecoveryBody),
+                    )
+                    .title(tr(cx, TextKey::OnboardingRecoveryTitle)),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(recovery_key.clone()),
+                )
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("onboard-copy-rk")
+                            .outline()
+                            .icon(LucideIcon::Copy)
+                            .label(copy_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(rk_copy.clone()));
+                                this.recovery_copied = true;
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .child(
+                    Checkbox::new("onboard-rk-confirm")
+                        .label(tr(cx, TextKey::OnboardingRecoveryConfirm))
+                        .checked(self.recovery_saved)
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.recovery_saved = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("onboard-enter-workspace")
+                            .primary()
+                            .disabled(!self.recovery_saved)
+                            .label(tr(cx, TextKey::ActionEnterWorkspace))
+                            .on_click(move |_, _, cx| (on_complete)(cx)),
+                    ),
+                );
+        }
+
+        let busy = self.pending_action.is_some();
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(cx, TextKey::OnboardingPassphraseHint)),
+            )
+            .child(field_row(
+                tr(cx, TextKey::OnboardingPassphraseLabel),
+                Input::new(&self.passphrase_input).mask_toggle(),
+                cx,
+            ))
+            .child(field_row(
+                tr(cx, TextKey::OnboardingPassphraseConfirmLabel),
+                Input::new(&self.passphrase_confirm_input).mask_toggle(),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        Button::new("onboard-step3-back")
+                            .outline()
+                            .disabled(busy)
+                            .label(tr(cx, TextKey::ActionBack))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step = 1;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("onboard-create-vault")
+                            .primary()
+                            .loading(self.pending_action == Some(PendingAction::CreatingVault))
+                            .label(tr(cx, TextKey::OnboardingCreateVault))
+                            .on_click(cx.listener(|this, _, _, cx| this.initialize_vault(cx))),
+                    ),
+            )
+    }
+}
+
+fn field_row(
+    label: impl Into<gpui_kit::SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .w_full()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().foreground)
+                .child(label.into()),
+        )
+        .child(control)
+}

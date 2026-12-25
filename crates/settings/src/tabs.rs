@@ -1,0 +1,7 @@
+//! Satu file per tab di dialog Pengaturan.
+
+pub(crate) mod bots;
+pub(crate) mod drive;
+pub(crate) mod general;
+pub(crate) mod security;
+pub(crate) mod updates;
