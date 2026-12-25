@@ -78,6 +78,9 @@ impl StoredFile {
             .map_err(io_error)?
             .filter(|n| n.kind == NodeKind::File)
             .ok_or_else(|| VfsError::Io("file not found in local database".to_owned()))?;
+        if db.awaits_first_upload(node_id).map_err(io_error)? {
+            return Err(VfsError::StillUploading);
+        }
         let (size, extents) = (
             node.size_bytes,
             db.get_file_extents(node_id).map_err(io_error)?,

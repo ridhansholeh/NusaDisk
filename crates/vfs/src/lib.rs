@@ -1,4 +1,4 @@
-//! NusaDisk virtual filesystem (`readonly`) untuk Windows berbasis WinFsp,
+//! NusaDisk virtual filesystem untuk Windows berbasis WinFsp,
 //! lengkap dengan Encrypted LRU Disk Cache (default `5 GiB`) dan Sequential
 //! Read-Ahead Prefetcher.
 
@@ -45,6 +45,7 @@ pub enum MountState {
     Mounted {
         drive_letter: char,
         volume_label: String,
+        read_only: bool,
     },
     Error(String),
 }
@@ -62,7 +63,7 @@ impl Default for MountConfig {
         Self {
             drive_letter: DEFAULT_DRIVE_LETTER,
             volume_label: DEFAULT_VOLUME_LABEL.to_string(),
-            readonly: true,
+            readonly: false,
         }
     }
 }
@@ -83,8 +84,13 @@ impl MountConfig {
         Ok(Self {
             drive_letter: normalized,
             volume_label: label,
-            readonly: true,
+            readonly: false,
         })
+    }
+
+    pub fn with_readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self
     }
 
     pub fn drive_letter(&self) -> char {
@@ -115,6 +121,8 @@ pub enum VfsError {
     MountFailed(String),
     #[error("file is {size} bytes, over the {limit} byte limit")]
     FileTooLarge { size: u64, limit: u64 },
+    #[error("this file is still being uploaded; try again when it finishes")]
+    StillUploading,
     #[error("Telegram FLOOD_WAIT: wait {seconds}s")]
     FloodWait { seconds: u64 },
     #[error("VFS I/O error: {0}")]
@@ -251,6 +259,7 @@ impl VfsController {
                     self.state = MountState::Mounted {
                         drive_letter: config.drive_letter(),
                         volume_label: config.volume_label().to_owned(),
+                        read_only: config.is_readonly(),
                     };
                     info!(
                         drive = %config.drive_letter(),
@@ -295,10 +304,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_readonly_z() {
+    fn default_config_is_writable_z() {
         let cfg = MountConfig::default();
         assert_eq!(cfg.drive_letter(), 'Z');
-        assert!(cfg.is_readonly());
+        assert!(!cfg.is_readonly());
+        assert!(cfg.clone().with_readonly(true).is_readonly());
         assert_eq!(cfg.volume_label(), DEFAULT_VOLUME_LABEL);
     }
 
@@ -306,7 +316,7 @@ mod tests {
     fn validates_and_normalizes_drive_letter() {
         let cfg = MountConfig::new('d', "Arsip Pribadi").expect("lowercase letter should work");
         assert_eq!(cfg.drive_letter(), 'D');
-        assert!(cfg.is_readonly());
+        assert!(!cfg.is_readonly());
 
         assert_eq!(
             MountConfig::new('1', "Invalid"),

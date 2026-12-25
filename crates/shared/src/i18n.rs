@@ -279,6 +279,7 @@ pub enum TextKey {
     ActionClearCache,
     DriveCacheUsed,
     DriveReadonlyBadge,
+    DriveReadWriteBadge,
     DriveNeedsUnlockNote,
     DriveDriverInstallHint,
     SettingsTabGeneral,
@@ -293,6 +294,8 @@ pub enum TextKey {
     SettingsVolumeLabel,
     SettingsCacheLimitLabel,
     SettingsAutoMountLabel,
+    SettingsReadOnlyMountLabel,
+    SettingsReadOnlyMountHint,
     SettingsMinimizeToTrayLabel,
     SettingsLaunchAtStartupLabel,
     SettingsBotsHint,
@@ -333,6 +336,14 @@ pub enum TextKey {
     TrayPauseTransfers,
     TrayResumeTransfers,
     TrayQuit,
+    LeaveTitle,
+    LeaveWriting,
+    LeaveWaitingUnmount,
+    LeaveWaitingLock,
+    LeaveWaitingQuit,
+    DriveUploadsWaiting,
+    DriveUploadsFailed,
+    ActionRetryUploads,
     SettingsEnabled,
     SettingsDisabled,
     SettingsUploadConnectionsLabel,
@@ -634,6 +645,7 @@ impl TextKey {
         Self::ActionClearCache,
         Self::DriveCacheUsed,
         Self::DriveReadonlyBadge,
+        Self::DriveReadWriteBadge,
         Self::DriveNeedsUnlockNote,
         Self::DriveDriverInstallHint,
         Self::SettingsTabGeneral,
@@ -648,6 +660,8 @@ impl TextKey {
         Self::SettingsVolumeLabel,
         Self::SettingsCacheLimitLabel,
         Self::SettingsAutoMountLabel,
+        Self::SettingsReadOnlyMountLabel,
+        Self::SettingsReadOnlyMountHint,
         Self::SettingsMinimizeToTrayLabel,
         Self::SettingsLaunchAtStartupLabel,
         Self::SettingsBotsHint,
@@ -688,6 +702,14 @@ impl TextKey {
         Self::TrayPauseTransfers,
         Self::TrayResumeTransfers,
         Self::TrayQuit,
+        Self::LeaveTitle,
+        Self::LeaveWriting,
+        Self::LeaveWaitingUnmount,
+        Self::LeaveWaitingLock,
+        Self::LeaveWaitingQuit,
+        Self::DriveUploadsWaiting,
+        Self::DriveUploadsFailed,
+        Self::ActionRetryUploads,
         Self::SettingsEnabled,
         Self::SettingsDisabled,
         Self::SettingsUploadConnectionsLabel,
@@ -857,7 +879,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Terang",
         TextKey::SettingsDriverLabel => "Status Driver WinFsp",
         TextKey::SettingsLicenseLabel => "Lisensi Open-Source",
-        TextKey::SettingsRepoNote => "Enkripsi NDKB v1, WinFsp Readonly, Bot Pool & Auto-Updater",
+        TextKey::SettingsRepoNote => "Enkripsi NDKB v1, WinFsp, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Gunakan akun Telegram sekunder dan terapkan prinsip backup 3-2-1."
         }
@@ -1059,6 +1081,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::ActionClearCache => "Bersihkan Cache",
         TextKey::DriveCacheUsed => "Cache",
         TextKey::DriveReadonlyBadge => "Hanya Baca",
+        TextKey::DriveReadWriteBadge => "Baca & Tulis",
         TextKey::DriveNeedsUnlockNote => "Buka vault dan pilih channel untuk memasang drive.",
         TextKey::DriveDriverInstallHint => {
             "Pasang WinFsp dari winfsp.dev untuk mengaktifkan drive."
@@ -1075,6 +1098,10 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsVolumeLabel => "Label Volume",
         TextKey::SettingsCacheLimitLabel => "Batas Cache LRU Terenkripsi",
         TextKey::SettingsAutoMountLabel => "Pasang otomatis saat vault dibuka",
+        TextKey::SettingsReadOnlyMountLabel => "Mode hanya baca",
+        TextKey::SettingsReadOnlyMountHint => {
+            "Bila mati, file di drive bisa ditambah, diedit, diganti nama, dan dihapus, lalu diunggah otomatis. Item yang dihapus dan 5 versi lama terakhir dari file yang diedit masuk ke Sampah. Berlaku setelah drive dipasang ulang."
+        }
         TextKey::SettingsMinimizeToTrayLabel => "Sembunyikan ke System Tray saat ditutup",
         TextKey::SettingsLaunchAtStartupLabel => "Jalankan bersama Windows",
         TextKey::SettingsBotsHint => {
@@ -1117,6 +1144,22 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::TrayPauseTransfers => "Jeda Antrean",
         TextKey::TrayResumeTransfers => "Lanjut Antrean",
         TextKey::TrayQuit => "Keluar",
+        TextKey::LeaveTitle => "Masih ada file yang belum terunggah",
+        TextKey::LeaveWriting => {
+            "file di drive masih ditulis aplikasi lain. Simpan dan tutup dulu file itu, karena perubahan yang belum selesai bisa hilang."
+        }
+        TextKey::LeaveWaitingUnmount => {
+            "file belum selesai diunggah. Isinya aman di komputer ini dan tetap diunggah selama NusaDisk terbuka."
+        }
+        TextKey::LeaveWaitingLock => {
+            "file belum selesai diunggah. Isinya aman di komputer ini dan dilanjutkan setelah vault dibuka lagi."
+        }
+        TextKey::LeaveWaitingQuit => {
+            "file belum selesai diunggah. Isinya aman di komputer ini dan dilanjutkan saat NusaDisk dibuka lagi."
+        }
+        TextKey::DriveUploadsWaiting => "file belum terunggah",
+        TextKey::DriveUploadsFailed => "gagal diunggah",
+        TextKey::ActionRetryUploads => "Coba Lagi",
         TextKey::SettingsEnabled => "Aktif",
         TextKey::SettingsDisabled => "Mati",
         TextKey::SettingsUploadConnectionsLabel => "Koneksi Upload Paralel",
@@ -1301,7 +1344,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsThemeLight => "Light",
         TextKey::SettingsDriverLabel => "WinFsp Driver Status",
         TextKey::SettingsLicenseLabel => "Open-Source License",
-        TextKey::SettingsRepoNote => "NDKB v1 Encryption, WinFsp Readonly, Bot Pool & Auto-Updater",
+        TextKey::SettingsRepoNote => "NDKB v1 Encryption, WinFsp, Bot Pool & Auto-Updater",
         TextKey::SettingsWarningNote => {
             "Use a secondary Telegram account and follow the 3-2-1 backup rule."
         }
@@ -1499,6 +1542,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::ActionClearCache => "Clear Cache",
         TextKey::DriveCacheUsed => "Cache",
         TextKey::DriveReadonlyBadge => "Read-Only",
+        TextKey::DriveReadWriteBadge => "Read & Write",
         TextKey::DriveNeedsUnlockNote => "Unlock the vault and select a channel to mount.",
         TextKey::DriveDriverInstallHint => {
             "Install WinFsp from winfsp.dev to enable virtual drive."
@@ -1515,6 +1559,10 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsVolumeLabel => "Volume Label",
         TextKey::SettingsCacheLimitLabel => "Encrypted LRU Cache Limit",
         TextKey::SettingsAutoMountLabel => "Auto-mount when vault unlocks",
+        TextKey::SettingsReadOnlyMountLabel => "Read-only mode",
+        TextKey::SettingsReadOnlyMountHint => {
+            "When off, files on the drive can be added, edited, renamed, and deleted, and changes upload automatically. Deleted items and the last 5 old versions of an edited file go to the Trash. Takes effect after the drive is mounted again."
+        }
         TextKey::SettingsMinimizeToTrayLabel => "Minimize to System Tray on close",
         TextKey::SettingsLaunchAtStartupLabel => "Launch at Windows startup",
         TextKey::SettingsBotsHint => {
@@ -1559,6 +1607,22 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::TrayPauseTransfers => "Pause Queue",
         TextKey::TrayResumeTransfers => "Resume Queue",
         TextKey::TrayQuit => "Quit",
+        TextKey::LeaveTitle => "Some files are not uploaded yet",
+        TextKey::LeaveWriting => {
+            "file(s) on the drive are still being written by another app. Save and close them first, because unfinished changes may be lost."
+        }
+        TextKey::LeaveWaitingUnmount => {
+            "file(s) are not uploaded yet. Their contents are safe on this computer and keep uploading while NusaDisk is open."
+        }
+        TextKey::LeaveWaitingLock => {
+            "file(s) are not uploaded yet. Their contents are safe on this computer and uploading continues after you unlock the vault."
+        }
+        TextKey::LeaveWaitingQuit => {
+            "file(s) are not uploaded yet. Their contents are safe on this computer and uploading continues when you reopen NusaDisk."
+        }
+        TextKey::DriveUploadsWaiting => "file(s) not uploaded yet",
+        TextKey::DriveUploadsFailed => "failed to upload",
+        TextKey::ActionRetryUploads => "Try Again",
         TextKey::SettingsEnabled => "On",
         TextKey::SettingsDisabled => "Off",
         TextKey::SettingsUploadConnectionsLabel => "Parallel Upload Connections",

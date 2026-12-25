@@ -231,6 +231,11 @@ impl BotWorkerPool {
         candidates.into_iter().map(|(_, _, w)| w).collect()
     }
 
+    /// Apakah ada koneksi Telegram untuk mengunggah.
+    pub fn can_upload(&self) -> bool {
+        self.get_fallback().is_ok()
+    }
+
     fn get_fallback(&self) -> Result<Arc<dyn BlobTransport>, TelegramError> {
         self.fallback
             .read()

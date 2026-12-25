@@ -979,6 +979,27 @@ impl SettingsDialogView {
                 cx,
             ))
             .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(settings_row(
+                        tr(cx, TextKey::SettingsReadOnlyMountLabel),
+                        Switch::new("settings-toggle-read-only")
+                            .checked(self.vfs_settings.read_only_mount)
+                            .accessibility_label(tr(cx, TextKey::SettingsReadOnlyMountLabel))
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.vfs_settings.read_only_mount = *checked;
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(cx, TextKey::SettingsReadOnlyMountHint)),
+                    ),
+            )
+            .child(
                 h_flex().w_full().justify_end().pt_1().child(
                     Button::new("settings-save-drive")
                         .small()

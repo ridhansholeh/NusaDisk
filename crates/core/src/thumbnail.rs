@@ -42,7 +42,10 @@ pub enum ThumbnailError {
 
 /// Menghasilkan thumbnail WebP (`width`, `height`, `bytes`) untuk file gambar.
 pub fn generate_photo_thumbnail_webp(path: &Path) -> Result<(u32, u32, Vec<u8>), ThumbnailError> {
-    let img = image::open(path)?;
+    photo_thumbnail(&image::open(path)?)
+}
+
+fn photo_thumbnail(img: &image::DynamicImage) -> Result<(u32, u32, Vec<u8>), ThumbnailError> {
     let thumb = img.thumbnail(THUMBNAIL_MAX_DIMENSION, THUMBNAIL_MAX_DIMENSION);
     let width = thumb.width();
     let height = thumb.height();
@@ -111,13 +114,7 @@ pub fn generate_video_thumbnail_webp(
         return Ok(None);
     }
 
-    let img = image::load_from_memory(&output.stdout)?;
-    let thumb = img.thumbnail(THUMBNAIL_MAX_DIMENSION, THUMBNAIL_MAX_DIMENSION);
-    let width = thumb.width();
-    let height = thumb.height();
-    let mut bytes = Vec::new();
-    thumb.write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)?;
-    Ok(Some((width, height, bytes)))
+    photo_thumbnail(&image::load_from_memory(&output.stdout)?).map(Some)
 }
 
 fn derive_thumbnail_key(root_key: &RootKey, node_id: &str) -> Zeroizing<[u8; 32]> {
@@ -198,6 +195,32 @@ pub fn maybe_generate_and_store_thumbnail(
         return;
     };
 
+    store_thumbnail(db, root_key, node_id, generated, now);
+}
+
+/// Seperti [`maybe_generate_and_store_thumbnail`] untuk foto yang isinya hanya ada
+/// di RAM.
+pub(crate) fn store_photo_thumbnail(
+    db: &VaultDb,
+    root_key: &RootKey,
+    node_id: &str,
+    photo: &[u8],
+    now: i64,
+) {
+    let generated = image::load_from_memory(photo)
+        .map_err(ThumbnailError::from)
+        .and_then(|img| photo_thumbnail(&img))
+        .map(Some);
+    store_thumbnail(db, root_key, node_id, generated, now);
+}
+
+fn store_thumbnail(
+    db: &VaultDb,
+    root_key: &RootKey,
+    node_id: &str,
+    generated: Result<Option<(u32, u32, Vec<u8>)>, ThumbnailError>,
+    now: i64,
+) {
     match generated {
         Ok(Some((width, height, webp))) => {
             if let Ok(encrypted_webp) = encrypt_thumbnail(root_key, node_id, &webp)

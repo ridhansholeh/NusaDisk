@@ -10,7 +10,7 @@
 
 # NusaDisk — Encrypted Telegram Cloud Storage for Windows
 
-NusaDisk is a native, open-source Windows app that turns **one private Telegram channel** into encrypted cloud storage for photos, videos, ISO images, and large archives. Files are encrypted on your PC before upload, and you can browse them in the app or as a read-only virtual drive in Windows Explorer. It is written in Rust with `gpui-kit`, without Electron or a WebView.
+NusaDisk is a native, open-source Windows app that turns **one private Telegram channel** into encrypted cloud storage for photos, videos, ISO images, and large archives. Files are encrypted on your PC before upload, and you can browse them in the app or as a virtual drive in Windows Explorer. It is written in Rust with `gpui-kit`, without Electron or a WebView.
 
 [**Download for Windows**](https://github.com/ridhansholeh/NusaDisk/releases/latest) · [Quick setup](#quick-setup) · [Security](SECURITY.md)
 
@@ -28,7 +28,7 @@ NusaDisk is a native, open-source Windows app that turns **one private Telegram 
 
 - **Mandatory Client-Side Encryption (`NDKB` v1)**: XChaCha20-Poly1305 with exact **1 MiB** seekable ciphertext blocks (aligned with MTProto `upload.getFile`), Argon2id KDF (64 MiB), BLAKE3 per-blob DEKs, and a checksummed Base32 Recovery Key.
 - **Zero-Plaintext & Instant Passphrase Rotation**: A random Root Key is wrapped by your KEK, so changing your Master Passphrase only re-wraps the key without re-encrypting uploaded archives.
-- **Windows Virtual Drive (`readonly`)**: Native [WinFsp](https://winfsp.dev/) integration serving directory metadata 100% from local SQLite (no network calls while browsing), backed by an **encrypted LRU disk cache** (default `5 GiB`) and sequential read-ahead prefetching.
+- **Windows Virtual Drive**: Native [WinFsp](https://winfsp.dev/) integration. Create folders and edit, rename, move, or delete files straight from Windows Explorer and your apps, or switch on read-only mode. Deleted items and the last 5 old versions of an edited file go to the NusaDisk Trash. New files copied to the drive are encrypted locally and upload automatically, even when they are larger than the free space on your PC; editing an uploaded file re-uploads only the parts that changed. Directory metadata is served 100% from local SQLite (no network calls while browsing), backed by an **encrypted LRU disk cache** (default `5 GiB`) and sequential read-ahead prefetching.
 - **Dual Storage Layout**: Files `> 32 MiB` are chunked (up to `1 GiB` per blob), while small files `≤ 32 MiB` are packed into **Packfiles** (`256–512 MiB`) to prevent `FLOOD_WAIT` throttling.
 - **Encrypted WebP Thumbnail Gallery**: Photo thumbnails are generated in pure Rust; video thumbnails use a bundled **`ffmpeg.exe` (minimal LGPL build)** sidecar included automatically in both Installer and Portable releases.
 - **Zero-Gzip Multi-Connection Parallel Uploads**: Configurable MTProto upload pool (default `4`, range `1–6`) with zero wasted gzip compression on encrypted payloads, part-level resume checkpoints, and live speed telemetry (`MiB/s`).
@@ -82,7 +82,7 @@ Get-FileHash NusaDisk-v*-windows-x64-setup.exe -Algorithm SHA256
 | Crate | Package | Role |
 | :--- | :--- | :--- |
 | `crates/core` | `nusadisk-core` | Isolated Tokio runtime, MTProto (`grammers`), `NDKB` v1 crypto, packfiles, SQLite WAL, WebP thumbnails, DPAPI, Minisign auto-updater |
-| `crates/vfs` | `nusadisk-vfs` | Native Windows `readonly` virtual drive via `winfsp`, encrypted LRU disk cache, sequential read-ahead prefetcher |
+| `crates/vfs` | `nusadisk-vfs` | Native Windows virtual drive via `winfsp`, encrypted LRU disk cache, sequential read-ahead prefetcher |
 | `crates/shared` | `nusadisk-shared` | **Warm Amber / Gold** theme (Dark & Light), i18n (`id` default, `en`), formatting helpers |
 | `crates/explorer` | `nusadisk-explorer` | Folder Tree, DataTable / Thumbnail Gallery, Breadcrumb, native picker |
 | `crates/transfers` | `nusadisk-transfers` | Resumable transfer queue, pause/resume/cancel controls, speed & `FLOOD_WAIT` telemetry |

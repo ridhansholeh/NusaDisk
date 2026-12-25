@@ -10,7 +10,7 @@
 
 # NusaDisk — Penyimpanan Cloud Telegram Terenkripsi untuk Windows
 
-NusaDisk adalah aplikasi Windows native dan open source yang mengubah **1 Private Channel Telegram** menjadi penyimpanan cloud terenkripsi untuk foto, video, file ISO, dan arsip berukuran besar. File dienkripsi di PC Anda sebelum diunggah, lalu bisa dibuka lewat aplikasi atau sebagai drive virtual hanya-baca di Windows Explorer. Dibuat dengan Rust dan `gpui-kit`, tanpa Electron atau WebView.
+NusaDisk adalah aplikasi Windows native dan open source yang mengubah **1 Private Channel Telegram** menjadi penyimpanan cloud terenkripsi untuk foto, video, file ISO, dan arsip berukuran besar. File dienkripsi di PC Anda sebelum diunggah, lalu bisa dibuka lewat aplikasi atau sebagai drive virtual di Windows Explorer. Dibuat dengan Rust dan `gpui-kit`, tanpa Electron atau WebView.
 
 [**Unduh untuk Windows**](https://github.com/ridhansholeh/NusaDisk/releases/latest) · [Panduan singkat](#panduan-setup-singkat) · [Keamanan](SECURITY.md)
 
@@ -28,7 +28,7 @@ NusaDisk adalah aplikasi Windows native dan open source yang mengubah **1 Privat
 
 - **Enkripsi Client-Side Wajib (`NDKB` v1)**: XChaCha20-Poly1305 dengan blok seekable tepat **1 MiB** (sejajar dengan MTProto `upload.getFile`), Argon2id KDF (64 MiB), *per-blob DEK* berbasis BLAKE3, serta Recovery Key Base32 dengan checksum.
 - **Zero-Plaintext & Tanpa Enkripsi Ulang saat Ganti Passphrase**: Root Key dibungkus KEK sehingga penggantian Master Passphrase cukup me-*rewrap* kunci dalam milidetik.
-- **Virtual Drive Windows (`readonly`)**: Berbasis driver native [WinFsp](https://winfsp.dev/) — browse folder instan dari SQLite lokal tanpa request jaringan, dilengkapi **LRU Disk Cache terenkripsi** (default `5 GiB`) dan *sequential read-ahead prefetcher*.
+- **Virtual Drive Windows**: Berbasis driver native [WinFsp](https://winfsp.dev/). Buat folder serta edit, ganti nama, pindahkan, atau hapus file langsung dari Windows Explorer dan aplikasi Anda, atau nyalakan mode hanya baca. Item yang dihapus dan 5 versi lama terakhir dari file yang diedit masuk ke Sampah NusaDisk. File baru yang disalin ke drive dienkripsi di komputer lalu diunggah otomatis, juga bila ukurannya melebihi sisa disk; mengedit file yang sudah diunggah hanya mengunggah ulang bagian yang berubah. Browse folder instan dari SQLite lokal tanpa request jaringan, dilengkapi **LRU Disk Cache terenkripsi** (default `5 GiB`) dan *sequential read-ahead prefetcher*.
 - **Dual Storage Layout**: File `> 32 MiB` dipecah per chunk (maks `1 GiB`), sementara ribuan foto/file kecil `≤ 32 MiB` digabung otomatis ke **Packfile** (`256–512 MiB`) agar aman dari `FLOOD_WAIT`.
 - **Galeri Thumbnail WebP Terenkripsi**: Thumbnail foto dibuat langsung di Rust; thumbnail video menggunakan sidecar **`ffmpeg.exe` (build LGPL minimal)** yang sudah di-bundle otomatis pada paket Installer maupun Portable.
 - **Upload Paralel Multi-Koneksi Zero-Gzip**: Pool koneksi MTProto paralel (default `4`, bisa diatur `1–6`) tanpa overhead Gzip pada payload terenkripsi, plus *resumable part-level* dan telemetri kecepatan live (`MiB/s`).
@@ -82,7 +82,7 @@ Get-FileHash NusaDisk-v*-windows-x64-setup.exe -Algorithm SHA256
 | Crate | Package | Peran |
 | :--- | :--- | :--- |
 | `crates/core` | `nusadisk-core` | Tokio runtime terisolasi, MTProto (`grammers`), kripto `NDKB` v1, packfile, SQLite WAL, thumbnail WebP, DPAPI, auto-updater Minisign |
-| `crates/vfs` | `nusadisk-vfs` | Mount drive Windows `readonly` berbasis `winfsp`, LRU disk cache terenkripsi, sequential read-ahead prefetcher |
+| `crates/vfs` | `nusadisk-vfs` | Mount drive Windows berbasis `winfsp`, LRU disk cache terenkripsi, sequential read-ahead prefetcher |
 | `crates/shared` | `nusadisk-shared` | Tema **Warm Amber / Gold** (Dark & Light), i18n (`id` default, `en`), format helper |
 | `crates/explorer` | `nusadisk-explorer` | Folder Tree, DataTable / Galeri Thumbnail, Breadcrumb, native picker |
 | `crates/transfers` | `nusadisk-transfers` | Antrean transfer resumable, kontrol jeda/lanjut/batal, telemetri kecepatan & `FLOOD_WAIT` |
