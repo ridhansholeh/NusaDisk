@@ -2,7 +2,8 @@ use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nusadisk_core::db::{TransferDirection, TransferStatus};
 use nusadisk_core::staging::{ClaimOutcome, upload_staged_file};
@@ -16,6 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::*;
 use crate::available_drive_letters;
+use crate::drive::PIB;
 
 const ERROR_WRITE_PROTECT: i32 = 19;
 const ERROR_DISK_FULL: i32 = 112;
@@ -23,11 +25,30 @@ const MIB: u64 = 1 << 20;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 
 #[test]
-fn capacity_shows_the_contents_but_never_fills_up() {
-    assert_eq!(display_capacity(0), PIB);
-    assert_eq!(display_capacity(40 << 30), PIB);
-    assert_eq!(display_capacity(PIB), 2 * PIB);
-    assert!(display_capacity(i64::MAX as u64) > i64::MAX as u64);
+fn drive_errors_keep_their_windows_status() {
+    for (err, status) in [
+        (DriveError::NotFound, STATUS_OBJECT_NAME_NOT_FOUND),
+        (DriveError::PathNotFound, STATUS_OBJECT_PATH_NOT_FOUND),
+        (DriveError::Exists, STATUS_OBJECT_NAME_COLLISION),
+        (DriveError::NotEmpty, STATUS_DIRECTORY_NOT_EMPTY),
+        (DriveError::IsDirectory, STATUS_FILE_IS_A_DIRECTORY),
+        (DriveError::NotADirectory, STATUS_NOT_A_DIRECTORY),
+        (DriveError::InvalidName, STATUS_OBJECT_NAME_INVALID),
+        (DriveError::AccessDenied, STATUS_ACCESS_DENIED),
+        (DriveError::IntoItself, STATUS_ACCESS_DENIED),
+        (DriveError::ReadOnly, STATUS_MEDIA_WRITE_PROTECTED),
+        (DriveError::NoSpace, STATUS_DISK_FULL),
+        (DriveError::Busy, STATUS_SHARING_VIOLATION),
+        (DriveError::NotReady, STATUS_DEVICE_NOT_READY),
+        (DriveError::EndOfFile, STATUS_END_OF_FILE),
+        (DriveError::Io, STATUS_UNEXPECTED_IO_ERROR),
+    ] {
+        let sent = FspError::from(err);
+        assert!(
+            matches!(sent, FspError::NTSTATUS(code) if code == status),
+            "{err:?} menjadi {sent:?}"
+        );
+    }
 }
 
 /// Kapasitas total dan ruang kosong seperti yang dilihat Windows.
