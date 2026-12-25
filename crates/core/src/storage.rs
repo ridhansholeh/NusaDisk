@@ -9,13 +9,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::{
-    BLOB_ID_LEN, CIPHERTEXT_BLOCK_SIZE, CryptoError, NONCE_PREFIX_LEN, PLAINTEXT_BLOCK_SIZE,
-    POLY1305_TAG_SIZE, RootKey, block_count_for_plaintext, decrypt_block, derive_blob_dek,
-    encrypt_block, locate_plaintext_offset,
+    BLOB_ID_LEN, BlockLocation, CIPHERTEXT_BLOCK_SIZE, CryptoError, NONCE_PREFIX_LEN,
+    PLAINTEXT_BLOCK_SIZE, POLY1305_TAG_SIZE, RootKey, block_count_for_plaintext, decrypt_block,
+    derive_blob_dek, encrypt_block, locate_plaintext_offset,
 };
 use crate::db::{BlobRecord, DbError, FileExtentRecord, NodeRecord, VaultDb};
 use crate::telegram::{
@@ -1040,48 +1041,54 @@ pub async fn download_file_decrypted(
     Ok(actual_hash)
 }
 
+/// Blok yang diunduh bersamaan saat membaca rentang.
+const PARALLEL_BLOCKS: usize = 4;
+
+/// Isi file beserta blob-nya, supaya pembacaan tidak menahan koneksi database.
+pub(crate) type FileMap = Vec<(FileExtentRecord, BlobRecord)>;
+
+pub(crate) fn load_file_map(db: &VaultDb, node_id: &str) -> Result<FileMap, StorageError> {
+    db.get_file_extents(node_id)?
+        .into_iter()
+        .map(|extent| {
+            let blob = db
+                .get_blob(&extent.blob_id)?
+                .ok_or(StorageError::BlobNotFound)?;
+            Ok((extent, blob))
+        })
+        .collect()
+}
+
 /// Membaca rentang byte `[offset, offset + len)` secara `O(1)` lintas blok dan
 /// lintas extent — hanya mengunduh blok `1 MiB` yang bersinggungan.
-pub async fn read_file_range(
-    db: &VaultDb,
+pub(crate) async fn read_map_range(
+    map: &FileMap,
     transport: &dyn BlobTransport,
     root_key: &RootKey,
     channel: &TelegramChannelInfo,
-    node_id: &str,
     offset: u64,
     len: usize,
 ) -> Result<Vec<u8>, StorageError> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let extents = db.get_file_extents(node_id)?;
-    let mut output = Vec::with_capacity(len);
     let request_end = offset.saturating_add(len as u64);
+    let mut blocks = Vec::new();
     let mut file_cursor: u64 = 0;
-
-    for extent in extents {
+    for (extent, blob) in map {
         let ext_start = file_cursor;
         let ext_end = file_cursor.saturating_add(extent.length);
         file_cursor = ext_end;
-
-        if ext_end <= offset || ext_start >= request_end {
-            continue;
+        let (mut at, end) = (offset.max(ext_start), request_end.min(ext_end));
+        while at < end {
+            let loc = locate_plaintext_offset(extent.blob_offset + (at - ext_start));
+            let take = (PLAINTEXT_BLOCK_SIZE - loc.in_block_offset).min((end - at) as usize);
+            blocks.push((blob, loc, take));
+            at += take as u64;
         }
+    }
 
-        let blob = db
-            .get_blob(&extent.blob_id)?
-            .ok_or(StorageError::BlobNotFound)?;
-        let dek = derive_blob_dek(root_key, &blob.id);
-        let total_blocks = block_count_for_plaintext(blob.plain_size);
-
-        let local_start = offset.saturating_sub(ext_start);
-        let local_end = request_end.min(ext_end).saturating_sub(ext_start);
-        let mut cursor_in_blob = extent.blob_offset + local_start;
-        let mut remaining = (local_end - local_start) as usize;
-
-        while remaining > 0 {
-            let loc = locate_plaintext_offset(cursor_in_blob);
-            let is_final = loc.block_index + 1 == total_blocks;
+    let read = |(blob, loc, take): (&BlobRecord, BlockLocation, usize)| {
+        let blob = blob.clone();
+        async move {
+            let is_final = loc.block_index + 1 == block_count_for_plaintext(blob.plain_size);
             let ct_len = if is_final {
                 (blob.cipher_size - loc.ciphertext_offset) as usize
             } else {
@@ -1091,26 +1098,42 @@ pub async fn read_file_range(
                 .download_ciphertext_block(channel, blob.message_id, loc.ciphertext_offset, ct_len)
                 .await?;
             let pt = decrypt_block(
-                &dek,
+                &derive_blob_dek(root_key, &blob.id),
                 &blob.id,
                 &blob.nonce_prefix,
                 loc.block_index,
                 is_final,
                 &ct,
             )?;
-            let avail = pt.len() - loc.in_block_offset;
-            let take = avail.min(remaining);
-            output.extend_from_slice(&pt[loc.in_block_offset..loc.in_block_offset + take]);
-            cursor_in_blob += take as u64;
-            remaining -= take;
+            pt.get(loc.in_block_offset..loc.in_block_offset + take)
+                .map(<[u8]>::to_vec)
+                .ok_or(StorageError::HashMismatch)
         }
+    };
+    let mut parts = stream::iter(blocks.into_iter().map(read)).buffered(PARALLEL_BLOCKS);
+    let mut output = Vec::with_capacity(len);
+    while let Some(part) = parts.try_next().await? {
+        output.extend_from_slice(&part);
     }
-
     Ok(output)
 }
 
+/// Seperti [`read_map_range`] untuk satu file.
+pub async fn read_file_range(
+    db: &VaultDb,
+    transport: &dyn BlobTransport,
+    root_key: &RootKey,
+    channel: &TelegramChannelInfo,
+    node_id: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, StorageError> {
+    let map = load_file_map(db, node_id)?;
+    read_map_range(&map, transport, root_key, channel, offset, len).await
+}
+
 fn find_node_hash(db: &VaultDb, node_id: &str) -> Result<[u8; 32], StorageError> {
-    if db.is_staged(node_id)? {
+    if db.awaits_first_upload(node_id)? {
         return Err(StorageError::StillUploading);
     }
     db.find_node_blake3_hash(node_id)?

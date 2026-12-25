@@ -1084,7 +1084,7 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsAutoMountLabel => "Pasang otomatis saat vault dibuka",
         TextKey::SettingsReadOnlyMountLabel => "Mode hanya baca",
         TextKey::SettingsReadOnlyMountHint => {
-            "Bila mati, file baru bisa disalin ke drive dan diunggah otomatis, folder dan nama file bisa diubah, dan item yang dihapus masuk ke Sampah. Mengubah isi file yang sudah diunggah belum didukung. Berlaku setelah drive dipasang ulang."
+            "Bila mati, file di drive bisa ditambah, diedit, diganti nama, dan dihapus, lalu diunggah otomatis. Item yang dihapus dan 5 versi lama terakhir dari file yang diedit masuk ke Sampah. Berlaku setelah drive dipasang ulang."
         }
         TextKey::SettingsMinimizeToTrayLabel => "Sembunyikan ke System Tray saat ditutup",
         TextKey::SettingsLaunchAtStartupLabel => "Jalankan bersama Windows",
@@ -1529,7 +1529,7 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsAutoMountLabel => "Auto-mount when vault unlocks",
         TextKey::SettingsReadOnlyMountLabel => "Read-only mode",
         TextKey::SettingsReadOnlyMountHint => {
-            "When off, new files copied to the drive upload automatically, folders and file names can be changed, and deleted items go to the Trash. Editing files that are already uploaded is not supported yet. Takes effect after the drive is mounted again."
+            "When off, files on the drive can be added, edited, renamed, and deleted, and changes upload automatically. Deleted items and the last 5 old versions of an edited file go to the Trash. Takes effect after the drive is mounted again."
         }
         TextKey::SettingsMinimizeToTrayLabel => "Minimize to System Tray on close",
         TextKey::SettingsLaunchAtStartupLabel => "Launch at Windows startup",

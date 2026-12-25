@@ -5,8 +5,12 @@
 //! plaintext hanya ada di RAM. Satu segmen menjadi satu blob Telegram, lalu
 //! segmen lokalnya dihapus. Karena itu file yang lebih besar dari sisa disk tetap
 //! bisa disalin: segmen awal berangkat selagi segmen berikutnya masih ditulis.
+//!
+//! File lama bisa diedit dengan cara yang sama. Hanya bagian yang berubah yang
+//! ditampung dan diunggah; sisanya tetap memakai blob lama. Isi lama tidak
+//! disentuh sampai versi barunya selesai diunggah.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -25,8 +29,13 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{BLOB_ID_LEN, NONCE_PREFIX_LEN, RootKey};
-use crate::db::{DbError, TransferDirection, TransferJobRecord, TransferStatus, VaultDb};
-use crate::storage::{StorageError, encrypt_and_upload_stream_slice};
+use crate::db::{
+    DbError, FileExtentRecord, NodeRecord, StagedContent, TransferDirection, TransferJobRecord,
+    TransferStatus, VaultDb,
+};
+use crate::storage::{
+    FileMap, StorageError, encrypt_and_upload_stream_slice, load_file_map, read_map_range,
+};
 use crate::telegram::{BlobTransport, TelegramChannelInfo, TelegramError};
 use crate::thumbnail::store_photo_thumbnail;
 
@@ -47,6 +56,8 @@ const STAGING_KEY_CONTEXT: &str = "nusadisk-staging-v1";
 /// File baru diunggah setelah sekian detik tertutup, karena banyak aplikasi
 /// menutup lalu langsung membukanya lagi.
 pub const UPLOAD_DELAY_SECS: i64 = 2;
+/// Isi lama yang diunduh sekali jalan saat menyiapkan unggahan.
+const BASE_CHUNK: u64 = 8 * SLOT_SIZE as u64;
 /// Foto yang lebih besar dari ini tidak dibuatkan thumbnail.
 const MAX_THUMBNAIL_SOURCE: u64 = SEGMENT_SIZE;
 
@@ -65,6 +76,8 @@ pub enum StagedRead {
     Local(usize),
     /// Isinya sudah berada di Telegram.
     Uploaded,
+    /// Sekian byte berikutnya belum berubah dari isi lama file.
+    Base(usize),
 }
 
 /// Seluruh file yang belum selesai diunggah.
@@ -83,19 +96,35 @@ pub struct StagedFile {
     state: Mutex<State>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    /// File lama yang dibuka untuk ditulis tetapi belum diubah.
+    Clean,
+    /// Sedang ditulis.
+    Open,
+    /// Selesai ditulis, menunggu atau sedang diunggah.
+    #[default]
+    Closed,
+}
+
 #[derive(Default)]
 struct State {
+    phase: Phase,
     size: u64,
+    /// Panjang isi lama yang masih berlaku untuk bagian yang belum ditulis.
+    base_len: u64,
     /// Byte yang sudah ditulis berurutan dari awal.
     contiguous: u64,
     writers: u32,
     uploading: bool,
+    /// File diubah lagi selagi diunggah, jadi unggahan itu tidak boleh dipakai.
+    restarted: bool,
     /// Segmen boleh berangkat walau file masih ditulis.
     rolling: bool,
     /// Segmen yang sedang diunggah selagi file masih ditulis.
     leaving: Option<u32>,
-    /// Segmen yang sudah berada di Telegram.
-    uploaded: BTreeSet<u32>,
+    /// Segmen yang sudah berada di Telegram; `true` bila memakai blob isi lama.
+    uploaded: BTreeMap<u32, bool>,
     finished: bool,
     discarded: bool,
     hot: Option<Hot>,
@@ -149,29 +178,88 @@ impl Staging {
         root_key: &RootKey,
         node_id: &str,
     ) -> Result<Option<Arc<StagedFile>>, DbError> {
+        self.entry(db, root_key, node_id, None)
+    }
+
+    /// Penampungan untuk menulis ke `node`, yang boleh sudah selesai diunggah.
+    pub fn edit(
+        &self,
+        db: &VaultDb,
+        root_key: &RootKey,
+        node: &NodeRecord,
+    ) -> Result<Option<Arc<StagedFile>>, DbError> {
+        self.entry(db, root_key, &node.id, Some(node.size_bytes))
+    }
+
+    fn entry(
+        &self,
+        db: &VaultDb,
+        root_key: &RootKey,
+        node_id: &str,
+        finished_size: Option<u64>,
+    ) -> Result<Option<Arc<StagedFile>>, DbError> {
         let mut files = self.files();
         if let Some(file) = files.get(node_id) {
             return Ok(Some(Arc::clone(file)));
         }
-        if !db.is_staged(node_id)? {
+        let state = if let Some((size, base_len)) = db.staged_size(node_id)? {
+            State {
+                phase: if db.is_being_written(node_id)? {
+                    Phase::Open
+                } else {
+                    Phase::Closed
+                },
+                size,
+                base_len,
+                contiguous: size,
+                uploaded: db
+                    .staged_segments(node_id)?
+                    .into_iter()
+                    .map(|(extent, reused)| (extent.extent_index, reused))
+                    .collect(),
+                ..State::default()
+            }
+        } else if let Some(size) = finished_size {
+            State::clean(size, 0)
+        } else {
             return Ok(None);
-        }
-        let size = db.get_node(node_id)?.map_or(0, |node| node.size_bytes);
-        let uploaded = db.get_file_extents(node_id)?;
+        };
         let file = Arc::new(StagedFile {
             node_id: node_id.to_owned(),
             dir: self.dir.join(node_id),
             key: staging_key(root_key, node_id),
             used: Arc::clone(&self.used),
-            state: Mutex::new(State {
-                size,
-                contiguous: size,
-                uploaded: uploaded.iter().map(|extent| extent.extent_index).collect(),
-                ..State::default()
-            }),
+            state: Mutex::new(state),
         });
         files.insert(node_id.to_owned(), Arc::clone(&file));
         Ok(Some(file))
+    }
+
+    /// Melepas satu penulis. `true` bila itu yang terakhir dan perubahannya siap
+    /// diunggah.
+    pub fn end_write(
+        &self,
+        file: &Arc<StagedFile>,
+        db: &mut VaultDb,
+        now: i64,
+    ) -> io::Result<bool> {
+        let mut files = self.files();
+        let mut state = file.state();
+        let flushed = file.flush_hot(&mut state);
+        state.writers = state.writers.saturating_sub(1);
+        flushed?;
+        if state.writers > 0 || state.discarded || state.phase == Phase::Closed {
+            return Ok(false);
+        }
+        if state.phase == Phase::Clean {
+            state.finished = true;
+            files.remove(&file.node_id);
+            return Ok(false);
+        }
+        db.close_staged_file(&file.node_id, state.size, state.base_len, now)
+            .map_err(io::Error::other)?;
+        state.phase = Phase::Closed;
+        Ok(true)
     }
 
     pub fn claim(
@@ -187,33 +275,47 @@ impl Staging {
         if state.discarded || state.finished {
             return Ok(ClaimOutcome::Gone);
         }
-        if state.uploading || (state.writers > 0 && !state.rolling) {
+        if state.phase == Phase::Clean {
+            return Ok(ClaimOutcome::Gone);
+        }
+        if state.uploading || (state.phase == Phase::Open && !state.rolling) {
             return Ok(ClaimOutcome::Busy);
         }
         state.uploading = true;
+        state.restarted = false;
         drop(state);
         Ok(ClaimOutcome::Ready(UploadClaim(file)))
     }
 
-    /// Membuang file yang belum pernah selesai ditulis, termasuk segmen yang
-    /// telanjur berada di Telegram.
+    /// Membatalkan tulisan ke `node_id`, termasuk segmen yang telanjur berada di
+    /// Telegram. File baru hilang, file lama kembali ke isi sebelumnya.
     pub fn discard(&self, db: &mut VaultDb, node_id: &str, now: i64) -> Result<(), DbError> {
-        db.purge_nodes(&[node_id.to_owned()], now)?;
-        self.forget(node_id);
+        db.discard_staged_file(node_id, now)?;
+        self.forget(&mut self.files(), node_id);
         Ok(())
     }
 
-    /// Membuang salinan yang terputus karena drive dilepas saat file ditulis.
-    pub fn discard_open_files(&self, db: &mut VaultDb, now: i64) {
+    /// Membereskan file yang masih ditulis saat drive dilepas: yang belum pernah
+    /// selesai ditulis dibatalkan, sisanya disimpan apa adanya.
+    pub fn close_open_files(&self, db: &mut VaultDb, now: i64) {
         let open: Vec<_> = self
             .files()
             .values()
             .filter(|file| file.state().writers > 0)
-            .map(|file| file.node_id.clone())
+            .cloned()
             .collect();
-        for node_id in open {
-            if let Err(err) = self.discard(db, &node_id, now) {
-                tracing::warn!(?err, "failed to discard an interrupted file");
+        for file in open {
+            let unfinished =
+                file.is_open() && db.is_being_written(&file.node_id).unwrap_or_default();
+            let done = if unfinished {
+                self.discard(db, &file.node_id, now)
+                    .map_err(io::Error::other)
+            } else {
+                file.state().writers = 1;
+                self.end_write(&file, db, now).map(drop)
+            };
+            if let Err(err) = done {
+                tracing::warn!(?err, "failed to settle an interrupted file");
             }
         }
     }
@@ -229,38 +331,55 @@ impl Staging {
         });
     }
 
-    /// Dipanggil saat aplikasi mulai: membuang salinan yang terputus karena
-    /// aplikasi berhenti.
+    /// Dipanggil saat aplikasi mulai: membereskan tulisan yang terputus karena
+    /// aplikasi berhenti, seperti [`Self::close_open_files`].
     pub fn recover(&self, db: &mut VaultDb, now: i64) -> Result<(), DbError> {
         for node_id in db.unfinished_staged_files()? {
             self.discard(db, &node_id, now)?;
         }
+        db.close_interrupted_files(now)?;
         self.sweep(db)
     }
 
     /// Menghapus penampungan milik file yang sudah dihapus permanen.
     fn sweep(&self, db: &VaultDb) -> Result<(), DbError> {
-        // Folder didaftar lebih dulu: baris database selalu dibuat sebelum
-        // foldernya, jadi file yang baru dibuat tidak mungkin ikut terhapus.
         for dir in subdirs(&self.dir) {
-            if let Some(node_id) = dir.file_name().and_then(|name| name.to_str())
-                && !db.is_staged(node_id)?
-            {
-                self.forget(node_id);
+            let Some(node_id) = dir.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let mut files = self.files();
+            let clean = files
+                .get(node_id)
+                .is_some_and(|file| file.state().phase == Phase::Clean);
+            if !clean && !db.is_staged(node_id)? {
+                self.forget(&mut files, node_id);
             }
         }
         Ok(())
     }
 
     /// Menghapus isi lokal `node_id`.
-    fn forget(&self, node_id: &str) {
-        let file = self.files().remove(node_id);
+    fn forget(&self, files: &mut HashMap<String, Arc<StagedFile>>, node_id: &str) {
+        let file = files.remove(node_id);
         let mut state = file.as_ref().map(|file| file.state());
         if let Some(state) = state.as_mut() {
             state.discarded = true;
             state.hot = None;
         }
         remove_dir(&self.dir.join(node_id), &self.used);
+    }
+
+    /// Menghapus salinan lokal segmen yang sudah diunggah. Biasanya disimpan sampai
+    /// seluruh file selesai, supaya file masih bisa diubah lagi.
+    pub fn free_uploaded(&self) {
+        for file in self.files().values() {
+            let mut state = file.state();
+            state.rolling = true;
+            let uploaded: Vec<_> = state.uploaded.keys().copied().collect();
+            for segment in uploaded {
+                file.drop_local(&mut state, segment);
+            }
+        }
     }
 
     /// Memasukkan file yang tertutup paling lambat `closed_before` ke antrean
@@ -280,8 +399,15 @@ impl Staging {
             if node.size_bytes == 0 {
                 // Tidak ada isi yang perlu diunggah.
                 let hash = *blake3::hash(&[]).as_bytes();
-                db.finish_staged_file(&node.id, &hash, &mime_of(&node.name), &[])?;
-                self.files().remove(&node.id);
+                let mime = mime_of(&node.name);
+                let content = StagedContent::Segments;
+                let open = self.files().get(&node.id).cloned();
+                match open {
+                    Some(file) => self.finish(&file, || {
+                        db.finish_staged_file(&node.id, &hash, &mime, content, now)
+                    })?,
+                    None => db.finish_staged_file(&node.id, &hash, &mime, content, now)?,
+                };
                 continue;
             }
             db.insert_transfer_job(&new_staged_job(&node.id, &node.name, node.size_bytes, now))?;
@@ -290,14 +416,45 @@ impl Staging {
         Ok(queued)
     }
 
-    /// Dipanggil setelah seluruh isi `file` tercatat di database.
-    pub(crate) fn finish(&self, file: &StagedFile) {
+    /// Menyelesaikan `file` dengan `record`, yang mencatat isinya di database.
+    /// `false` bila file diubah lagi atau dihapus selagi diunggah.
+    pub(crate) fn finish(
+        &self,
+        file: &Arc<StagedFile>,
+        record: impl FnOnce() -> Result<bool, DbError>,
+    ) -> Result<bool, DbError> {
+        let mut files = self.files();
         let mut state = file.state();
-        state.finished = true;
-        state.hot = None;
+        if state.restarted || state.discarded || !record()? {
+            return Ok(false);
+        }
         remove_dir(&file.dir, &file.used);
-        drop(state);
-        self.files().remove(&file.node_id);
+        if state.writers > 0 {
+            // Masih dipegang aplikasi, jadi siap diedit lagi.
+            *state = State {
+                uploading: state.uploading,
+                ..State::clean(state.size, state.writers)
+            };
+        } else {
+            state.finished = true;
+            state.hot = None;
+            files.remove(&file.node_id);
+        }
+        Ok(true)
+    }
+}
+
+impl State {
+    /// File yang seluruh isinya sudah di Telegram.
+    fn clean(size: u64, writers: u32) -> Self {
+        Self {
+            phase: Phase::Clean,
+            size,
+            base_len: size,
+            contiguous: size,
+            writers,
+            ..Self::default()
+        }
     }
 }
 
@@ -352,24 +509,73 @@ impl StagedFile {
         self.state().size
     }
 
-    /// Mendaftarkan penulis baru; `false` bila file sedang atau sudah diunggah.
+    /// Mendaftarkan penulis baru; `false` bila file baru saja selesai atau dihapus
+    /// dan harus diambil ulang dari [`Staging`].
     pub fn begin_write(&self) -> bool {
         let mut state = self.state();
-        if state.uploading || state.finished || state.discarded || !state.uploaded.is_empty() {
+        if state.finished || state.discarded {
             return false;
         }
         state.writers += 1;
         true
     }
 
-    /// Melepas satu penulis. `true` bila itu yang terakhir dan isinya sudah aman
-    /// di disk.
-    pub fn end_write(&self) -> io::Result<bool> {
+    /// Apakah file sedang diubah.
+    pub fn is_open(&self) -> bool {
+        self.state().phase == Phase::Open
+    }
+
+    /// Dipanggil sebelum mengubah isi atau ukuran file. Unggahan versi sebelumnya
+    /// yang belum selesai diulang dari awal setelah file ditutup lagi.
+    pub fn begin_change(&self, db: &mut VaultDb, now: i64) -> io::Result<()> {
         let mut state = self.state();
-        let flushed = self.flush_hot(&mut state);
-        state.writers = state.writers.saturating_sub(1);
-        flushed?;
-        Ok(state.writers == 0 && !state.discarded)
+        if state.discarded || state.finished {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        match state.phase {
+            Phase::Open => return Ok(()),
+            Phase::Clean => {
+                // Sisa versi sebelumnya yang gagal terhapus tidak boleh terbaca.
+                remove_dir(&self.dir, &self.used);
+                if self.dir.exists() {
+                    return Err(busy());
+                }
+            }
+            Phase::Closed => {
+                let gone = |(segment, reused): (&u32, &bool)| {
+                    !reused && !self.segment_path(*segment).exists()
+                };
+                if state.uploaded.iter().any(gone) {
+                    return Err(busy());
+                }
+            }
+        }
+        db.open_staged_file(&self.node_id, now)
+            .map_err(io::Error::other)?;
+        state.restarted |= state.uploading;
+        state.uploaded.clear();
+        state.leaving = None;
+        state.rolling = false;
+        state.phase = Phase::Open;
+        Ok(())
+    }
+
+    /// Apakah unggahan yang sedang berjalan tidak lagi berguna.
+    pub(crate) fn is_superseded(&self) -> bool {
+        let state = self.state();
+        state.restarted || state.discarded
+    }
+
+    /// Mencatat hasil unggahan bila file belum diubah lagi sejak itu.
+    fn commit(
+        &self,
+        record: impl FnOnce(&mut State) -> Result<bool, DbError>,
+    ) -> Result<bool, DbError> {
+        let mut state = self.state();
+        if state.restarted || state.discarded {
+            return Ok(false);
+        }
+        record(&mut state)
     }
 
     /// Mengizinkan segmen yang sudah penuh diunggah sebelum file selesai ditulis.
@@ -387,6 +593,9 @@ impl StagedFile {
         let mut state = self.state();
         let end = start + buf.len() as u64;
         self.ensure_local(&state, start, end)?;
+        if self.partial_base(&state, start, end)?.is_some() {
+            return Err(io::Error::other("old content of the file is not loaded"));
+        }
         let mut offset = start;
         while !buf.is_empty() {
             let (slot, at) = locate(offset);
@@ -427,7 +636,12 @@ impl StagedFile {
             if at >= state.size {
                 break;
             }
-            if state.finished || state.uploaded.contains(&segment_of(at)) {
+            let segment = segment_of(at);
+            let remote = match state.uploaded.get(&segment) {
+                Some(false) => !self.segment_path(segment).exists(),
+                _ => state.finished,
+            };
+            if remote {
                 if done == 0 {
                     return Ok(StagedRead::Uploaded);
                 }
@@ -436,9 +650,20 @@ impl StagedFile {
             let (slot, in_slot) = locate(at);
             let left = usize::try_from(state.size - at).unwrap_or(usize::MAX);
             let len = (buf.len() - done).min(SLOT_SIZE - in_slot).min(left);
+            let out = &mut buf[done..done + len];
+            if !self.has_slot(&state, slot)? {
+                if at < state.base_len {
+                    if done == 0 {
+                        return Ok(StagedRead::Base(len.min((state.base_len - at) as usize)));
+                    }
+                    break;
+                }
+                out.fill(0);
+                done += len;
+                continue;
+            }
             let data = &self.load_hot(&mut state, slot)?.data;
             let stored = data.len().saturating_sub(in_slot).min(len);
-            let out = &mut buf[done..done + len];
             if stored > 0 {
                 out[..stored].copy_from_slice(&data[in_slot..in_slot + stored]);
             }
@@ -456,7 +681,7 @@ impl StagedFile {
             self.flush_hot(&mut state)?;
             state.hot = None;
             let (slot, keep) = locate(size);
-            let mut data = self.load_slot(slot)?;
+            let mut data = self.load_slot(slot)?.unwrap_or_default();
             data.truncate(keep);
             let segment = segment_of(size);
             for later in segment + 1..=segment_of(state.size) {
@@ -477,6 +702,7 @@ impl StagedFile {
                 self.store_slot(slot, &data)?;
             }
             state.contiguous = state.contiguous.min(size);
+            state.base_len = state.base_len.min(size);
         }
         state.size = size;
         Ok(())
@@ -499,12 +725,99 @@ impl StagedFile {
                 .is_some_and(|segment| range.contains(&segment))
             || state.uploaded.range(range).next().is_some()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "this part of the file has already been uploaded",
-            ));
+            return Err(busy());
         }
         Ok(())
+    }
+
+    /// Panjang isi lama yang masih berlaku.
+    pub fn base_len(&self) -> u64 {
+        self.state().base_len
+    }
+
+    /// Letak isi lama (offset, panjang) yang harus dimuat lewat
+    /// [`Self::fill_base`] sebelum `start..end` boleh ditulis.
+    pub fn missing_base(&self, start: u64, end: u64) -> io::Result<Option<(u64, usize)>> {
+        self.partial_base(&self.state(), start, end)
+    }
+
+    /// Hanya slot pertama dan terakhir yang bisa tertulis sebagian.
+    fn partial_base(
+        &self,
+        state: &State,
+        start: u64,
+        end: u64,
+    ) -> io::Result<Option<(u64, usize)>> {
+        if state.base_len == 0 || start >= end {
+            return Ok(None);
+        }
+        for slot in [locate(start).0, locate(end - 1).0] {
+            let (from, to) = base_in_slot(state, slot);
+            let covered = from >= to || (start <= from && end >= to);
+            if !covered && !self.has_slot(state, slot)? {
+                return Ok(Some((from, (to - from) as usize)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Menyimpan isi lama yang dimulai di awal slot `offset`. Slot yang sudah ada
+    /// isinya tidak ditimpa.
+    pub fn fill_base(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let state = self.state();
+        if state.finished || state.discarded {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        for (slot, data) in (locate(offset).0..).zip(data.chunks(SLOT_SIZE)) {
+            let (from, to) = base_in_slot(&state, slot);
+            let len = data.len().min(to.saturating_sub(from) as usize);
+            if len > 0 && !self.has_slot(&state, slot)? {
+                self.store_slot(slot, &data[..len])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Isi lama di `segment` yang belum ada di penampungan, paling banyak
+    /// [`BASE_CHUNK`] sekaligus.
+    fn next_missing(&self, segment: u32) -> io::Result<Option<(u64, usize)>> {
+        let state = self.state();
+        let first = u64::from(segment) * SLOTS_PER_SEGMENT;
+        let mut found: Option<(u64, u64)> = None;
+        for slot in first..first + SLOTS_PER_SEGMENT {
+            let (from, to) = base_in_slot(&state, slot);
+            let missing = from < to && !self.has_slot(&state, slot)?;
+            found = match (found, missing) {
+                (None, true) => Some((from, to)),
+                (Some((start, _)), true) if to - start <= BASE_CHUNK => Some((start, to)),
+                (Some(_), _) => break,
+                (None, false) => None,
+            };
+        }
+        Ok(found.map(|(from, to)| (from, (to - from) as usize)))
+    }
+
+    /// Apakah seluruh `segment` masih sama dengan isi lama.
+    fn is_unchanged(&self, segment: u32) -> bool {
+        let state = self.state();
+        let start = u64::from(segment) * SEGMENT_SIZE;
+        (start + SEGMENT_SIZE).min(state.size) <= state.base_len
+            && !state
+                .hot
+                .as_ref()
+                .is_some_and(|hot| hot.segment() == segment)
+            && !self.segment_path(segment).exists()
+    }
+
+    fn drop_local(&self, state: &mut State, segment: u32) {
+        if state
+            .hot
+            .as_ref()
+            .is_some_and(|hot| hot.segment() == segment)
+        {
+            state.hot = None;
+        }
+        self.remove_segment(segment);
     }
 
     fn segment_path(&self, segment: u32) -> PathBuf {
@@ -532,7 +845,7 @@ impl StagedFile {
             self.flush_hot(state)?;
             state.hot = Some(Hot {
                 slot,
-                data: self.load_slot(slot)?,
+                data: self.load_slot(slot)?.unwrap_or_default(),
                 dirty: false,
             });
         }
@@ -579,22 +892,33 @@ impl StagedFile {
         written
     }
 
-    /// Isi satu slot; kosong bila belum pernah ditulis.
-    fn load_slot(&self, slot: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+    fn has_slot(&self, state: &State, slot: u64) -> io::Result<bool> {
+        Ok(state.hot.as_ref().is_some_and(|hot| hot.slot == slot)
+            || self.open_slot(slot)?.is_some())
+    }
+
+    /// Berkas segmen yang siap membaca isi `slot`, beserta header-nya; `None` bila
+    /// belum pernah ditulis.
+    fn open_slot(&self, slot: u64) -> io::Result<Option<(File, [u8; SLOT_HEADER])>> {
         let mut file = match File::open(self.segment_path((slot / SLOTS_PER_SEGMENT) as u32)) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Zeroizing::default()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             file => file?,
         };
         let start = (slot % SLOTS_PER_SEGMENT) * SLOT_ON_DISK;
         if start >= file.metadata()?.len() {
-            return Ok(Zeroizing::default());
+            return Ok(None);
         }
         file.seek(SeekFrom::Start(start))?;
         let mut header = [0u8; SLOT_HEADER];
         file.read_exact(&mut header)?;
-        if header == [0u8; SLOT_HEADER] {
-            return Ok(Zeroizing::default());
-        }
+        Ok((header != [0u8; SLOT_HEADER]).then_some((file, header)))
+    }
+
+    /// Isi satu slot; `None` bila belum pernah ditulis.
+    fn load_slot(&self, slot: u64) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some((mut file, header)) = self.open_slot(slot)? else {
+            return Ok(None);
+        };
         let (mut nonce, mut len) = ([0u8; NONCE_LEN], [0u8; 4]);
         nonce.copy_from_slice(&header[..NONCE_LEN]);
         len.copy_from_slice(&header[NONCE_LEN..]);
@@ -612,7 +936,7 @@ impl StagedFile {
                     aad: &self.aad(slot),
                 },
             )
-            .map(Zeroizing::new)
+            .map(|data| Some(Zeroizing::new(data)))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "staged data is damaged"))
     }
 
@@ -623,8 +947,7 @@ impl StagedFile {
         let mut reader = self.reader();
         reader.seek(SeekFrom::Start(start))?;
         let mut reader = reader.take(SEGMENT_SIZE);
-        let mut hasher = Hasher::new();
-        hasher.set_input_offset(start);
+        let mut hasher = segment_hasher(segment);
         let mut buf = Zeroizing::new(vec![0u8; SLOT_SIZE]);
         loop {
             match reader.read(&mut buf)? {
@@ -632,11 +955,7 @@ impl StagedFile {
                 len => hasher.update(&buf[..len]),
             };
         }
-        Ok(if size <= SEGMENT_SIZE {
-            *hasher.finalize().as_bytes()
-        } else {
-            hasher.finalize_non_root()
-        })
+        Ok(finish_segment(&hasher, size))
     }
 
     pub fn reader(self: &Arc<Self>) -> StagedReader {
@@ -660,7 +979,9 @@ impl Read for StagedReader {
                 self.pos += len as u64;
                 Ok(len)
             }
-            StagedRead::Uploaded => Err(io::Error::other("staged data is no longer local")),
+            StagedRead::Uploaded | StagedRead::Base(_) => {
+                Err(io::Error::other("staged data is not local"))
+            }
         }
     }
 }
@@ -680,12 +1001,144 @@ impl Seek for StagedReader {
 /// Segmen berikutnya yang boleh diunggah. Selama file masih ditulis, segmen
 /// pertama ditahan karena banyak format menulis ulang header di akhir.
 fn next_segment(state: &State) -> Option<u32> {
-    let mut range = if state.writers > 0 {
+    let mut range = if state.phase == Phase::Open {
         1..(state.contiguous / SEGMENT_SIZE) as u32
     } else {
         0..segment_count(state.size)
     };
-    range.find(|segment| !state.uploaded.contains(segment))
+    range.find(|segment| !state.uploaded.contains_key(segment))
+}
+
+impl Hot {
+    fn segment(&self) -> u32 {
+        (self.slot / SLOTS_PER_SEGMENT) as u32
+    }
+}
+
+/// Bagian slot yang masih diisi oleh isi lama file.
+fn base_in_slot(state: &State, slot: u64) -> (u64, u64) {
+    let start = slot * SLOT_SIZE as u64;
+    (start, (start + SLOT_SIZE as u64).min(state.base_len))
+}
+
+fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "this part of the file has already been uploaded",
+    )
+}
+
+fn segment_hasher(segment: u32) -> Hasher {
+    let mut hasher = Hasher::new();
+    hasher.set_input_offset(u64::from(segment) * SEGMENT_SIZE);
+    hasher
+}
+
+fn finish_segment(hasher: &Hasher, size: u64) -> ChainingValue {
+    if size <= SEGMENT_SIZE {
+        *hasher.finalize().as_bytes()
+    } else {
+        hasher.finalize_non_root()
+    }
+}
+
+/// Isi lama satu file yang sedang diedit, dibaca dari Telegram.
+struct Base<'a> {
+    map: FileMap,
+    transport: &'a dyn BlobTransport,
+    root_key: &'a RootKey,
+    channel: &'a TelegramChannelInfo,
+    should_abort: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+impl Base<'_> {
+    async fn read(&self, offset: u64, len: usize) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        if (self.should_abort)() {
+            return Err(StorageError::Telegram(TelegramError::Cancelled));
+        }
+        let (transport, key, channel) = (self.transport, self.root_key, self.channel);
+        let data = read_map_range(&self.map, transport, key, channel, offset, len).await?;
+        if data.len() != len {
+            return Err(StorageError::BlobNotFound);
+        }
+        Ok(Zeroizing::new(data))
+    }
+
+    /// Melengkapi segmen yang baru berubah sebagian.
+    async fn fill(&self, file: &StagedFile, segment: u32) -> Result<(), StorageError> {
+        while let Some((offset, len)) = file.next_missing(segment)? {
+            file.fill_base(offset, &self.read(offset, len).await?)?;
+        }
+        Ok(())
+    }
+
+    async fn hash(&self, file: &Arc<StagedFile>, segment: u32) -> Result<[u8; 32], StorageError> {
+        if !file.is_unchanged(segment) {
+            self.fill(file, segment).await?;
+            let source = Arc::clone(file);
+            return blocking(move || Ok(source.hash_segment(segment)?)).await;
+        }
+        let size = file.size();
+        let mut hasher = segment_hasher(segment);
+        let mut offset = u64::from(segment) * SEGMENT_SIZE;
+        let end = (offset + SEGMENT_SIZE).min(size);
+        while offset < end {
+            let len = (end - offset).min(BASE_CHUNK);
+            hasher.update(&self.read(offset, len as usize).await?);
+            offset += len;
+        }
+        Ok(finish_segment(&hasher, size))
+    }
+
+    /// Letak `segment` di dalam satu blob lama, bila seluruhnya masih sama.
+    // ponytail: segmen yang terbelah dua blob (sekali per 1 GiB) diunggah ulang.
+    fn reusable(&self, file: &StagedFile, segment: u32) -> Option<FileExtentRecord> {
+        if !file.is_unchanged(segment) {
+            return None;
+        }
+        let start = u64::from(segment) * SEGMENT_SIZE;
+        let end = (start + SEGMENT_SIZE).min(file.size());
+        let mut from = 0;
+        for (extent, _) in &self.map {
+            let to = from + extent.length;
+            if from <= start && end <= to {
+                return Some(FileExtentRecord {
+                    extent_index: segment,
+                    blob_offset: extent.blob_offset + (start - from),
+                    length: end - start,
+                    ..extent.clone()
+                });
+            }
+            from = to;
+        }
+        None
+    }
+}
+
+/// Mengunduh isi lama yang belum ada di penampungan, supaya `file` bisa dibaca
+/// sebagai aliran biasa.
+pub(crate) async fn fetch_base(
+    db_path: &Path,
+    transport: &dyn BlobTransport,
+    root_key: &RootKey,
+    channel: &TelegramChannelInfo,
+    file: &StagedFile,
+    should_abort: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), StorageError> {
+    if file.base_len() == 0 {
+        return Ok(());
+    }
+    let base = Base {
+        map: load_file_map(&VaultDb::open_existing(db_path)?, file.node_id())?,
+        transport,
+        root_key,
+        channel,
+        should_abort,
+    };
+    for segment in 0..segment_count(file.size()) {
+        base.fill(file, segment).await?;
+    }
+    Ok(())
 }
 
 pub struct StagedUpload {
@@ -710,7 +1163,24 @@ pub async fn upload_staged_file(
     const CANCELLED: StorageError = StorageError::Telegram(TelegramError::Cancelled);
     let file = claim.file();
     let node_id = file.node_id();
-    let mut hashes = VaultDb::open_existing(db_path)?.staged_segment_hashes(node_id)?;
+    let should_abort: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let file = Arc::clone(file);
+        Arc::new(move || should_abort() || file.is_superseded())
+    };
+    let (mut hashes, map) = {
+        let db = VaultDb::open_existing(db_path)?;
+        (
+            db.staged_segment_hashes(node_id)?,
+            load_file_map(&db, node_id)?,
+        )
+    };
+    let base = Base {
+        map,
+        transport,
+        root_key,
+        channel,
+        should_abort: should_abort.as_ref(),
+    };
     let mut looked_for_duplicate = false;
 
     loop {
@@ -719,33 +1189,25 @@ pub async fn upload_staged_file(
         }
         let (segment, writing, size, untouched) = {
             let mut state = file.state();
-            if state.discarded {
-                return Err(CANCELLED);
-            }
             let segment = next_segment(&state);
-            let writing = state.writers > 0;
+            let writing = state.phase == Phase::Open;
             state.leaving = segment.filter(|_| writing);
             (segment, writing, state.size, state.uploaded.is_empty())
         };
 
         if !writing && untouched && !looked_for_duplicate {
             looked_for_duplicate = true;
-            let (source, abort) = (Arc::clone(file), Arc::clone(&should_abort));
-            hashes = blocking(move || {
-                let hash = |segment| match abort() {
-                    true => Err(CANCELLED),
-                    false => Ok((segment, source.hash_segment(segment)?)),
-                };
-                (0..segment_count(size)).map(hash).collect()
-            })
-            .await?;
+            for segment in 0..segment_count(size) {
+                if should_abort() {
+                    return Err(CANCELLED);
+                }
+                hashes.insert(segment, base.hash(file, segment).await?);
+            }
             let hash = file_hash(node_id, &hashes, size)?;
-            let mut db = VaultDb::open_existing(db_path)?;
-            store_staged_thumbnail(&db, root_key, file, now);
-            if let Some(source) = db.find_active_file_by_hash(&hash)? {
-                let mime = staged_mime(&db, node_id)?;
-                db.finish_staged_as_copy(node_id, &source.id, &hash, &mime)?;
-                staging.finish(file);
+            let source = VaultDb::open_existing(db_path)?.find_active_file_by_hash(&hash)?;
+            if let Some(source) = source {
+                let content = StagedContent::SameAs(&source.id);
+                finish_upload(db_path, staging, root_key, file, &hash, content, now)?;
                 on_progress(size);
                 return Ok(StagedUpload {
                     hash,
@@ -760,12 +1222,8 @@ pub async fn upload_staged_file(
                 continue;
             }
             let hash = file_hash(node_id, &hashes, size)?;
-            let mut db = VaultDb::open_existing(db_path)?;
-            let mime = staged_mime(&db, node_id)?;
-            if !db.finish_staged_file(node_id, &hash, &mime, &[])? {
-                return Err(CANCELLED);
-            }
-            staging.finish(file);
+            let content = StagedContent::Segments;
+            finish_upload(db_path, staging, root_key, file, &hash, content, now)?;
             return Ok(StagedUpload {
                 hash,
                 deduplicated: false,
@@ -774,76 +1232,118 @@ pub async fn upload_staged_file(
 
         let hash = match hashes.get(&segment) {
             Some(hash) => *hash,
-            None => {
-                let source = Arc::clone(file);
-                blocking(move || Ok(source.hash_segment(segment)?)).await?
+            None => base.hash(file, segment).await?,
+        };
+        let reused = base.reusable(file, segment);
+        let (blob, extent) = if let Some(extent) = &reused {
+            (None, extent.clone())
+        } else {
+            let start = u64::from(segment) * SEGMENT_SIZE;
+            let len = (size - start).min(SEGMENT_SIZE);
+            let sent = file.state().uploaded.len() as u64 * SEGMENT_SIZE;
+            let total_progress = Arc::clone(&on_progress);
+            let (mut blob_id, mut nonce_prefix) = ([0u8; BLOB_ID_LEN], [0u8; NONCE_PREFIX_LEN]);
+            rand::fill(&mut blob_id);
+            rand::fill(&mut nonce_prefix);
+            let uploaded = encrypt_and_upload_stream_slice(
+                transport,
+                root_key,
+                channel,
+                Box::new(file.reader()),
+                start,
+                len,
+                segment,
+                blob_id,
+                nonce_prefix,
+                now,
+                None,
+                Arc::new(move |done| total_progress(sent + done.min(len))),
+                Arc::clone(&should_abort),
+            )
+            .await;
+            match uploaded {
+                Ok((blob, extent)) => (Some(blob), extent),
+                // Isinya berubah selagi dibaca.
+                Err(_) if file.is_superseded() => return Err(CANCELLED),
+                Err(err) => return Err(err),
             }
         };
-        let start = u64::from(segment) * SEGMENT_SIZE;
-        let len = (size - start).min(SEGMENT_SIZE);
-        let sent = file.state().uploaded.len() as u64 * SEGMENT_SIZE;
-        let total_progress = Arc::clone(&on_progress);
-        let (mut blob_id, mut nonce_prefix) = ([0u8; BLOB_ID_LEN], [0u8; NONCE_PREFIX_LEN]);
-        rand::fill(&mut blob_id);
-        rand::fill(&mut nonce_prefix);
-        let (blob, extent) = encrypt_and_upload_stream_slice(
-            transport,
-            root_key,
-            channel,
-            Box::new(file.reader()),
-            start,
-            len,
-            segment,
-            blob_id,
-            nonce_prefix,
-            now,
-            None,
-            Arc::new(move |done| total_progress(sent + done.min(len))),
-            Arc::clone(&should_abort),
-        )
-        .await?;
 
-        if !VaultDb::open_existing(db_path)?.add_staged_segment(node_id, &blob, &extent, &hash)? {
+        let mut db = VaultDb::open_existing(db_path)?;
+        let saved = file.commit(|state| {
+            let saved = db.add_staged_segment(node_id, blob.as_ref(), &extent, &hash)?;
+            state.uploaded.insert(segment, reused.is_some());
+            state.leaving = None;
+            if state.rolling {
+                file.drop_local(state, segment);
+            }
+            Ok(saved)
+        })?;
+        if !saved {
+            if let Some(blob) = &blob {
+                db.forget_uploaded_blob(blob)?;
+            }
             return Err(CANCELLED);
         }
         hashes.insert(segment, hash);
-        let mut state = file.state();
-        state.uploaded.insert(segment);
-        state.leaving = None;
-        if state
-            .hot
-            .as_ref()
-            .is_some_and(|hot| hot.slot / SLOTS_PER_SEGMENT == u64::from(segment))
-        {
-            state.hot = None;
-        }
-        file.remove_segment(segment);
     }
 }
 
+fn finish_upload(
+    db_path: &Path,
+    staging: &Staging,
+    root_key: &RootKey,
+    file: &Arc<StagedFile>,
+    hash: &[u8; 32],
+    content: StagedContent<'_>,
+    now: i64,
+) -> Result<(), StorageError> {
+    let mut db = VaultDb::open_existing(db_path)?;
+    if !finish_staged(&mut db, staging, root_key, file, hash, content, now)? {
+        return Err(StorageError::Telegram(TelegramError::Cancelled));
+    }
+    Ok(())
+}
+
+/// Mencatat bahwa seluruh isi `file` kini di Telegram dan membuat thumbnail-nya.
+/// `false` bila file diubah lagi atau dihapus selagi diunggah.
+pub(crate) fn finish_staged(
+    db: &mut VaultDb,
+    staging: &Staging,
+    root_key: &RootKey,
+    file: &Arc<StagedFile>,
+    hash: &[u8; 32],
+    content: StagedContent<'_>,
+    now: i64,
+) -> Result<bool, DbError> {
+    let node_id = file.node_id();
+    let mime = staged_mime(db, node_id)?;
+    let photo = staged_photo(file, &mime);
+    let done = staging.finish(file, || {
+        db.finish_staged_file(node_id, hash, &mime, content, now)
+    })?;
+    if let (Some(photo), true) = (photo, done) {
+        store_photo_thumbnail(db, root_key, node_id, &photo, now);
+    }
+    Ok(done)
+}
+
 /// Nama bisa sudah diganti sejak file dibuat, jadi jenisnya dilihat di akhir.
-pub(crate) fn staged_mime(db: &VaultDb, node_id: &str) -> Result<String, DbError> {
+fn staged_mime(db: &VaultDb, node_id: &str) -> Result<String, DbError> {
     let node = db.get_node(node_id)?;
     Ok(mime_of(&node.map(|node| node.name).unwrap_or_default()))
 }
 
-/// Thumbnail foto dibuat dari RAM. Video dilewati karena `ffmpeg` membutuhkan
-/// file tak terenkripsi di disk.
-pub(crate) fn store_staged_thumbnail(
-    db: &VaultDb,
-    root_key: &RootKey,
-    file: &Arc<StagedFile>,
-    now: i64,
-) {
+/// Isi foto untuk dibuatkan thumbnail dari RAM. Video dilewati karena `ffmpeg`
+/// membutuhkan file tak terenkripsi di disk.
+fn staged_photo(file: &Arc<StagedFile>, mime: &str) -> Option<Zeroizing<Vec<u8>>> {
     let size = file.size();
-    let is_photo = staged_mime(db, file.node_id()).is_ok_and(|mime| mime.starts_with("image/"));
-    if size > MAX_THUMBNAIL_SOURCE || !is_photo {
-        return;
+    if size > MAX_THUMBNAIL_SOURCE || !mime.starts_with("image/") {
+        return None;
     }
     let mut photo = Zeroizing::new(Vec::with_capacity(size as usize));
-    if file.reader().read_to_end(&mut photo).is_ok() {
-        store_photo_thumbnail(db, root_key, file.node_id(), &photo, now);
-    }
+    file.reader().read_to_end(&mut photo).ok()?;
+    Some(photo)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -984,11 +1484,79 @@ mod tests {
             self.staging.get(&self.db, &self.key, id).unwrap().unwrap()
         }
 
-        fn close(&mut self, file: &StagedFile) {
-            assert!(file.end_write().unwrap());
-            self.db
-                .close_staged_file(file.node_id(), file.size(), 100)
-                .unwrap();
+        fn close(&mut self, file: &Arc<StagedFile>) {
+            assert!(self.staging.end_write(file, &mut self.db, 100).unwrap());
+        }
+
+        /// Membuka file yang sudah ada untuk ditulis, seperti yang dilakukan drive.
+        fn open(&mut self, id: &str) -> Arc<StagedFile> {
+            let node = self.db.get_node(id).unwrap().unwrap();
+            let file = self.staging.edit(&self.db, &self.key, &node).unwrap();
+            let file = file.unwrap();
+            assert!(file.begin_write());
+            file
+        }
+
+        async fn write(&mut self, file: &StagedFile, bytes: &[u8], offset: u64) {
+            file.begin_change(&mut self.db, 200).unwrap();
+            let end = offset + bytes.len() as u64;
+            while let Some((from, len)) = file.missing_base(offset, end).unwrap() {
+                file.fill_base(from, &self.old(file, from, len).await)
+                    .unwrap();
+            }
+            file.write_at(bytes, offset).unwrap();
+        }
+
+        async fn old(&self, file: &StagedFile, offset: u64, len: usize) -> Vec<u8> {
+            let map = load_file_map(&self.db, file.node_id()).unwrap();
+            let telegram = self.transport.as_ref();
+            read_map_range(&map, telegram, &self.key, &self.channel, offset, len)
+                .await
+                .unwrap()
+        }
+
+        /// Isi file seperti yang terlihat di drive.
+        async fn view(&self, file: &StagedFile) -> Vec<u8> {
+            let mut out = vec![0; file.size() as usize];
+            let mut done = 0;
+            while done < out.len() {
+                done += match file.read_at(&mut out[done..], done as u64).unwrap() {
+                    StagedRead::Local(len) => len,
+                    StagedRead::Base(len) => {
+                        let old = self.old(file, done as u64, len).await;
+                        out[done..done + len].copy_from_slice(&old);
+                        len
+                    }
+                    StagedRead::Uploaded => panic!("belum diunggah"),
+                };
+            }
+            out
+        }
+
+        async fn save(&mut self, id: &str, bytes: &[u8]) {
+            let file = self.open(id);
+            file.begin_change(&mut self.db, 200).unwrap();
+            file.set_len(0).unwrap();
+            self.write(&file, bytes, 0).await;
+            self.close(&file);
+            let claim = self.claim(id);
+            self.upload(&claim, || false).await.unwrap();
+        }
+
+        async fn uploaded(&mut self, name: &str, bytes: &[u8]) -> String {
+            let id = self.add(name, bytes);
+            let claim = self.claim(&id);
+            self.upload(&claim, || false).await.unwrap();
+            id
+        }
+
+        fn versions(&self) -> Vec<NodeRecord> {
+            let trash = self.db.list_trashed_nodes(None).unwrap();
+            trash.into_iter().map(|item| item.node).collect()
+        }
+
+        fn deletes(&self) -> usize {
+            self.db.count_pending_telegram_deletes().unwrap()
         }
 
         fn add(&mut self, name: &str, content: &[u8]) -> String {
@@ -1184,11 +1752,8 @@ mod tests {
                 file.read_at(&mut out, SEGMENT_SIZE).unwrap(),
                 StagedRead::Uploaded
             );
-            assert!(file.end_write().unwrap());
-            VaultDb::open(&db_path)
-                .unwrap()
-                .close_staged_file(&id, file.size(), 100)
-                .unwrap();
+            let mut db = VaultDb::open(&db_path).unwrap();
+            assert!(vault.staging.end_write(&file, &mut db, 100).unwrap());
             most
         };
         let (most, done) = tokio::join!(write, vault.upload(&claim, || false));
@@ -1211,7 +1776,6 @@ mod tests {
         let stop = move || !file.state().uploaded.is_empty();
         assert!(vault.upload(&claim, stop).await.is_err());
         drop(claim);
-        assert!(!vault.get(&id).begin_write());
 
         vault.staging = Arc::new(Staging::new(vault.dir.join("staging")));
         vault.staging.recover(&mut vault.db, 300).unwrap();
@@ -1453,10 +2017,292 @@ mod tests {
         assert_eq!(queue(&mut vault, 100), 1);
 
         // Dibuka untuk ditulis lagi: job lamanya ditarik.
-        assert!(vault.get(&id).begin_write());
-        vault.db.reopen_staged_file(&id).unwrap();
+        vault.open(&id).begin_change(&mut vault.db, 200).unwrap();
         assert_eq!(vault.db.list_transfer_jobs(10).unwrap().len(), 1);
         assert_eq!(queue(&mut vault, 100), 0);
+    }
+
+    #[tokio::test]
+    async fn edits_keep_the_old_version_and_upload_only_what_changed() {
+        let mut vault = Vault::new();
+        let mut model = random(4 * SEG + 1000);
+        let old = model.clone();
+        let id = vault.uploaded("besar.bin", &old).await;
+        let before = vault.db.get_node(&id).unwrap().unwrap();
+        assert_eq!(vault.db.vault_stats().unwrap().telegram_blob_count, 5);
+
+        // Dibuka untuk ditulis tetapi tidak diubah: tidak terjadi apa-apa.
+        let file = vault.open(&id);
+        assert!(!vault.staging.end_write(&file, &mut vault.db, 200).unwrap());
+        assert!(!vault.db.is_staged(&id).unwrap());
+
+        // Tulisan kecil di segmen ke-2, melintasi batas slot.
+        let file = vault.open(&id);
+        let at = SEG + SLOT_SIZE - 3;
+        vault.write(&file, b"BERUBAH", at as u64).await;
+        model[at..at + 7].copy_from_slice(b"BERUBAH");
+        assert!(vault.view(&file).await == model);
+        // Hanya dua slot yang tersimpan di komputer.
+        assert!(vault.staging.used_bytes() <= 2 * SLOT_ON_DISK);
+        vault.close(&file);
+
+        // Sampai selesai diunggah, aplikasi tetap memakai isi lama.
+        assert!(vault.download(&id).await == old);
+        assert_eq!(
+            vault.db.get_node(&id).unwrap().unwrap().blake3_hash,
+            before.blake3_hash
+        );
+        // Unggahan dilanjutkan setelah aplikasi dimulai ulang.
+        vault.staging = Arc::new(Staging::new(vault.dir.join("staging")));
+        vault.staging.recover(&mut vault.db, 300).unwrap();
+        let claim = vault.claim(&id);
+        let done = vault.upload(&claim, || false).await.unwrap();
+        assert_eq!(done.hash, *blake3::hash(&model).as_bytes());
+        assert!(vault.download(&id).await == model);
+        assert_eq!(vault.db.vault_stats().unwrap().telegram_blob_count, 6);
+        assert_eq!((vault.staging.used_bytes(), vault.disk_bytes()), (0, 0));
+
+        // Isi lama utuh di Sampah dan bisa dipulihkan.
+        let [version] = &vault.versions()[..] else {
+            panic!("harus ada satu versi lama");
+        };
+        assert_eq!(
+            (&version.name, version.size_bytes, version.modified_at),
+            (&before.name, before.size_bytes, before.modified_at)
+        );
+        vault.db.restore_node(&version.id, 300).unwrap();
+        assert!(vault.download(&version.id).await == old);
+
+        // Menghapus versi lama tidak menyentuh blob yang masih dipakai versi baru.
+        vault
+            .db
+            .purge_nodes(std::slice::from_ref(&version.id), 300)
+            .unwrap();
+        assert_eq!(vault.deletes(), 1);
+        assert!(vault.download(&id).await == model);
+    }
+
+    #[tokio::test]
+    async fn scattered_edits_of_an_old_file_behave_like_a_normal_file() {
+        for round in 0..6 {
+            let mut vault = Vault::new();
+            let mut model = random(2 * SEG + rand::random_range(0..SEG));
+            let id = vault.uploaded("acak.bin", &model).await;
+            let file = vault.open(&id);
+            for step in 0..25 {
+                let offset = rand::random_range(0..3 * SEG);
+                if step % 8 == 7 - round {
+                    file.begin_change(&mut vault.db, 200).unwrap();
+                    file.set_len(offset as u64).unwrap();
+                    model.resize(offset, 0);
+                } else {
+                    let bytes = random([1, 700, 65_536, SLOT_SIZE][step % 4]);
+                    vault.write(&file, &bytes, offset as u64).await;
+                    model.resize(model.len().max(offset + bytes.len()), 0);
+                    model[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                }
+                if step % 5 == 0 {
+                    assert!(vault.view(&file).await == model, "{round} {step}");
+                }
+            }
+            vault.close(&file);
+            vault.staging = Arc::new(Staging::new(vault.dir.join("staging")));
+            assert!(vault.view(&vault.get(&id)).await == model, "{round}");
+            let claim = vault.claim(&id);
+            let done = vault.upload(&claim, || false).await.unwrap();
+            assert_eq!(done.hash, *blake3::hash(&model).as_bytes());
+            assert!(vault.download(&id).await == model, "{round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_edit_leaves_the_old_file_alone() {
+        let mut vault = Vault::new();
+        let old = random(2 * SEG);
+        let id = vault.uploaded("penting.bin", &old).await;
+        let before = vault.db.get_node(&id).unwrap().unwrap();
+        let file = vault.open(&id);
+        file.begin_change(&mut vault.db, 200).unwrap();
+        file.set_len(0).unwrap();
+        vault.write(&file, b"setengah", 0).await;
+        vault.db.set_node_times(&id, None, Some(999)).unwrap();
+        drop(file);
+
+        vault.staging = Arc::new(Staging::new(vault.dir.join("staging")));
+        vault.staging.recover(&mut vault.db, 300).unwrap();
+        assert_eq!(vault.db.get_node(&id).unwrap().unwrap(), before);
+        assert!(vault.download(&id).await == old);
+        assert!(vault.versions().is_empty());
+        assert_eq!((vault.staging.used_bytes(), vault.disk_bytes()), (0, 0));
+
+        // Terputus saat ditulis ulang setelah pernah selesai: tidak dibuang.
+        let kept = vault.add("baru.txt", b"sudah selesai");
+        let file = vault.open(&kept);
+        vault.write(&file, b"S", 0).await;
+        file.flush().unwrap();
+        drop(file);
+        vault.staging = Arc::new(Staging::new(vault.dir.join("staging")));
+        vault.staging.recover(&mut vault.db, 300).unwrap();
+        assert_eq!(content(&vault.get(&kept)), b"Sudah selesai");
+        assert_eq!(
+            vault
+                .staging
+                .queue_uploads(&mut vault.db, 300, 300)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_again_during_the_upload_replaces_it() {
+        let mut vault = Vault::new();
+        let id = vault.uploaded("kerja.bin", &random(3 * SEG)).await;
+        let mut second = random(3 * SEG);
+        let file = vault.open(&id);
+        vault.write(&file, &second, 0).await;
+        vault.close(&file);
+
+        // Satu segmen sudah terkirim saat aplikasi menyimpan lagi.
+        let claim = vault.claim(&id);
+        let sent = Arc::clone(claim.file());
+        let stop = move || !sent.state().uploaded.is_empty();
+        assert!(vault.upload(&claim, stop).await.is_err());
+        let file = vault.open(&id);
+        vault.write(&file, b"SIMPAN LAGI", 0).await;
+        second[..11].copy_from_slice(b"SIMPAN LAGI");
+        assert!(vault.view(&file).await == second);
+        // Unggahan yang masih berjalan tidak boleh menyelesaikan versi lamanya.
+        assert!(vault.upload(&claim, || false).await.is_err());
+        drop(claim);
+        vault.close(&file);
+        assert_eq!(vault.deletes(), 1);
+
+        let claim = vault.claim(&id);
+        vault.upload(&claim, || false).await.unwrap();
+        assert!(vault.download(&id).await == second);
+        assert_eq!(vault.versions().len(), 1);
+
+        // Selesai diunggah selagi masih dipegang aplikasi, lalu diubah lagi.
+        let file = vault.open(&id);
+        vault.write(&file, b"tiga", 0).await;
+        vault.close(&file);
+        let holder = vault.open(&id);
+        let claim = vault.claim(&id);
+        vault.upload(&claim, || false).await.unwrap();
+        drop(claim);
+        vault.write(&holder, b"EMPAT", 0).await;
+        second[..5].copy_from_slice(b"EMPAT");
+        assert!(vault.view(&holder).await == second);
+        vault.close(&holder);
+        let claim = vault.claim(&id);
+        vault.upload(&claim, || false).await.unwrap();
+        assert!(vault.download(&id).await == second);
+        assert_eq!(vault.versions().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_old_versions_are_kept() {
+        let mut vault = Vault::new();
+        let id = vault.uploaded("catatan.txt", b"versi 0").await;
+        // Menyimpan tanpa perubahan bukan versi baru.
+        vault.save(&id, b"versi 0").await;
+        assert!(vault.versions().is_empty() && vault.deletes() == 0);
+        for number in 1..=7 {
+            vault.save(&id, format!("versi {number}").as_bytes()).await;
+        }
+        let versions = vault.versions();
+        assert_eq!((versions.len(), vault.deletes()), (5, 2));
+        let mut kept = Vec::new();
+        for version in &versions {
+            let node = vault.db.restore_node(&version.id, 300).unwrap();
+            kept.push(String::from_utf8(vault.download(&node.id).await).unwrap());
+        }
+        kept.sort();
+        assert_eq!(
+            kept,
+            ["versi 2", "versi 3", "versi 4", "versi 5", "versi 6"]
+        );
+        assert_eq!(vault.download(&id).await, b"versi 7");
+
+        // Aplikasi yang menyimpan lewat file baru + ganti nama ikut dihitung.
+        let mut current = id;
+        for number in 10..18 {
+            let bytes = format!("versi {number}");
+            let next = vault.uploaded("x.tmp", bytes.as_bytes()).await;
+            vault
+                .db
+                .relocate_node(&next, None, "catatan.txt", Some(&current), 400)
+                .unwrap();
+            current = next;
+        }
+        assert_eq!(vault.versions().len(), 5);
+        // Yang sudah dipulihkan pengguna tidak ikut terhapus.
+        for version in &versions {
+            assert!(vault.db.get_node(&version.id).unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn small_edits_go_through_a_shared_blob_too() {
+        let mut vault = Vault::new();
+        let (one, two) = (
+            vault.uploaded("satu.txt", b"isi satu lama").await,
+            vault.uploaded("dua.txt", b"isi dua lama").await,
+        );
+        for id in [&one, &two] {
+            let file = vault.open(id);
+            vault.write(&file, b"ISI", 0).await;
+            vault.close(&file);
+        }
+        // Setelah dimulai ulang, bagian lama harus diunduh dulu.
+        vault.staging = Arc::new(Staging::new(vault.dir.join("staging")));
+        let claims = [vault.claim(&one), vault.claim(&two)];
+        let inputs = claims.each_ref().map(|claim| PackfileInput {
+            local_path: PathBuf::new(),
+            staged: Some(Arc::clone(claim.file())),
+            parent_id: None,
+            file_name: String::new(),
+            mime_type: None,
+        });
+        // File kedua disimpan lagi selagi paketnya diunggah.
+        let again = vault.open(&two);
+        vault.write(&again, b"LAGI", 0).await;
+        let db_path = vault.db_path();
+        let sent = upload_packfile_batch_streaming(
+            &db_path,
+            &vault.staging,
+            vault.transport.as_ref(),
+            &vault.key,
+            &vault.channel,
+            &inputs,
+            DEFAULT_PACKFILE_TARGET_BYTES,
+            200,
+            Arc::new(|_| {}),
+            Arc::new(|| false),
+        );
+        sent.await.unwrap();
+        assert_eq!(vault.download(&one).await, b"ISI satu lama");
+        assert_eq!(vault.download(&two).await, b"isi dua lama");
+        assert_eq!(vault.view(&again).await, b"LAGIdua lama");
+        assert_eq!(vault.versions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn index_backups_keep_the_old_content_of_files_being_edited() {
+        let mut vault = Vault::new();
+        let id = vault.uploaded("surat.txt", b"isi lama").await;
+        let before = vault.db.get_node(&id).unwrap().unwrap();
+        let file = vault.open(&id);
+        vault.write(&file, b"isi baru yang panjang", 0).await;
+        vault.close(&file);
+        vault.db.set_node_times(&id, None, Some(999)).unwrap();
+        let copy = vault.dir.join("snapshot.db");
+        vault.db.vacuum_into(&copy).unwrap();
+        let snapshot = VaultDb::open(&copy).unwrap();
+        snapshot.sanitize_for_snapshot().unwrap();
+        assert_eq!(snapshot.get_node(&id).unwrap().unwrap(), before);
+        assert!(!snapshot.is_staged(&id).unwrap());
+        assert_eq!(snapshot.get_file_extents(&id).unwrap().len(), 1);
     }
 
     #[test]

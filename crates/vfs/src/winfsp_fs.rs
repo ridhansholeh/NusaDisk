@@ -2,11 +2,11 @@
 //!
 //! Seluruh operasi metadata (membuka, menampilkan, membuat folder, mengganti
 //! nama, memindahkan, menghapus ke Sampah) dilayani 100% dari SQLite lokal (nol
-//! network call). File baru ditulis ke [`Staging`] yang terenkripsi lalu diunggah
-//! engine di latar belakang; isi file yang sudah diunggah belum bisa diubah.
+//! network call). Tulisan ke file baru maupun lama ditampung di [`Staging`] yang
+//! terenkripsi lalu diunggah engine di latar belakang.
 //! Pembacaan konten menggunakan [`CachedBlockReader`] + [`BotWorkerPool`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,7 @@ use winfsp::filesystem::{
 };
 use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::{FspError, FspInit, Result as FspResult, U16CStr};
+use zeroize::Zeroizing;
 
 use crate::cache::{CachedBlockReader, SequentialDetector};
 use crate::path::{
@@ -60,6 +61,13 @@ const PIB: u64 = 1 << 50;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// Penghapusan yang berjarak kurang dari ini dianggap satu perintah hapus.
 const DELETE_BATCH_GAP: Duration = Duration::from_secs(10);
+
+/// Tulisan besar disimpan per bagian sebesar ini.
+const WRITE_STEP: u64 = 4 << 20;
+
+/// Nama yang ditinggalkan suatu file lalu dipakai file lain dalam waktu ini
+/// berarti file itu digantikan, seperti cara Office menyimpan.
+const REPLACE_GAP: Duration = Duration::from_secs(30);
 
 /// Sisa disk lokal yang tidak pernah dipakai penampungan.
 const MIN_LOCAL_FREE: u64 = 1 << 30;
@@ -244,15 +252,14 @@ pub struct NusaFileContext {
     created_at: i64,
     modified_at: i64,
     index_number: u64,
-    extents: Vec<FileExtentRecord>,
     dir_buffer: DirBuffer,
     seq_detector: Mutex<SequentialDetector>,
-    /// Isi file yang belum selesai diunggah.
-    staged: Option<Arc<StagedFile>>,
-    /// Handle ini terdaftar sebagai penulis `staged`.
-    writer: bool,
+    /// Terisi bila handle ini dibuka untuk menulis.
+    writer: Option<Arc<StagedFile>>,
     /// File dibuat lewat handle ini.
     created: bool,
+    /// Isi lama file ditimpa seluruhnya lewat handle ini.
+    overwritten: AtomicBool,
 }
 
 pub struct NusaDiskFs {
@@ -263,6 +270,7 @@ pub struct NusaDiskFs {
     created_at: i64,
     read_only: bool,
     recently_deleted: Mutex<DeleteBatch>,
+    replacements: Mutex<Replacements>,
     /// Drive sedang dilepas; penulisan yang ditahan harus segera menyerah.
     stopping: Arc<AtomicBool>,
     /// Batas penampungan khusus tes; normalnya hanya dibatasi sisa disk.
@@ -274,7 +282,7 @@ impl Drop for NusaDiskFs {
         if let Ok(mut db) = self.db.lock() {
             self.read_handle
                 .staging()
-                .discard_open_files(&mut db, unix_now());
+                .close_open_files(&mut db, unix_now());
         }
     }
 }
@@ -285,6 +293,49 @@ impl Drop for NusaDiskFs {
 struct DeleteBatch {
     last: Option<Instant>,
     ids: HashSet<String>,
+}
+
+/// Letak file: ID folder induk (`None` = root) dan namanya.
+type Place = (Option<String>, String);
+
+/// Mengenali aplikasi yang menyimpan dengan menyingkirkan file lama, memberi
+/// namanya ke file baru, lalu menghapus yang lama.
+#[derive(Default)]
+struct Replacements {
+    /// Nama yang baru ditinggalkan, beserta file yang tadinya memakainya.
+    vacated: HashMap<Place, (String, String, Instant)>,
+    /// File yang digantikan: tempat asalnya dan penggantinya.
+    replaced: HashMap<String, (Place, String, Instant)>,
+}
+
+impl Replacements {
+    fn key((parent, name): &Place) -> Place {
+        (parent.clone(), name.to_lowercase())
+    }
+
+    fn left(&mut self, place: &Place, node_id: &str) {
+        self.vacated
+            .retain(|_, (_, _, at)| at.elapsed() < REPLACE_GAP);
+        self.replaced
+            .retain(|_, (_, _, at)| at.elapsed() < REPLACE_GAP);
+        let entry = (node_id.to_owned(), place.1.clone(), Instant::now());
+        self.vacated.insert(Self::key(place), entry);
+    }
+
+    /// Dipanggil saat `node_id` menempati `place`. Mengembalikan file yang
+    /// digantikannya.
+    fn taken(&mut self, place: &Place, node_id: &str) -> Option<String> {
+        let (old, name, at) = self.vacated.remove(&Self::key(place))?;
+        // Kembali ke nama semula: tidak ada yang digantikan.
+        self.replaced.remove(node_id);
+        if old == node_id || at.elapsed() >= REPLACE_GAP {
+            return None;
+        }
+        let origin = (place.0.clone(), name);
+        self.replaced
+            .insert(old.clone(), (origin, node_id.to_owned(), Instant::now()));
+        Some(old)
+    }
 }
 
 impl NusaDiskFs {
@@ -300,7 +351,7 @@ impl NusaDiskFs {
     }
 
     /// Konteks handle untuk `node`, atau root vault bila `None`.
-    fn context(&self, node: Option<NodeRecord>, extents: Vec<FileExtentRecord>) -> NusaFileContext {
+    fn context(&self, node: Option<NodeRecord>) -> NusaFileContext {
         let (is_dir, size_bytes, created_at, modified_at) = match &node {
             Some(n) => (
                 n.kind == NodeKind::Folder,
@@ -318,13 +369,37 @@ impl NusaDiskFs {
             size_bytes,
             created_at,
             modified_at,
-            extents,
             dir_buffer: DirBuffer::new(),
             seq_detector: Mutex::new(SequentialDetector::default()),
-            staged: None,
-            writer: false,
+            writer: None,
             created: false,
+            overwritten: AtomicBool::new(false),
         }
+    }
+
+    /// Isi file di balik `context` yang belum selesai diunggah. Dilihat setiap kali,
+    /// karena file bisa diubah atau selesai diunggah lewat handle lain.
+    fn staged_for(&self, context: &NusaFileContext) -> FspResult<Option<Arc<StagedFile>>> {
+        match (&context.writer, &context.node_id) {
+            (Some(file), _) => Ok(Some(Arc::clone(file))),
+            (None, Some(id)) if !context.is_dir => self.staged(&*self.db()?, id),
+            _ => Ok(None),
+        }
+    }
+
+    /// Mencatat bahwa `node_id` kini memakai nama di `place`.
+    fn name_taken(&self, db: &VaultDb, place: &Place, node_id: &str) -> FspResult<()> {
+        let mut replacements = self.replacements.lock().map_err(io_error)?;
+        let Some(old) = replacements.taken(place, node_id) else {
+            return Ok(());
+        };
+        if db.get_node(&old).map_err(io_error)?.is_none() {
+            // Yang lama sudah lebih dulu dihapus.
+            replacements.replaced.remove(&old);
+            db.trash_as_version(&old, (place.0.as_deref(), &place.1), node_id, unix_now())
+                .map_err(io_error)?;
+        }
+        Ok(())
     }
 
     fn staged(&self, db: &VaultDb, node_id: &str) -> FspResult<Option<Arc<StagedFile>>> {
@@ -338,32 +413,36 @@ impl NusaDiskFs {
     }
 
     /// Mendaftarkan handle penulis untuk file yang sudah ada.
-    fn begin_write(
-        &self,
-        db: &mut VaultDb,
-        node: &NodeRecord,
-        has_extents: bool,
-    ) -> FspResult<Arc<StagedFile>> {
+    /// Mendaftarkan penulis. File lama baru ditandai berubah saat benar-benar
+    /// ditulis, karena banyak aplikasi membuka untuk menulis tanpa mengubah apa pun.
+    fn begin_write(&self, db: &VaultDb, node: &NodeRecord) -> FspResult<Arc<StagedFile>> {
         self.ensure_writable()?;
-        let mut staged = self.staged(db, &node.id)?;
-        if staged.is_none() && node.size_bytes == 0 && !has_extents {
-            // File kosong seperti dari menu New; tidak ada isi lama yang hilang.
-            db.reopen_staged_file(&node.id).map_err(io_error)?;
-            staged = self.staged(db, &node.id)?;
-        }
-        // Ditolak sejak dibuka, supaya aplikasi membuka file sebagai hanya-baca
-        // dan tidak baru gagal saat menyimpan.
-        let Some(file) = staged else {
+        let Some(session) = self.read_handle.session() else {
             return nt(STATUS_MEDIA_WRITE_PROTECTED);
         };
-        if !file.begin_write() {
-            return nt(STATUS_SHARING_VIOLATION);
-        }
-        if let Err(err) = db.reopen_staged_file(&node.id) {
-            let _ = file.end_write();
-            return Err(io_error(err));
-        }
+        let staging = self.read_handle.staging();
+        let file = loop {
+            let found = staging
+                .edit(db, &session.root_key, node)
+                .map_err(io_error)?;
+            let Some(file) = found else {
+                return nt(STATUS_OBJECT_NAME_NOT_FOUND);
+            };
+            if file.begin_write() {
+                break file;
+            }
+        };
         Ok(file)
+    }
+
+    /// Dipanggil sebelum mengubah isi atau ukuran file.
+    fn begin_change(&self, file: &StagedFile) -> FspResult<()> {
+        if file.is_open() {
+            return Ok(());
+        }
+        let mut db = self.db()?;
+        file.begin_change(&mut db, unix_now())
+            .map_err(staging_error)
     }
 
     /// Menahan penulisan sampai penampungan muat, sambil mendorong bagian yang
@@ -409,10 +488,47 @@ impl NusaDiskFs {
         Ok(())
     }
 
+    /// Membaca isi file yang seluruhnya tercatat di Telegram.
+    fn read_uploaded(
+        &self,
+        context: &NusaFileContext,
+        node_id: &str,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> FspResult<usize> {
+        let extents = self.db()?.get_file_extents(node_id).map_err(io_error)?;
+        self.read_extents(context, &extents, buffer, offset)
+    }
+
+    /// Memuat isi lama di sekitar `start..end`, karena penampungan menyimpan
+    /// potongan utuh.
+    fn load_base(
+        &self,
+        context: &NusaFileContext,
+        file: &StagedFile,
+        start: u64,
+        end: u64,
+    ) -> FspResult<()> {
+        while let Some((offset, len)) = file.missing_base(start, end).map_err(staging_error)? {
+            let mut old = Zeroizing::new(vec![0; len]);
+            let mut done = 0;
+            while done < len {
+                let rest = &mut old[done..];
+                match self.read_uploaded(context, file.node_id(), rest, offset + done as u64)? {
+                    0 => return Err(io_error("old content of the file is missing")),
+                    count => done += count,
+                }
+            }
+            file.fill_base(offset, &old).map_err(staging_error)?;
+        }
+        Ok(())
+    }
+
     /// Mengantrekan semua yang bisa diunggah sekarang. `false` bila tidak ada lagi
     /// yang bisa mengosongkan penampungan.
     fn release_space(&self, file: &Arc<StagedFile>) -> FspResult<bool> {
         let (id, now) = (file.node_id(), unix_now());
+        self.read_handle.staging().free_uploaded();
         file.start_rolling();
         let mut db = self.db()?;
         self.read_handle
@@ -486,19 +602,18 @@ impl NusaDiskFs {
         buffer: &mut [u8],
         offset: u64,
     ) -> FspResult<usize> {
-        let (partial, extents) = {
+        let segments = {
             let db = self.db()?;
-            let partial = db.is_staged(node_id).map_err(io_error)?;
-            (partial, db.get_file_extents(node_id).map_err(io_error)?)
+            if !db.is_staged(node_id).map_err(io_error)? {
+                drop(db);
+                return self.read_uploaded(context, node_id, buffer, offset);
+            }
+            db.staged_segments(node_id).map_err(io_error)?
         };
-        if !partial {
-            return self.read_extents(context, &extents, buffer, offset);
-        }
-        // Selama belum selesai, setiap extent adalah satu segmen utuh.
         let segment = offset / SEGMENT_SIZE;
-        let Some(extent) = extents
+        let Some((extent, _)) = segments
             .iter()
-            .find(|extent| u64::from(extent.extent_index) == segment)
+            .find(|(extent, _)| u64::from(extent.extent_index) == segment)
         else {
             return Err(io_error("uploaded part of the file is missing"));
         };
@@ -518,18 +633,16 @@ impl NusaDiskFs {
             .node_id
             .as_deref()
             .and_then(|id| self.db().ok()?.get_node(id).ok()?);
-        let (created_at, modified_at) = fresh
-            .map_or((context.created_at, context.modified_at), |n| {
-                (n.created_at, n.modified_at)
-            });
+        let (size, created_at, modified_at) = fresh.map_or(
+            (context.size_bytes, context.created_at, context.modified_at),
+            |n| (n.size_bytes, n.created_at, n.modified_at),
+        );
+        let staged = self.staged_for(context).ok().flatten();
         populate_file_info(
             info,
             context.is_dir,
             self.read_only,
-            context
-                .staged
-                .as_ref()
-                .map_or(context.size_bytes, |file| file.size()),
+            staged.map_or(size, |file| file.size()),
             created_at,
             modified_at,
             context.index_number,
@@ -555,17 +668,41 @@ impl NusaDiskFs {
 
     /// Salinan yang batal dan file sementara langsung dibuang; selain itu ke Sampah.
     fn delete(&self, context: &NusaFileContext, node_id: &str) -> FspResult<()> {
-        if context.staged.is_some() {
+        if !context.is_dir {
             let mut db = self.db()?;
-            let node = db.get_node(node_id).map_err(io_error)?;
-            let unfinished = context.created && db.is_being_written(node_id).map_err(io_error)?;
-            if unfinished || node.is_some_and(|node| is_temp_name(&node.name)) {
-                return self
-                    .read_handle
-                    .staging()
+            let Some(node) = db.get_node(node_id).map_err(io_error)? else {
+                return Ok(());
+            };
+            let staging = self.read_handle.staging();
+            let unfinished = db.is_being_written(node_id).map_err(io_error)?;
+            // Penyalinan yang batal: file lamanya tidak jadi diganti.
+            if unfinished && context.overwritten.load(Ordering::Acquire) {
+                return staging
                     .discard(&mut db, node_id, unix_now())
                     .map_err(io_error);
             }
+            let mut replacements = self.replacements.lock().map_err(io_error)?;
+            if let Some((place, successor, at)) = replacements.replaced.remove(node_id)
+                && at.elapsed() < REPLACE_GAP
+                && !unfinished
+                && db.get_node(&successor).map_err(io_error)?.is_some()
+            {
+                return db
+                    .trash_as_version(
+                        node_id,
+                        (place.0.as_deref(), &place.1),
+                        &successor,
+                        unix_now(),
+                    )
+                    .map_err(io_error);
+            }
+            let is_new = db.awaits_first_upload(node_id).map_err(io_error)?;
+            if is_new && ((context.created && unfinished) || is_temp_name(&node.name)) {
+                return staging
+                    .discard(&mut db, node_id, unix_now())
+                    .map_err(io_error);
+            }
+            replacements.left(&(node.parent_id, node.name), node_id);
         }
         self.move_to_trash(context, node_id)
     }
@@ -632,25 +769,23 @@ impl FileSystemContext for NusaDiskFs {
         granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
-        let mut db = self.db()?;
+        let db = self.db()?;
         let context =
             match resolve_virtual_path(&db, &file_name.to_string_lossy()).map_err(io_error)? {
-                Some(ResolvedNode::Root) => self.context(None, Vec::new()),
+                Some(ResolvedNode::Root) => self.context(None),
                 Some(ResolvedNode::Entry(entry)) if entry.node.kind == NodeKind::Folder => {
-                    self.context(Some(entry.node), Vec::new())
+                    self.context(Some(entry.node))
                 }
                 Some(ResolvedNode::Entry(entry)) => {
-                    let extents = db.get_file_extents(&entry.node.id).map_err(io_error)?;
-                    let writer = granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
-                    let staged = if writer {
-                        Some(self.begin_write(&mut db, &entry.node, !extents.is_empty())?)
+                    let writes = granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+                    let writer = if writes {
+                        Some(self.begin_write(&db, &entry.node)?)
                     } else {
-                        self.staged(&db, &entry.node.id)?
+                        None
                     };
                     NusaFileContext {
-                        staged,
                         writer,
-                        ..self.context(Some(entry.node), extents)
+                        ..self.context(Some(entry.node))
                     }
                 }
                 None => return nt(STATUS_OBJECT_NAME_NOT_FOUND),
@@ -661,21 +796,20 @@ impl FileSystemContext for NusaDiskFs {
     }
 
     fn close(&self, context: Self::FileContext) {
-        let (Some(file), true) = (&context.staged, context.writer) else {
+        let Some(file) = &context.writer else {
             return;
         };
-        let closed = match file.end_write() {
-            Ok(false) => return,
-            Ok(true) => self.db().and_then(|mut db| {
-                db.close_staged_file(file.node_id(), file.size(), unix_now())
-                    .map_err(io_error)
-            }),
-            Err(err) => Err(staging_error(err)),
-        };
+        let closed = self.db().and_then(|mut db| {
+            self.read_handle
+                .staging()
+                .end_write(file, &mut db, unix_now())
+                .map_err(staging_error)
+        });
         match closed {
-            Ok(()) => self.read_handle.notify_drive_changed(),
+            Ok(true) => self.read_handle.notify_drive_changed(),
+            Ok(false) => {}
             // Windows tidak menerima galat di tahap ini.
-            Err(err) => warn!(?err, "a new file could not be finished"),
+            Err(err) => warn!(?err, "a written file could not be finished"),
         }
     }
 
@@ -685,7 +819,9 @@ impl FileSystemContext for NusaDiskFs {
         };
         if !FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             // Tidak diminta bila aplikasi sudah mengatur waktunya sendiri.
-            if context.writer && FspCleanupFlags::FspCleanupSetLastWriteTime.is_flagged(flags) {
+            if context.writer.is_some()
+                && FspCleanupFlags::FspCleanupSetLastWriteTime.is_flagged(flags)
+            {
                 let _ = self.db().and_then(|db| {
                     db.set_node_times(node_id, None, Some(unix_now()))
                         .map_err(io_error)
@@ -705,7 +841,7 @@ impl FileSystemContext for NusaDiskFs {
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
         if let Some(context) = context {
-            if let Some(file) = &context.staged {
+            if let Some(file) = &context.writer {
                 file.flush().map_err(staging_error)?;
             }
             self.fill_info(context, file_info);
@@ -734,13 +870,13 @@ impl FileSystemContext for NusaDiskFs {
         }
         if let Ok(lock) = context.dir_buffer.acquire(marker.is_none(), None) {
             if marker.is_none() {
-                let children = {
-                    let db = self
-                        .db
-                        .lock()
-                        .map_err(|_| FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?;
-                    db.list_children(context.node_id.as_deref())
-                        .map_err(|_| FspError::NTSTATUS(STATUS_UNEXPECTED_IO_ERROR))?
+                let (children, edited) = {
+                    let db = self.db()?;
+                    let parent = context.node_id.as_deref();
+                    (
+                        db.list_children(parent).map_err(io_error)?,
+                        db.edited_sizes(parent).map_err(io_error)?,
+                    )
                 };
                 let entries = resolve_directory_entries(children);
 
@@ -765,7 +901,10 @@ impl FileSystemContext for NusaDiskFs {
                         info.file_info_mut(),
                         entry.node.kind == NodeKind::Folder,
                         self.read_only,
-                        entry.node.size_bytes,
+                        edited
+                            .get(&entry.node.id)
+                            .copied()
+                            .unwrap_or(entry.node.size_bytes),
                         entry.node.created_at,
                         entry.node.modified_at,
                         node_index_number(Some(&entry.node.id)),
@@ -785,26 +924,33 @@ impl FileSystemContext for NusaDiskFs {
         if context.is_dir {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY));
         }
-        let size = context
-            .staged
-            .as_ref()
-            .map_or(context.size_bytes, |file| file.size());
+        let node_id = context.node_id.as_deref().unwrap_or_default();
+        let staged = self.staged_for(context)?;
+        let size = match &staged {
+            Some(file) => file.size(),
+            None => {
+                let node = self.db()?.get_node(node_id).map_err(io_error)?;
+                node.map_or(context.size_bytes, |node| node.size_bytes)
+            }
+        };
         if offset >= size || buffer.is_empty() {
             return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
         }
         let left = usize::try_from(size - offset).unwrap_or(usize::MAX);
         let want = buffer.len().min(left);
         let buffer = &mut buffer[..want];
-        let Some(file) = &context.staged else {
-            let count = self.read_extents(context, &context.extents, buffer, offset)?;
-            return Ok(count as u32);
+        let Some(file) = staged else {
+            return Ok(self.read_uploaded(context, node_id, buffer, offset)? as u32);
         };
         let mut done = 0;
         while done < want {
             let (rest, at) = (&mut buffer[done..], offset + done as u64);
             let count = match file.read_at(rest, at).map_err(staging_error)? {
                 StagedRead::Local(count) => count,
-                StagedRead::Uploaded => self.read_departed(context, file.node_id(), rest, at)?,
+                StagedRead::Uploaded => self.read_departed(context, node_id, rest, at)?,
+                StagedRead::Base(count) => {
+                    self.read_uploaded(context, node_id, &mut rest[..count], at)?
+                }
             };
             if count == 0 {
                 break;
@@ -856,7 +1002,7 @@ impl FileSystemContext for NusaDiskFs {
             let node = db
                 .create_folder(parent_id.as_deref(), name, unix_now())
                 .map_err(io_error)?;
-            self.context(Some(node), Vec::new())
+            self.context(Some(node))
         } else {
             if self.read_handle.session().is_none() {
                 return nt(STATUS_DEVICE_NOT_READY);
@@ -864,11 +1010,11 @@ impl FileSystemContext for NusaDiskFs {
             let node = db
                 .create_staged_file(parent_id.as_deref(), name, unix_now())
                 .map_err(io_error)?;
+            self.name_taken(&db, &(parent_id, name.to_owned()), &node.id)?;
             NusaFileContext {
-                staged: Some(self.begin_write(&mut db, &node, false)?),
-                writer: true,
+                writer: Some(self.begin_write(&db, &node)?),
                 created: true,
-                ..self.context(Some(node), Vec::new())
+                ..self.context(Some(node))
             }
         };
         drop(db);
@@ -887,8 +1033,8 @@ impl FileSystemContext for NusaDiskFs {
         file_info: &mut FileInfo,
     ) -> FspResult<u32> {
         self.ensure_writable()?;
-        let (Some(file), true) = (&context.staged, context.writer) else {
-            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        let Some(file) = &context.writer else {
+            return nt(STATUS_ACCESS_DENIED);
         };
         let size = file.size();
         if write_to_eof {
@@ -900,8 +1046,18 @@ impl FileSystemContext for NusaDiskFs {
             buffer = &buffer[..buffer.len().min(left)];
         }
         if !buffer.is_empty() {
-            self.make_room(file, buffer.len() as u64)?;
-            file.write_at(buffer, offset).map_err(staging_error)?;
+            self.begin_change(file)?;
+        }
+        // Satu tulisan bisa lebih besar dari ruang yang tersisa.
+        let mut rest = buffer;
+        while !rest.is_empty() {
+            let step = WRITE_STEP - offset % WRITE_STEP;
+            let (part, next) = rest.split_at(rest.len().min(step as usize));
+            let end = offset + part.len() as u64;
+            self.make_room(file, part.len() as u64)?;
+            self.load_base(context, file, offset, end)?;
+            file.write_at(part, offset).map_err(staging_error)?;
+            (rest, offset) = (next, end);
         }
         self.fill_info(context, file_info);
         Ok(buffer.len() as u32)
@@ -941,15 +1097,19 @@ impl FileSystemContext for NusaDiskFs {
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
         self.ensure_writable()?;
-        let (Some(file), true) = (&context.staged, context.writer) else {
-            return nt(STATUS_MEDIA_WRITE_PROTECTED);
+        let Some(file) = &context.writer else {
+            return nt(STATUS_ACCESS_DENIED);
         };
         let size = file.size();
         // Memesan ruang tidak mengubah ukuran, kecuali bila lebih kecil dari isinya.
         if new_size < size || (new_size > size && !set_allocation_size) {
+            if new_size == 0 {
+                context.overwritten.store(true, Ordering::Release);
+            }
+            self.begin_change(file)?;
             file.set_len(new_size).map_err(staging_error)?;
             self.db()?
-                .set_staged_size(file.node_id(), new_size)
+                .set_staged_size(file.node_id(), new_size, file.base_len())
                 .map_err(io_error)?;
         }
         self.fill_info(context, file_info);
@@ -978,22 +1138,22 @@ impl FileSystemContext for NusaDiskFs {
                 if context.is_dir || entry.node.kind == NodeKind::Folder {
                     return nt(STATUS_ACCESS_DENIED);
                 }
-                Some(entry.node.id)
+                Some(entry.node)
             }
             _ => None,
         };
         // Pindah tanpa ganti nama: pertahankan nama asli seperti "Foto:2026",
         // yang di Windows tampil sebagai "Foto_2026".
-        let original = db
-            .get_node(node_id)
-            .map_err(io_error)?
-            .map(|n| n.name)
+        let before = db.get_node(node_id).map_err(io_error)?;
+        let original = before
+            .as_ref()
+            .map(|n| n.name.clone())
             .filter(|original| sanitize_windows_name(original) == name);
         db.relocate_node(
             node_id,
             parent_id.as_deref(),
             original.as_deref().unwrap_or(name),
-            replaced.as_deref(),
+            replaced.as_ref().map(|node| node.id.as_str()),
             unix_now(),
         )
         .map_err(|err| match err {
@@ -1001,6 +1161,21 @@ impl FileSystemContext for NusaDiskFs {
             DbError::MoveIntoDescendant(_) => FspError::NTSTATUS(STATUS_ACCESS_DENIED),
             err => io_error(err),
         })?;
+        // Wadah kosong yang dibuat Windows untuk `ReplaceFile` tidak perlu ke Sampah.
+        if let Some(old) = replaced
+            && (old.size_bytes == 0 || is_temp_name(&old.name))
+            && db.awaits_first_upload(&old.id).map_err(io_error)?
+        {
+            self.read_handle
+                .staging()
+                .discard(&mut db, &old.id, unix_now())
+                .map_err(io_error)?;
+        }
+        if let (Some(before), false) = (before, context.is_dir) {
+            self.name_taken(&db, &(parent_id, name.to_owned()), node_id)?;
+            let mut replacements = self.replacements.lock().map_err(io_error)?;
+            replacements.left(&(before.parent_id, before.name), node_id);
+        }
         self.read_handle.notify_drive_changed();
         Ok(())
     }
@@ -1076,6 +1251,7 @@ impl MountedHost {
             created_at,
             read_only: config.is_readonly(),
             recently_deleted: Mutex::default(),
+            replacements: Mutex::default(),
             stopping: Arc::default(),
             staging_limit,
         };
@@ -1129,7 +1305,7 @@ impl MountedHost {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, FileTimes, OpenOptions};
-    use std::io::{ErrorKind, Write as _};
+    use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
@@ -1139,7 +1315,10 @@ mod tests {
     use nusadisk_core::telegram::{MockBlobTransport, TelegramChannelInfo};
     use nusadisk_core::vault::VaultState;
     use nusadisk_core::{EngineCommand, EngineEvent, EngineHandle};
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_DELETE_ON_CLOSE, GetDiskFreeSpaceExW, ReplaceFileW,
+    };
 
     use super::*;
     use crate::available_drive_letters;
@@ -1373,6 +1552,230 @@ mod tests {
 
     #[test]
     #[ignore = "memasang drive WinFsp sungguhan; jalankan dengan --ignored"]
+    fn mounted_drive_edits_uploaded_files() {
+        let dir = std::env::temp_dir().join(format!("nusadisk-edit-{}", std::process::id()));
+        let (engine, telegram) = open_vault(&dir);
+        let handle = engine.read_handle();
+        let mount = || {
+            // Huruf lain dari tes yang berjalan bersamaan.
+            let letters = available_drive_letters();
+            let letter = letters[letters.len() / 2];
+            let config = MountConfig::new(letter, "Uji").unwrap();
+            let cache = Arc::new(CachedBlockReader::new(dir.join("cache"), 64 * MIB));
+            // Lebih kecil dari file yang diedit.
+            let host = MountedHost::mount_limited(&config, engine.read_handle(), cache, 140 * MIB)
+                .unwrap();
+            (host, PathBuf::from(format!("{letter}:\\")))
+        };
+        let (host, root) = mount();
+        let db = VaultDb::open(handle.db_path()).unwrap();
+        let find = |name: &str| match resolve_virtual_path(&db, name).unwrap() {
+            Some(ResolvedNode::Entry(entry)) => Some(entry.node),
+            _ => None,
+        };
+        // Menunggu semua tulisan terunggah.
+        let settle = || {
+            wait_until("semua terunggah", || {
+                handle
+                    .rt_handle()
+                    .block_on(upload_queue(&handle, &telegram));
+                handle.staging().used_bytes() == 0
+                    && fs::read_dir(&root).unwrap().flatten().all(|entry| {
+                        let name = entry.file_name().into_string().unwrap();
+                        find(&name).is_some_and(|node| !db.is_staged(&node.id).unwrap())
+                    })
+            });
+        };
+        let trash = || {
+            let mut names: Vec<_> = db
+                .list_trashed_nodes(None)
+                .unwrap()
+                .into_iter()
+                .map(|item| (item.node.name, item.node.size_bytes))
+                .collect();
+            names.sort();
+            names
+        };
+        let clear = || {
+            let mut db = VaultDb::open(handle.db_path()).unwrap();
+            db.empty_trash(1).unwrap();
+        };
+        let version = |name: &str, size: usize| (name.to_owned(), size as u64);
+
+        let note = root.join("catatan.txt");
+        fs::write(&note, b"baris satu\n").unwrap();
+        settle();
+        let id = find("catatan.txt").unwrap().id;
+
+        // Dibuka baca-tulis tanpa mengubah apa pun: tidak ada versi baru.
+        drop(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&note)
+                .unwrap(),
+        );
+        assert!(!db.is_staged(&id).unwrap());
+
+        // Menambah di akhir; handle lain dan daftar folder langsung ikut berubah.
+        let mut reader = fs::File::open(&note).unwrap();
+        let mut append = OpenOptions::new().append(true).open(&note).unwrap();
+        append.write_all(b"baris dua\n").unwrap();
+        drop(append);
+        assert_eq!(fs::read(&note).unwrap(), b"baris satu\nbaris dua\n");
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "baris satu\nbaris dua\n");
+        drop(reader);
+        let listed = fs::read_dir(&root).unwrap().next().unwrap().unwrap();
+        assert_eq!(listed.metadata().unwrap().len(), 21);
+        // Aplikasi NusaDisk masih memakai isi lama sampai selesai diunggah.
+        assert_eq!(find("catatan.txt").unwrap().size_bytes, 11);
+        settle();
+        let node = find("catatan.txt").unwrap();
+        assert_eq!((&node.id, node.size_bytes), (&id, 21));
+        assert_eq!(fs::read(&note).unwrap(), b"baris satu\nbaris dua\n");
+        assert_eq!(trash(), [version("catatan.txt", 11)]);
+
+        // Menimpa seluruh isi, dua kali sebelum sempat diunggah.
+        fs::write(&note, b"satu").unwrap();
+        fs::write(&note, b"isi baru").unwrap();
+        settle();
+        assert_eq!(fs::read(&note).unwrap(), b"isi baru");
+        assert_eq!(trash().len(), 2);
+        clear();
+
+        // Penyalinan yang batal menghapus tujuannya: isi lama tetap ada.
+        let mut cancelled = OpenOptions::new()
+            .access_mode(GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&note)
+            .unwrap();
+        cancelled.set_len(0).unwrap();
+        cancelled.write_all(b"setengah").unwrap();
+        drop(cancelled);
+        assert_eq!(fs::read(&note).unwrap(), b"isi baru");
+        assert!(trash().is_empty());
+
+        // Office: singkirkan yang lama, beri namanya ke yang baru, hapus yang lama.
+        fs::write(root.join("~WRD0001.tmp"), b"isi dari Word").unwrap();
+        fs::rename(&note, root.join("~WRL0002.tmp")).unwrap();
+        fs::rename(root.join("~WRD0001.tmp"), &note).unwrap();
+        fs::remove_file(root.join("~WRL0002.tmp")).unwrap();
+        settle();
+        assert_eq!(fs::read(&note).unwrap(), b"isi dari Word");
+        assert_eq!(trash(), [version("catatan.txt", 8)]);
+
+        // ReplaceFile, dipakai banyak aplikasi untuk simpan aman.
+        fs::write(root.join("baru.tmp"), b"isi pengganti").unwrap();
+        let (to, from) = (
+            to_wide_null(&note.to_string_lossy()),
+            to_wide_null(&root.join("baru.tmp").to_string_lossy()),
+        );
+        let replaced = unsafe {
+            ReplaceFileW(
+                to.as_ptr(),
+                from.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(replaced, 0, "{}", std::io::Error::last_os_error());
+        settle();
+        assert_eq!(fs::read(&note).unwrap(), b"isi pengganti");
+        assert_eq!(
+            trash(),
+            [version("catatan.txt", 8), version("catatan.txt", 13)]
+        );
+
+        // Hapus dulu, lalu buat lagi dengan nama yang sama; paling banyak 5 versi.
+        for number in 0..6 {
+            fs::remove_file(&note).unwrap();
+            fs::write(&note, format!("ulang {number}")).unwrap();
+            settle();
+        }
+        assert_eq!(trash().len(), 5);
+        clear();
+
+        // Ganti nama biasa oleh pengguna bukan simpanan aplikasi.
+        fs::rename(&note, root.join("arsip.txt")).unwrap();
+        fs::remove_file(root.join("arsip.txt")).unwrap();
+        assert_eq!(trash(), [version("arsip.txt", 7)]);
+        clear();
+
+        // File yang lebih besar dari penampungan: edit kecil, lalu ditimpa.
+        let big = root.join("besar.bin");
+        let mut bytes: Vec<u8> = (0..200 * MIB / 8 + 1)
+            .flat_map(|n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes())
+            .collect();
+        let while_uploading = |work: &mut dyn FnMut()| {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    while !stop.load(Ordering::Acquire) && started.elapsed().as_secs() < 30 {
+                        handle
+                            .rt_handle()
+                            .block_on(upload_queue(&handle, &telegram));
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+                work();
+                wait_until("penampungan kosong", || handle.staging().used_bytes() == 0);
+                stop.store(true, Ordering::Release);
+            });
+        };
+        while_uploading(&mut || fs::write(&big, &bytes).unwrap());
+        settle();
+        let blobs = db.vault_stats().unwrap().telegram_blob_count;
+        let mut edit = OpenOptions::new().write(true).open(&big).unwrap();
+        for at in [5usize, 70 << 20, bytes.len() - 3] {
+            edit.seek(SeekFrom::Start(at as u64)).unwrap();
+            edit.write_all(b"EDIT").unwrap();
+            bytes.resize(bytes.len().max(at + 4), 0);
+            bytes[at..at + 4].copy_from_slice(b"EDIT");
+        }
+        drop(edit);
+        assert!(handle.staging().used_bytes() < 20 * MIB);
+        assert!(fs::read(&big).unwrap() == bytes);
+        // Segmen pertama tidak disentuh lagi: hanya yang berubah yang diunggah.
+        settle();
+        assert!(fs::read(&big).unwrap() == bytes);
+        assert_eq!(
+            find("besar.bin").unwrap().blake3_hash,
+            Some(*blake3::hash(&bytes).as_bytes())
+        );
+        assert_eq!(db.vault_stats().unwrap().telegram_blob_count, blobs + 3);
+        let mut tail = OpenOptions::new().append(true).open(&big).unwrap();
+        tail.write_all(b"ekor").unwrap();
+        drop(tail);
+        bytes.extend_from_slice(b"ekor");
+        settle();
+        assert_eq!(db.vault_stats().unwrap().telegram_blob_count, blobs + 4);
+        assert!(fs::read(&big).unwrap() == bytes);
+        bytes.reverse();
+        while_uploading(&mut || fs::write(&big, &bytes).unwrap());
+        settle();
+        assert!(fs::read(&big).unwrap() == bytes);
+
+        // Drive dilepas di tengah pengeditan: isi lama tetap ada.
+        let mut cut = OpenOptions::new().write(true).open(&big).unwrap();
+        cut.set_len(0).unwrap();
+        cut.write_all(b"putus").unwrap();
+        host.unmount();
+        drop(cut);
+        let (host, root) = mount();
+        assert!(fs::read(root.join("besar.bin")).unwrap() == bytes);
+        assert_eq!(handle.staging().used_bytes(), 0);
+        host.unmount();
+        drop((db, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "memasang drive WinFsp sungguhan; jalankan dengan --ignored"]
     fn mounted_drive_stores_new_files() {
         let dir = std::env::temp_dir().join(format!("nusadisk-tulis-{}", std::process::id()));
         let (engine, telegram) = open_vault(&dir);
@@ -1431,8 +1834,6 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), text);
         }
         assert_eq!(handle.staging().used_bytes(), 0);
-        let change = OpenOptions::new().append(true).open(&note).unwrap_err();
-        assert_eq!(change.raw_os_error(), Some(ERROR_WRITE_PROTECT));
 
         // File kosong yang sudah selesai (menu New) masih bisa diisi.
         wait_until("file kosong selesai", || {

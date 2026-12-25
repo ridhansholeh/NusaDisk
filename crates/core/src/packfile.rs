@@ -11,8 +11,8 @@ use crate::crypto::{
     BLOB_ID_LEN, CIPHERTEXT_BLOCK_SIZE, NONCE_PREFIX_LEN, PLAINTEXT_BLOCK_SIZE, RootKey,
     block_count_for_plaintext, derive_blob_dek, encrypt_block,
 };
-use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, VaultDb};
-use crate::staging::{StagedFile, Staging, staged_mime, store_staged_thumbnail};
+use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, StagedContent, VaultDb};
+use crate::staging::{StagedFile, Staging, fetch_base, finish_staged};
 use crate::storage::{ReadSeek, StorageError, ciphertext_size_for_plaintext};
 use crate::telegram::{BlobTransport, CiphertextPartSource, TelegramChannelInfo, TelegramError};
 use crate::thumbnail::maybe_generate_and_store_thumbnail;
@@ -265,6 +265,17 @@ pub async fn upload_packfile_batch_streaming(
     on_progress: Arc<dyn Fn(u64) + Send + Sync>,
     should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<PackfileUploadOutcome, StorageError> {
+    for file in inputs.iter().filter_map(|input| input.staged.as_ref()) {
+        fetch_base(
+            db_path,
+            transport,
+            root_key,
+            channel,
+            file,
+            should_abort.as_ref(),
+        )
+        .await?;
+    }
     let inputs_owned = inputs.to_vec();
     let abort_hash = Arc::clone(&should_abort);
     let hashed = tokio::task::spawn_blocking(move || {
@@ -297,11 +308,11 @@ pub async fn upload_packfile_batch_streaming(
         for entry in hashed {
             let existing = db.find_active_file_by_hash(&entry.blake3_hash)?;
             if let (Some(existing), Some(file)) = (&existing, &entry.input.staged) {
-                store_staged_thumbnail(&db, root_key, file, now);
-                let mime = staged_mime(&db, file.node_id())?;
-                db.finish_staged_as_copy(file.node_id(), &existing.id, &entry.blake3_hash, &mime)?;
-                staging.finish(file);
-                nodes.extend(db.get_node(file.node_id())?);
+                let content = StagedContent::SameAs(&existing.id);
+                let hash = &entry.blake3_hash;
+                if finish_staged(&mut db, staging, root_key, file, hash, content, now)? {
+                    nodes.extend(db.get_node(file.node_id())?);
+                }
                 deduplicated_count += 1;
                 bytes_done = bytes_done.saturating_add(entry.plain_size);
                 on_progress(bytes_done);
@@ -371,7 +382,20 @@ pub async fn upload_packfile_batch_streaming(
                 batch_progress,
                 Arc::clone(&should_abort),
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                // File yang disimpan lagi selagi dibaca menggagalkan seluruh paket;
+                // file lainnya diantrekan ulang.
+                let changed = to_pack[start_idx..end_idx].iter().any(|entry| {
+                    let staged = entry.input.staged.as_ref();
+                    staged.is_some_and(|file| file.is_superseded())
+                });
+                if changed {
+                    TelegramError::Cancelled
+                } else {
+                    err
+                }
+            })?;
 
         let blob = BlobRecord {
             id: blob_id,
@@ -397,11 +421,11 @@ pub async fn upload_packfile_batch_streaming(
                     blob_offset,
                     length,
                 };
-                store_staged_thumbnail(&db, root_key, file, now);
-                let mime = staged_mime(&db, file.node_id())?;
-                db.finish_staged_file(file.node_id(), &entry.blake3_hash, &mime, &[extent])?;
-                staging.finish(file);
-                nodes.extend(db.get_node(file.node_id())?);
+                let content = StagedContent::Extent(&extent);
+                let hash = &entry.blake3_hash;
+                if finish_staged(&mut db, staging, root_key, file, hash, content, now)? {
+                    nodes.extend(db.get_node(file.node_id())?);
+                }
                 packed_file_count += 1;
                 bytes_done = bytes_done.saturating_add(length);
                 on_progress(bytes_done);
@@ -436,6 +460,8 @@ pub async fn upload_packfile_batch_streaming(
             bytes_done = bytes_done.saturating_add(length);
             on_progress(bytes_done);
         }
+        // Bisa kosong bila semua isinya sudah diubah lagi atau dihapus.
+        db.drop_unused_blobs(&[blob_id], now)?;
     }
 
     Ok(PackfileUploadOutcome {
