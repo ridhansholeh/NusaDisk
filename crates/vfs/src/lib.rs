@@ -3,6 +3,8 @@
 //! Read-Ahead Prefetcher.
 
 pub mod cache;
+#[cfg(target_os = "windows")]
+mod drive;
 mod media_server;
 pub mod path;
 mod read_file;
