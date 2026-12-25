@@ -18,7 +18,7 @@ Terima kasih telah tertarik berkontribusi pada **NusaDisk**!
    - Jangan pernah melewati verifikasi tanda tangan Minisign pada auto-updater.
 3. **i18n Lengkap**: Setiap string UI baru wajib punya kunci di `crates/shared/src/i18n.rs` dan teks **Bahasa Indonesia** (`i18n/id.rs`) serta **Bahasa Inggris** (`i18n/en.rs`), menggunakan karakter elipsis Unicode (`…`), bukan `...`.
 4. **Tema**: Gunakan token semantik `cx.theme()` — warna literal hanya boleh berada di `crates/shared/src/theme.rs`.
-5. **Tes unit**: Letakkan di `src/tests/<modul>.rs` pada crate-nya, lalu sambungkan dari `<modul>.rs` dengan `#[path = "tests/<modul>.rs"] mod tests;` supaya kode dan tesnya tidak bertumpuk di satu file.
+5. **Tes unit**: Letakkan di `src/tests/<modul>.rs` pada crate-nya, lalu sambungkan dari `src/<modul>.rs` dengan `#[cfg(test)] #[path = "tests/<modul>.rs"] mod tests;` supaya kode dan tesnya tidak bertumpuk di satu file. Tes untuk submodul (misalnya `src/engine/run.rs`) masuk ke file tes induknya (`src/tests/engine.rs`).
 
 ## Pemeriksaan Sebelum Membuka PR
 
