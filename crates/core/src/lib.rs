@@ -225,6 +225,8 @@ pub enum EngineCommand {
     PauseTransfer { job_id: String },
     /// Lanjutkan job transfer yang dijeda.
     ResumeTransfer { job_id: String },
+    /// Mencoba lagi semua unggahan dari drive virtual yang gagal.
+    RetryDriveUploads,
     /// Batalkan job transfer.
     CancelTransfer { job_id: String },
     /// Hapus riwayat job transfer yang sudah selesai/dibatalkan/gagal.
@@ -397,6 +399,7 @@ impl fmt::Debug for EngineCommand {
                 .debug_struct("PauseTransfer")
                 .field("job_id", job_id)
                 .finish(),
+            Self::RetryDriveUploads => f.write_str("RetryDriveUploads"),
             Self::ResumeTransfer { job_id } => f
                 .debug_struct("ResumeTransfer")
                 .field("job_id", job_id)
@@ -3098,6 +3101,16 @@ async fn run_engine_loop(
                         None,
                         unix_now(),
                     );
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+                ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
+                    .await;
+            }
+            EngineCommand::RetryDriveUploads => {
+                if let Some(db) = ctx.db.as_ref()
+                    && let Err(err) = db.retry_failed_drive_uploads(unix_now())
+                {
+                    warn!(?err, "failed to retry drive uploads");
                 }
                 ctx.emit_transfer_queue(&event_tx).await;
                 ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)

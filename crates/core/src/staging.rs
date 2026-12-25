@@ -1434,6 +1434,7 @@ fn remove_dir(dir: &Path, used: &AtomicU64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DriveBacklog;
     use crate::packfile::{
         DEFAULT_PACKFILE_TARGET_BYTES, PackfileInput, upload_packfile_batch_streaming,
     };
@@ -2303,6 +2304,54 @@ mod tests {
         assert_eq!(snapshot.get_node(&id).unwrap().unwrap(), before);
         assert!(!snapshot.is_staged(&id).unwrap());
         assert_eq!(snapshot.get_file_extents(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn drive_backlog_separates_open_waiting_and_failed_files() {
+        let mut vault = Vault::new();
+        assert_eq!(vault.db.drive_backlog().unwrap(), DriveBacklog::default());
+        let saved = vault.add("laporan.docx", b"isi");
+        // File kunci Office tidak pernah diunggah, jadi tidak ditunggu.
+        vault.add("~$laporan.docx", b"kunci");
+        let open = vault.create("menyalin.bin");
+        open.write_at(b"isi", 0).unwrap();
+        let backlog = vault.db.drive_backlog().unwrap();
+        assert_eq!((backlog.writing, backlog.waiting), (1, 1));
+        assert_eq!(backlog.failed, 0);
+
+        vault.close(&open);
+        vault
+            .staging
+            .queue_uploads(&mut vault.db, 300, 300)
+            .unwrap();
+        let jobs = vault.db.list_transfer_jobs(10).unwrap();
+        let job = jobs
+            .iter()
+            .find(|job| job.node_id.as_deref() == Some(saved.as_str()))
+            .unwrap();
+        vault
+            .db
+            .update_transfer_job(&job.id, TransferStatus::Failed, 0, 3, None, None, 300)
+            .unwrap();
+        assert_eq!(
+            vault.db.drive_backlog().unwrap(),
+            DriveBacklog {
+                writing: 0,
+                waiting: 2,
+                failed: 1,
+            }
+        );
+
+        vault.db.retry_failed_drive_uploads(301).unwrap();
+        assert_eq!(vault.db.drive_backlog().unwrap().failed, 0);
+        let job = vault.db.get_transfer_job(&job.id).unwrap().unwrap();
+        assert_eq!(job.status, TransferStatus::Queued);
+
+        // Ditulis lagi setelah selesai: dihitung sebagai masih ditulis.
+        vault.open(&saved).begin_change(&mut vault.db, 400).unwrap();
+        let backlog = vault.db.drive_backlog().unwrap();
+        assert_eq!((backlog.writing, backlog.waiting), (1, 1));
+        assert_eq!(backlog.failed, 0);
     }
 
     #[test]

@@ -336,6 +336,14 @@ pub enum TextKey {
     TrayPauseTransfers,
     TrayResumeTransfers,
     TrayQuit,
+    LeaveTitle,
+    LeaveWriting,
+    LeaveWaitingUnmount,
+    LeaveWaitingLock,
+    LeaveWaitingQuit,
+    DriveUploadsWaiting,
+    DriveUploadsFailed,
+    ActionRetryUploads,
     SettingsEnabled,
     SettingsDisabled,
     SettingsUploadConnectionsLabel,
@@ -694,6 +702,14 @@ impl TextKey {
         Self::TrayPauseTransfers,
         Self::TrayResumeTransfers,
         Self::TrayQuit,
+        Self::LeaveTitle,
+        Self::LeaveWriting,
+        Self::LeaveWaitingUnmount,
+        Self::LeaveWaitingLock,
+        Self::LeaveWaitingQuit,
+        Self::DriveUploadsWaiting,
+        Self::DriveUploadsFailed,
+        Self::ActionRetryUploads,
         Self::SettingsEnabled,
         Self::SettingsDisabled,
         Self::SettingsUploadConnectionsLabel,
@@ -1128,6 +1144,22 @@ fn translate_id(key: TextKey) -> &'static str {
         TextKey::TrayPauseTransfers => "Jeda Antrean",
         TextKey::TrayResumeTransfers => "Lanjut Antrean",
         TextKey::TrayQuit => "Keluar",
+        TextKey::LeaveTitle => "Masih ada file yang belum terunggah",
+        TextKey::LeaveWriting => {
+            "file di drive masih ditulis aplikasi lain. Simpan dan tutup dulu file itu, karena perubahan yang belum selesai bisa hilang."
+        }
+        TextKey::LeaveWaitingUnmount => {
+            "file belum selesai diunggah. Isinya aman di komputer ini dan tetap diunggah selama NusaDisk terbuka."
+        }
+        TextKey::LeaveWaitingLock => {
+            "file belum selesai diunggah. Isinya aman di komputer ini dan dilanjutkan setelah vault dibuka lagi."
+        }
+        TextKey::LeaveWaitingQuit => {
+            "file belum selesai diunggah. Isinya aman di komputer ini dan dilanjutkan saat NusaDisk dibuka lagi."
+        }
+        TextKey::DriveUploadsWaiting => "file belum terunggah",
+        TextKey::DriveUploadsFailed => "gagal diunggah",
+        TextKey::ActionRetryUploads => "Coba Lagi",
         TextKey::SettingsEnabled => "Aktif",
         TextKey::SettingsDisabled => "Mati",
         TextKey::SettingsUploadConnectionsLabel => "Koneksi Upload Paralel",
@@ -1575,6 +1607,22 @@ fn translate_en(key: TextKey) -> &'static str {
         TextKey::TrayPauseTransfers => "Pause Queue",
         TextKey::TrayResumeTransfers => "Resume Queue",
         TextKey::TrayQuit => "Quit",
+        TextKey::LeaveTitle => "Some files are not uploaded yet",
+        TextKey::LeaveWriting => {
+            "file(s) on the drive are still being written by another app. Save and close them first, because unfinished changes may be lost."
+        }
+        TextKey::LeaveWaitingUnmount => {
+            "file(s) are not uploaded yet. Their contents are safe on this computer and keep uploading while NusaDisk is open."
+        }
+        TextKey::LeaveWaitingLock => {
+            "file(s) are not uploaded yet. Their contents are safe on this computer and uploading continues after you unlock the vault."
+        }
+        TextKey::LeaveWaitingQuit => {
+            "file(s) are not uploaded yet. Their contents are safe on this computer and uploading continues when you reopen NusaDisk."
+        }
+        TextKey::DriveUploadsWaiting => "file(s) not uploaded yet",
+        TextKey::DriveUploadsFailed => "failed to upload",
+        TextKey::ActionRetryUploads => "Try Again",
         TextKey::SettingsEnabled => "On",
         TextKey::SettingsDisabled => "Off",
         TextKey::SettingsUploadConnectionsLabel => "Parallel Upload Connections",

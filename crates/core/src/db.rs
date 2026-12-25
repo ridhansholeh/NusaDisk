@@ -12,6 +12,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::crypto::{BLOB_ID_LEN, NONCE_PREFIX_LEN};
+use crate::staging::is_temp_name;
 
 /// Versi skema SQLite saat ini.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -300,6 +301,17 @@ pub struct ThumbnailRecord {
     pub height: u32,
     pub encrypted_webp: Vec<u8>,
     pub updated_at: i64,
+}
+
+/// File dari drive virtual yang isinya belum sampai ke Telegram.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriveBacklog {
+    /// Masih ditulis aplikasi lain; perubahannya bisa hilang bila drive dilepas.
+    pub writing: usize,
+    /// Sudah selesai ditulis dan menunggu atau sedang diunggah.
+    pub waiting: usize,
+    /// Bagian dari `waiting` yang unggahannya gagal.
+    pub failed: usize,
 }
 
 /// Representasi baris tabel `transfer_jobs` persisten.
@@ -2073,6 +2085,42 @@ impl VaultDb {
         )?;
         let rows = stmt.query_map([closed_before], row_to_node)?;
         rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Isi drive virtual yang belum sampai ke Telegram.
+    pub fn drive_backlog(&self) -> Result<DriveBacklog, DbError> {
+        let mut backlog = DriveBacklog::default();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT n.name, s.closed_at IS NULL OR s.closed_at = ?1
+             FROM staged_files s INNER JOIN nodes n ON n.id = s.node_id",
+        )?;
+        let mut rows = stmt.query([REWRITING])?;
+        while let Some(row) = rows.next()? {
+            if row.get(1)? {
+                backlog.writing += 1;
+            } else if !is_temp_name(row.get_ref(0)?.as_str().unwrap_or_default()) {
+                backlog.waiting += 1;
+            }
+        }
+        let failed: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM transfer_jobs WHERE status = 'failed' AND direction = 'upload'
+             AND node_id IN (SELECT node_id FROM staged_files)",
+            [],
+            |row| row.get(0),
+        )?;
+        backlog.failed = usize::try_from(failed).unwrap_or_default();
+        Ok(backlog)
+    }
+
+    /// Mengantrekan ulang semua unggahan dari drive virtual yang gagal.
+    pub fn retry_failed_drive_uploads(&self, now: i64) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE transfer_jobs SET status = 'queued', error_message = NULL, updated_at = ?1
+             WHERE status = 'failed' AND direction = 'upload'
+             AND node_id IN (SELECT node_id FROM staged_files)",
+            [now],
+        )?;
+        Ok(())
     }
 
     /// Apakah ada file di penampungan yang tertutup setelah `time`.

@@ -31,7 +31,7 @@ use gpui_kit::{
 use nusadisk_core::{
     APP_VERSION, EngineCommand, EngineEvent, EngineHandle, EngineStatus, InstallMode, UpdateState,
     VaultStats, VfsSettings,
-    db::{TransferStatus, VaultDb},
+    db::{DriveBacklog, TransferStatus, VaultDb},
     launch_verified_update,
     telegram::TelegramSessionState,
     vault::VaultState,
@@ -53,6 +53,14 @@ use crate::tray::{
     TrayAction, TrayController, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
     open_https_url_in_browser, open_path_in_windows, show_window_hwnd,
 };
+
+/// Tindakan yang memutus drive virtual.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Unmount,
+    Lock,
+    Quit,
+}
 
 /// Root view aplikasi desktop NusaDisk (dibungkus otomatis oleh `Root` lewat
 /// `gpui_kit::open_window`).
@@ -76,6 +84,7 @@ pub struct NusaDiskShell {
     transfers_paused: bool,
     active_transfer_count: usize,
     trash_count: usize,
+    drive_backlog: DriveBacklog,
     update_state: UpdateState,
     update_banner_dismissed: bool,
     auto_update_triggered: bool,
@@ -230,7 +239,8 @@ impl NusaDiskShell {
             let was_maximized_close = Arc::clone(&window_was_maximized);
             let vfs_close = Arc::clone(&vfs);
             let engine_close = Arc::clone(&engine);
-            window.on_window_should_close(cx, move |window, _| {
+            let shell = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
                 // Video selayar penuh: jangan sampai jendela kembali dari tray tanpa bingkai.
                 if window.is_fullscreen() {
                     window.toggle_fullscreen();
@@ -241,6 +251,15 @@ impl NusaDiskShell {
                 {
                     let was_max = hide_window_hwnd(hwnd);
                     was_maximized_close.store(was_max, Ordering::Release);
+                    return false;
+                }
+                let warned = !quitting.load(Ordering::Acquire)
+                    && shell
+                        .update(cx, |shell, cx| {
+                            shell.warn_before_leaving(Leave::Quit, window, cx)
+                        })
+                        .unwrap_or_default();
+                if warned {
                     return false;
                 }
                 if let Ok(mut v) = vfs_close.lock() {
@@ -279,10 +298,26 @@ impl NusaDiskShell {
                         });
                         continue;
                     }
-                    let updated = this.update(cx, |shell, cx| {
-                        shell.handle_tray_action(action, cx);
+                    // Peringatan hanya terlihat bila jendelanya tampil.
+                    let Ok(warns) = this.update(cx, |shell, _| {
+                        let leaves = match action {
+                            TrayAction::Quit => true,
+                            TrayAction::ToggleMount => shell.is_drive_mounted(),
+                            _ => false,
+                        };
+                        leaves && shell.read_drive_backlog() != DriveBacklog::default()
+                    }) else {
+                        break;
+                    };
+                    if warns && let Some(hwnd) = tray_hwnd {
+                        show_window_hwnd(hwnd, tray_was_maximized.load(Ordering::Acquire));
+                    }
+                    let updated = win_handle.update(cx, |_, window, cx| {
+                        this.update(cx, |shell, cx| {
+                            shell.handle_tray_action(action, window, cx);
+                        })
                     });
-                    if updated.is_err() {
+                    if !matches!(updated, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -336,6 +371,7 @@ impl NusaDiskShell {
             transfers_paused: false,
             active_transfer_count: 0,
             trash_count: 0,
+            drive_backlog: DriveBacklog::default(),
             update_state: UpdateState::Idle,
             update_banner_dismissed: false,
             auto_update_triggered: false,
@@ -372,14 +408,17 @@ impl NusaDiskShell {
         tray.update_labels(tr(cx, TextKey::TrayOpenApp), &mount_label, pause_label);
     }
 
-    fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
+    fn handle_tray_action(
+        &mut self,
+        action: TrayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             TrayAction::ShowWindow => {
                 // Ditangani langsung di `tray_task` di luar borrow GPUI `App`.
             }
-            TrayAction::ToggleMount => {
-                self.toggle_mount_drive(cx);
-            }
+            TrayAction::ToggleMount => self.press_mount_button(window, cx),
             TrayAction::ToggleTransfers => {
                 self.transfers_paused = !self.transfers_paused;
                 let cmd = if self.transfers_paused {
@@ -393,7 +432,39 @@ impl NusaDiskShell {
                 self.sync_tray_labels(cx);
                 cx.notify();
             }
-            TrayAction::Quit => {
+            TrayAction::Quit => self.request_leave(Leave::Quit, window, cx),
+        }
+    }
+
+    fn is_drive_mounted(&self) -> bool {
+        self.vfs
+            .lock()
+            .is_ok_and(|v| v.mounted_drive_letter().is_some())
+    }
+
+    fn press_mount_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_drive_mounted() {
+            self.request_leave(Leave::Unmount, window, cx);
+        } else {
+            self.toggle_mount_drive(cx);
+        }
+    }
+
+    /// Menjalankan `leave`, setelah persetujuan bila masih ada file yang belum
+    /// terunggah.
+    fn request_leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.warn_before_leaving(leave, window, cx) {
+            self.leave(leave, window, cx);
+        }
+    }
+
+    fn leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        match leave {
+            // Bisa sudah dilepas dari tray selagi dialog terbuka.
+            Leave::Unmount if self.is_drive_mounted() => self.toggle_mount_drive(cx),
+            Leave::Unmount => {}
+            Leave::Lock => self.lock_vault(window, cx),
+            Leave::Quit => {
                 self.quitting_flag.store(true, Ordering::Release);
                 if let Ok(mut v) = self.vfs.lock() {
                     v.unmount();
@@ -404,14 +475,85 @@ impl NusaDiskShell {
         }
     }
 
+    /// File dari drive yang belum terunggah; kosong selama vault terkunci karena
+    /// tidak ada yang sedang ditulis atau diunggah.
+    // ponytail: dibaca langsung di thread UI (~12 ms untuk 10 ribu file); pindahkan
+    // ke event engine bila terasa.
+    fn read_drive_backlog(&self) -> DriveBacklog {
+        if !matches!(self.vault_state, VaultState::Unlocked { .. }) {
+            return DriveBacklog::default();
+        }
+        VaultDb::open_existing(self.engine.read_handle().db_path())
+            .and_then(|db| db.drive_backlog())
+            .unwrap_or_else(|err| {
+                warn!(?err, "failed to count files waiting for upload");
+                DriveBacklog::default()
+            })
+    }
+
+    /// Menampilkan peringatan sebelum `leave`; `false` bila tidak perlu.
+    fn warn_before_leaving(
+        &mut self,
+        leave: Leave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let backlog = self.read_drive_backlog();
+        if backlog == DriveBacklog::default() {
+            return false;
+        }
+        // Menekan tombol tutup berulang kali tidak boleh menumpuk dialog.
+        window.close_all_dialogs(cx);
+        let shell_entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (waiting, action) = match leave {
+                Leave::Unmount => (TextKey::LeaveWaitingUnmount, TextKey::ActionUnmountDrive),
+                Leave::Lock => (TextKey::LeaveWaitingLock, TextKey::ActionLockVault),
+                Leave::Quit => (TextKey::LeaveWaitingQuit, TextKey::TrayQuit),
+            };
+            let line = |count: usize, key| {
+                (count > 0).then(|| div().text_sm().child(format!("{count} {}", tr(cx, key))))
+            };
+            let writing = line(backlog.writing, TextKey::LeaveWriting);
+            let shell = shell_entity.clone();
+            let proceed = Button::new("leave-proceed")
+                .cursor_pointer()
+                .label(tr(cx, action))
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    shell.update(cx, |shell, cx| shell.leave(leave, window, cx));
+                });
+            dialog
+                .w(px(460.0))
+                .title(tr(cx, TextKey::LeaveTitle))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .py_2()
+                        .children(writing.map(|line| line.text_color(cx.theme().warning)))
+                        .children(line(backlog.waiting, waiting)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("leave-cancel")
+                                .ghost()
+                                .cursor_pointer()
+                                .label(tr(cx, TextKey::ActionCancel))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(if backlog.writing > 0 {
+                            proceed.danger()
+                        } else {
+                            proceed.primary()
+                        }),
+                )
+        });
+        true
+    }
+
     fn toggle_mount_drive(&mut self, cx: &mut Context<Self>) {
-        let already_mounted = self
-            .vfs
-            .lock()
-            .ok()
-            .and_then(|v| v.mounted_drive_letter())
-            .is_some();
-        if already_mounted {
+        if self.is_drive_mounted() {
             if let Ok(mut v) = self.vfs.lock() {
                 v.unmount();
             }
@@ -498,6 +640,7 @@ impl NusaDiskShell {
                     VaultState::NeedsOnboarding => {}
                 }
                 self.vault_state = state;
+                self.drive_backlog = self.read_drive_backlog();
                 cx.notify();
             }
             EngineEvent::TelegramSessionChanged { state, api_id } => {
@@ -563,6 +706,7 @@ impl NusaDiskShell {
                 if let VaultState::Unlocked { stats, .. } = &mut self.vault_state {
                     *stats = vault_stats;
                 }
+                self.drive_backlog = self.read_drive_backlog();
                 self.explorer.update(cx, |panel, cx| {
                     panel.on_explorer_snapshot(parent_id, breadcrumbs, nodes, trashed_items, cx);
                 });
@@ -606,6 +750,11 @@ impl NusaDiskShell {
                         )
                     })
                     .count();
+                let backlog = self.read_drive_backlog();
+                if backlog != self.drive_backlog {
+                    self.drive_backlog = backlog;
+                    cx.notify();
+                }
                 self.transfers.update(cx, |panel, cx| {
                     panel.on_queue_updated(jobs, cx);
                 });
@@ -755,7 +904,8 @@ impl NusaDiskShell {
             return;
         };
 
-        if self.active_transfer_count == 0 {
+        let writing = self.read_drive_backlog().writing;
+        if self.active_transfer_count == 0 && writing == 0 {
             self.execute_verified_update_install(verified_path, mode, cx);
             return;
         }
@@ -766,7 +916,12 @@ impl NusaDiskShell {
                 "{} (v{version})",
                 tr(cx, TextKey::UpdateConfirmInstallTitle)
             );
-            let body = tr(cx, TextKey::UpdateActiveTransfersWarning);
+            let transfers = tr(cx, TextKey::UpdateActiveTransfersWarning);
+            let body = if writing > 0 {
+                format!("{writing} {} {transfers}", tr(cx, TextKey::LeaveWriting))
+            } else {
+                transfers.to_owned()
+            };
             let confirm = tr(cx, TextKey::UpdateConfirmInstallAction);
             let cancel = tr(cx, TextKey::UpdateCancelAction);
             let shell = shell_entity.clone();
@@ -1143,9 +1298,9 @@ impl NusaDiskShell {
                                 .cursor_pointer()
                                 .icon(LucideIcon::Lock)
                                 .label(tr(cx, TextKey::ActionLockVault))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.lock_vault(window, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.request_leave(Leave::Lock, window, cx);
+                                })),
                         )
                     })
                     .child(
@@ -1482,8 +1637,8 @@ impl NusaDiskShell {
                                 LucideIcon::HardDrive
                             })
                             .label(mount_button)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_mount_drive(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.press_mount_button(window, cx);
                             })),
                     )
                     .when(is_mounted, |this| {
@@ -1510,8 +1665,52 @@ impl NusaDiskShell {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(mount_note),
-                    ),
+                    )
+                    .children(self.render_drive_backlog(cx)),
             )
+    }
+
+    fn render_drive_backlog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (waiting, failed) = (self.drive_backlog.waiting, self.drive_backlog.failed);
+        (waiting > 0).then(|| {
+            v_flex()
+                .gap_1()
+                .text_xs()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(Icon::new(LucideIcon::Upload).xsmall())
+                        .child(format!(
+                            "{waiting} {}",
+                            tr(cx, TextKey::DriveUploadsWaiting)
+                        )),
+                )
+                .when(failed > 0, |this| {
+                    this.child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div().text_color(cx.theme().danger).child(format!(
+                                    "{failed} {}",
+                                    tr(cx, TextKey::DriveUploadsFailed)
+                                )),
+                            )
+                            .child(
+                                Button::new("sidebar-retry-uploads")
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .label(tr(cx, TextKey::ActionRetryUploads))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let retry = EngineCommand::RetryDriveUploads;
+                                        if let Err(err) = this.engine.send(retry) {
+                                            error!(?err, "failed to retry uploads");
+                                        }
+                                    })),
+                            ),
+                    )
+                })
+        })
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
