@@ -28,3 +28,22 @@ fn default_locale_is_indonesian_and_toggles() {
     assert_eq!(Locale::Id.toggle(), Locale::En);
     assert_eq!(Locale::En.toggle(), Locale::Id);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_texts_do_not_mention_windows() {
+    for &key in TextKey::ALL {
+        for locale in [Locale::Id, Locale::En] {
+            let text = t(locale, key);
+            for word in [
+                "Windows",
+                "WinFsp",
+                "DPAPI",
+                "dari Explorer",
+                "from Explorer",
+            ] {
+                assert!(!text.contains(word), "{key:?} says {word}: {text}");
+            }
+        }
+    }
+}

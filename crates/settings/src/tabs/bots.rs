@@ -49,6 +49,7 @@ impl SettingsDialogView {
         } else {
             let detail =
                 message.unwrap_or_else(|| tr(cx, TextKey::SettingsBotStatusError).to_owned());
+            let detail = localized_error(current_locale(cx), detail);
             BotFeedback::Error(format!("{name}: {detail}"))
         });
         cx.notify();
@@ -56,7 +57,10 @@ impl SettingsDialogView {
 
     pub fn on_bot_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.bot_adding = false;
-        self.bot_feedback = Some(BotFeedback::Error(message));
+        self.bot_feedback = Some(BotFeedback::Error(localized_error(
+            current_locale(cx),
+            message,
+        )));
         cx.notify();
     }
 

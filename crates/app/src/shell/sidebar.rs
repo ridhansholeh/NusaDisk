@@ -6,9 +6,10 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
 use gpui_kit::{FontWeight, div};
-use nusadisk_shared::{ExplorerFilter, format_bytes};
+use nusadisk_shared::{ExplorerFilter, current_locale, format_bytes};
 use nusadisk_vfs::MountState;
 
+use super::drive::mount_error_text;
 use super::*;
 
 impl NusaDiskShell {
@@ -124,7 +125,7 @@ impl NusaDiskShell {
             MountState::Mounted { .. } => tr(cx, TextKey::DriveStatusMounted).to_owned(),
             MountState::Mounting => tr(cx, TextKey::DriveStatusMounting).to_owned(),
             MountState::Unmounted => tr(cx, TextKey::DriveStatusUnmounted).to_owned(),
-            MountState::Error(msg) => msg.clone(),
+            MountState::Error(err) => mount_error_text(current_locale(cx), err),
         };
         let driver_label = if self.drive_available {
             tr(cx, TextKey::DriveStatusReady)
