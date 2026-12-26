@@ -5,6 +5,16 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ## [Unreleased]
 
 ### Ditambahkan
+
+### Diubah
+
+### Diperbaiki
+
+### Keamanan
+
+## [0.2.0] — 2026-12-26
+
+### Ditambahkan
 - **NusaDisk untuk Linux**: Tersedia sebagai satu file AppImage x86_64 (glibc 2.35 ke atas) dengan kemampuan yang sama seperti di Windows, termasuk drive virtual yang bisa ditulis di `~/NusaDisk`, ikon tray, mulai otomatis, dan pembaruan otomatis yang terverifikasi. Sesi Telegram dan token bot dienkripsi dengan kunci di Secret Service (GNOME Keyring, KWallet, atau KeePassXC). Kebutuhan sistem dan perbedaannya dari Windows ada di README.
 - **Menu Sampah & Hapus Permanen (Telegram GC)**: Menambahkan menu **Sampah** di sidebar (dengan counter jumlah item), opsi *Pulihkan* (beserta resolusi bentrok nama & fallback ke root Vault), *Hapus Permanen* (baik dari Sampah maupun checkbox opsi sekunder di dialog hapus Explorer), *Kosongkan Sampah*, antrean persisten `pending_telegram_deletes` untuk penghapusan pesan Telegram saat kembali online, serta eviction cache lokal VFS untuk blob orphan.
 - **Estimasi Waktu (ETA) & Countdown `FLOOD_WAIT` di Antrean Transfer**: Menambahkan kolom estimasi sisa waktu per item aktif (`~3m 12d` / `~1j 25m`), total ETA antrean di header panel Transfer Queue, serta hitung mundur *live* per detik untuk job berstatus `FLOOD_WAIT`.
