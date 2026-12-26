@@ -5,6 +5,9 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+#[cfg(target_os = "linux")]
+const PORTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 thread_local! {
     static HOLDERS: Cell<usize> = const { Cell::new(0) };
 }
@@ -50,31 +53,18 @@ fn request(on: bool) {
 fn request(on: bool) {
     use std::sync::LazyLock;
 
-    use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
     use async_channel::{Sender, unbounded};
 
     static REQUESTS: LazyLock<Sender<bool>> = LazyLock::new(|| {
         let (sender, receiver) = unbounded();
         std::thread::spawn(move || {
             async_io::block_on(async move {
-                let mut held = None;
+                let mut held: Option<ashpd::zbus::Connection> = None;
                 while let Ok(on) = receiver.recv().await {
-                    let result = match (on, held.take()) {
-                        (true, None) => async {
-                            let options = InhibitOptions::default().set_reason("NusaDisk");
-                            let portal = InhibitProxy::new().await?;
-                            portal.inhibit(None, InhibitFlags::IDLE, options).await
-                        }
-                        .await
-                        .map(|request| held = Some(request)),
-                        (false, Some(request)) => request.close().await,
-                        (_, unchanged) => {
-                            held = unchanged;
-                            Ok(())
-                        }
-                    };
-                    if let Err(err) = result {
-                        tracing::warn!(%err, on, "failed to change the screen inhibitor");
+                    match (on, held.take()) {
+                        (true, None) => held = keep_screen_on().await,
+                        (true, unchanged) => held = unchanged,
+                        (false, connection) => release_screen(connection).await,
                     }
                 }
             });
@@ -82,6 +72,47 @@ fn request(on: bool) {
         sender
     });
     let _ = REQUESTS.try_send(on);
+}
+
+/// Koneksi sendiri untuk tiap permintaan: portal membatalkannya begitu koneksinya
+/// ditutup, juga bila portal macet dan baru mengabulkannya belakangan.
+#[cfg(target_os = "linux")]
+async fn keep_screen_on() -> Option<ashpd::zbus::Connection> {
+    use std::pin::pin;
+
+    use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
+    use futures_util::future::{Either, select};
+
+    let connection = match ashpd::zbus::Connection::session().await {
+        Ok(connection) => connection,
+        Err(err) => {
+            tracing::warn!(%err, "failed to reach the session bus");
+            return None;
+        }
+    };
+    let portal_connection = connection.clone();
+    let inhibit = pin!(async move {
+        let options = InhibitOptions::default().set_reason("NusaDisk");
+        let portal = InhibitProxy::with_connection(portal_connection).await?;
+        portal.inhibit(None, InhibitFlags::IDLE, options).await
+    });
+    let failure = match select(inhibit, async_io::Timer::after(PORTAL_TIMEOUT)).await {
+        Either::Left((Ok(_), _)) => return Some(connection),
+        Either::Left((Err(err), _)) => err.to_string(),
+        Either::Right(_) => "no answer from the desktop portal".to_owned(),
+    };
+    tracing::warn!(failure, "failed to keep the screen on");
+    release_screen(Some(connection)).await;
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn release_screen(connection: Option<ashpd::zbus::Connection>) {
+    if let Some(connection) = connection
+        && let Err(err) = connection.close().await
+    {
+        tracing::warn!(%err, "failed to release the screen");
+    }
 }
 
 /// ponytail: tambahkan IOKit saat aplikasi dibangun untuk macOS.

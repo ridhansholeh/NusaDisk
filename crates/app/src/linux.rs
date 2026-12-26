@@ -402,7 +402,10 @@ fn exec_line(program: &Path) -> String {
             _ => quoted.push(ch),
         }
     }
-    format!("Exec=\"{quoted}\"")
+    // GLib mencari programnya sebelum `%%` dikembalikan menjadi `%`, lalu menolak
+    // berkasnya; dengan `env`, yang dicari adalah `env`.
+    let launcher = if quoted.contains('%') { "env " } else { "" };
+    format!("Exec={launcher}\"{quoted}\"")
 }
 
 fn desktop_entry(program: &Path) -> String {

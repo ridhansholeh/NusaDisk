@@ -8,7 +8,7 @@ fn desktop_entry_escapes_the_program_path() {
     for line in [
         "Type=Application",
         "Name=NusaDisk",
-        r#"Exec="/opt/Nusa Disk/a\\"b\\$c%%d.AppImage""#,
+        r#"Exec=env "/opt/Nusa Disk/a\\"b\\$c%%d.AppImage""#,
         "Icon=io.github.ridhansholeh.NusaDisk",
         "StartupWMClass=io.github.ridhansholeh.NusaDisk",
     ] {
@@ -73,6 +73,30 @@ fn an_entry_follows_the_renamed_program() {
     assert_eq!(fs::read_to_string(&entry).unwrap(), with_arguments);
 
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Tombol tutup hanya boleh menyembunyikan jendela selama ikon tray terlihat.
+#[test]
+fn the_tray_follows_the_panel() {
+    use ksni::Tray as _;
+
+    let available = Arc::new(AtomicBool::new(true));
+    let tray = Tray {
+        actions: unbounded().0,
+        available: Arc::clone(&available),
+        icon: tray_icon().unwrap(),
+        open_label: String::new(),
+        mount_label: String::new(),
+        pause_label: String::new(),
+        quit_label: String::new(),
+    };
+    assert!(
+        tray.tray_unavailable(ksni::Error::NoWatcher),
+        "keeps waiting"
+    );
+    assert!(!available.load(Ordering::Acquire));
+    tray.tray_available();
+    assert!(available.load(Ordering::Acquire));
 }
 
 #[test]
