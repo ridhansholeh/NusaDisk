@@ -34,6 +34,10 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Restore/Hide System Tray Tanpa Error `RefCell already borrowed`**: Memindahkan panggilan Win32 `show_window_hwnd` keluar dari borrow aktif GPUI `App` pada `tray_task` dan mengganti `ShowWindow(..., SW_HIDE)` menjadi `ShowWindowAsync` pada `hide_window_hwnd` agar dispatch `WndProc` sinkron tidak lagi memicu konflik borrow saat menampilkan atau menyembunyikan jendela dari tray.
 - **Placeholder Ikut Bahasa**: Teks petunjuk di kolom input (pencarian Explorer, dialog **Buat Folder** dan **Pindahkan ke…**, Bot Pool, serta passphrase di Pengaturan) kini langsung berganti saat bahasa diubah, tanpa menghapus teks yang sudah diketik.
 - **Dialog Pilih File Tidak Lagi Tertutup Jendela Aplikasi**: Dialog Windows untuk mengunggah file, mengunggah folder, dan memilih lokasi unduhan kini selalu berada di depan NusaDisk, dan jendela aplikasi tidak bisa diklik sampai dialog ditutup.
+- **Drive Tidak Lagi Macet Saat Isi File Tidak Lengkap**: Membuka file yang catatan isinya hilang atau kurang dari ukurannya kini langsung memberi pesan galat. Sebelumnya Windows mengulang pembacaannya tanpa henti sehingga aplikasi yang membukanya ikut macet.
+- **Pembaruan Aplikasi yang Gagal Bisa Dicoba Lagi**: Unduhan pembaruan yang gagal kini tampil di banner dan di Pengaturan dengan tombol **Coba Lagi**. Penyebabnya dijelaskan dalam bahasa aplikasi, dan pembaruan tidak bisa lagi diunduh dua kali bersamaan.
+- **Pesan Galat Bot dan Drive Ikut Bahasa**: Galat pengelola kata sandi di Bot Pool dan galat saat memasang drive kini mengikuti bahasa aplikasi.
+- **Teks Lisensi GPL-3 di Paket Windows**: Installer dan Portable kini menyertakan `GPL-3.txt`, yang dirujuk oleh lisensi `ffmpeg`.
 
 ### Keamanan
 
