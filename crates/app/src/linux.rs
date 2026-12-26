@@ -10,6 +10,7 @@ use std::{fs, io};
 use async_channel::{Receiver, Sender, unbounded};
 use ksni::blocking::TrayMethods as _;
 use ksni::menu::StandardItem;
+use nusadisk_core::updater::appimage_path;
 use nusadisk_core::vault::xdg_home;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
@@ -294,8 +295,52 @@ pub fn install_app_menu_entry() -> Result<(), String> {
     install_menu_entry(&xdg_home("XDG_DATA_HOME", ".local/share")).map_err(|err| err.to_string())
 }
 
+/// Nama AppImage memuat versi dan bisa diganti pengguna, jadi entri mulai otomatis dan
+/// menu aplikasi diarahkan ke berkas yang sedang berjalan setiap kali aplikasi dibuka.
+pub fn refresh_desktop_entries() {
+    let Some(program) = appimage_path() else {
+        return;
+    };
+    for entry in [
+        autostart_entry(&xdg_home("XDG_CONFIG_HOME", ".config")),
+        menu_entry(&xdg_home("XDG_DATA_HOME", ".local/share")),
+    ] {
+        match point_entry_to(&entry, &program) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                warn!(%err, entry = %entry.display(), "failed to refresh a desktop entry");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hanya mengganti baris `Exec`; perubahan lain dari pengguna dipertahankan.
+fn point_entry_to(entry: &Path, program: &Path) -> io::Result<()> {
+    let old = fs::read_to_string(entry)?;
+    let exec = exec_line(program);
+    let new: String = old
+        .split_inclusive('\n')
+        .map(|line| match line.starts_with("Exec=") {
+            true if !line.starts_with(&exec) => format!("{exec}\n"),
+            _ => line.to_owned(),
+        })
+        .collect();
+    if new != old {
+        fs::write(entry, new)?;
+    }
+    Ok(())
+}
+
+fn autostart_entry(config_home: &Path) -> PathBuf {
+    config_home.join(format!("autostart/{APP_ID}.desktop"))
+}
+
+fn menu_entry(data_home: &Path) -> PathBuf {
+    data_home.join(format!("applications/{APP_ID}.desktop"))
+}
+
 fn set_autostart(config_home: &Path, enabled: bool) -> io::Result<()> {
-    let entry = config_home.join(format!("autostart/{APP_ID}.desktop"));
+    let entry = autostart_entry(config_home);
     if enabled {
         return write_file(&entry, desktop_entry(&program()?).as_bytes());
     }
@@ -308,8 +353,10 @@ fn set_autostart(config_home: &Path, enabled: bool) -> io::Result<()> {
 fn install_menu_entry(data_home: &Path) -> io::Result<()> {
     let icon = data_home.join(format!("icons/hicolor/256x256/apps/{APP_ID}.png"));
     write_file(&icon, ICON_PNG)?;
-    let entry = data_home.join(format!("applications/{APP_ID}.desktop"));
-    write_file(&entry, desktop_entry(&program()?).as_bytes())
+    write_file(
+        &menu_entry(data_home),
+        desktop_entry(&program()?).as_bytes(),
+    )
 }
 
 fn write_file(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -317,18 +364,15 @@ fn write_file(path: &Path, content: &[u8]) -> io::Result<()> {
     fs::write(path, content)
 }
 
-/// AppImage berjalan dari folder sementara; `APPIMAGE` menunjuk berkas aslinya.
+/// AppImage berjalan dari folder sementara, jadi yang dipakai berkas aslinya.
 fn program() -> io::Result<PathBuf> {
-    match std::env::var_os("APPIMAGE") {
-        Some(path) => Ok(path.into()),
-        None => std::env::current_exe(),
-    }
+    appimage_path().map_or_else(std::env::current_exe, Ok)
 }
 
 /// `Exec` di-escape dua kali: untuk tanda kutip, lalu untuk isi berkas `.desktop`.
-fn desktop_entry(exec: &Path) -> String {
+fn exec_line(program: &Path) -> String {
     let mut quoted = String::new();
-    for ch in exec.to_string_lossy().chars() {
+    for ch in program.to_string_lossy().chars() {
         match ch {
             '"' | '`' | '$' => quoted.extend([r"\\", &ch.to_string()]),
             '\\' => quoted.push_str(r"\\\\"),
@@ -336,11 +380,16 @@ fn desktop_entry(exec: &Path) -> String {
             _ => quoted.push(ch),
         }
     }
+    format!("Exec=\"{quoted}\"")
+}
+
+fn desktop_entry(program: &Path) -> String {
+    let exec = exec_line(program);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=NusaDisk\n\
-         Exec=\"{quoted}\"\n\
+         {exec}\n\
          Icon={APP_ID}\n\
          Terminal=false\n\
          Categories=Network;FileTransfer;\n\
