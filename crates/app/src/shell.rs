@@ -70,9 +70,15 @@ enum CloseAction {
     Quit,
 }
 
-/// Tanpa ikon tray, jendela yang disembunyikan tidak bisa dipanggil lagi.
-fn close_action(quitting: bool, to_tray: bool, tray_available: bool) -> CloseAction {
-    if !quitting && to_tray && tray_available {
+/// Tanpa ikon tray, jendela yang disembunyikan tidak bisa dipanggil lagi. Tanpa cara
+/// menyembunyikannya, tombol tutup tidak akan berbuat apa-apa.
+fn close_action(
+    quitting: bool,
+    to_tray: bool,
+    tray_available: bool,
+    can_hide: bool,
+) -> CloseAction {
+    if !quitting && to_tray && tray_available && can_hide {
         CloseAction::ToTray
     } else {
         CloseAction::Quit
@@ -437,7 +443,9 @@ impl NusaDiskShell {
         let quitting = self.quitting_flag.load(Ordering::Acquire);
         let tray_available = self.tray.as_ref().is_some_and(TrayController::is_available);
         let to_tray = self.vfs_settings.minimize_to_tray;
-        if close_action(quitting, to_tray, tray_available) == CloseAction::ToTray {
+        // Sway dan sejenisnya tidak mengenal jendela yang diminimalkan.
+        let can_hide = self.window_hwnd.is_some() || window.window_controls().minimize;
+        if close_action(quitting, to_tray, tray_available, can_hide) == CloseAction::ToTray {
             if let Some(hwnd) = self.window_hwnd {
                 self.window_was_maximized
                     .store(hide_window_hwnd(hwnd), Ordering::Release);

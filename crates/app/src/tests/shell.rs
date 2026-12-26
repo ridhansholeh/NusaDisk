@@ -1,18 +1,18 @@
 use super::*;
 
 #[test]
-fn closing_hides_only_with_a_working_tray() {
-    for quitting in [false, true] {
-        for to_tray in [false, true] {
-            for tray_available in [false, true] {
-                let expected = if (quitting, to_tray, tray_available) == (false, true, true) {
-                    CloseAction::ToTray
-                } else {
-                    CloseAction::Quit
-                };
-                assert_eq!(close_action(quitting, to_tray, tray_available), expected);
-            }
-        }
+fn closing_hides_only_a_window_that_can_come_back() {
+    for case in 0..16 {
+        let [quitting, to_tray, tray_available, can_hide] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+        let expected = if case == 2 | 4 | 8 {
+            CloseAction::ToTray
+        } else {
+            CloseAction::Quit
+        };
+        assert_eq!(
+            close_action(quitting, to_tray, tray_available, can_hide),
+            expected
+        );
     }
 }
 
@@ -43,8 +43,9 @@ fn mount_errors_are_translated() {
         text(Locale::Id, &failed),
         "Drive gagal dipasang: Permission denied"
     );
-    assert_ne!(
+    // Cara memasangnya sudah tertulis tepat di bawahnya.
+    assert_eq!(
         text(Locale::Id, &VfsError::DriverMissing),
-        text(Locale::En, &VfsError::DriverMissing)
+        nusadisk_shared::t(Locale::Id, TextKey::DriveStatusDriverMissing)
     );
 }

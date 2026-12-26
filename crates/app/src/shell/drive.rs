@@ -14,7 +14,7 @@ use super::*;
 pub(super) fn mount_error_text(locale: Locale, err: &VfsError) -> String {
     let text = |key| t(locale, key);
     match err {
-        VfsError::DriverMissing => text(TextKey::DriveDriverInstallHint).to_owned(),
+        VfsError::DriverMissing => text(TextKey::DriveStatusDriverMissing).to_owned(),
         VfsError::MountPointNotEmpty(path) => {
             format!("{}: {}", path.display(), text(TextKey::DriveErrorNotEmpty))
         }
