@@ -1,14 +1,14 @@
 # Pemberitahuan Komponen Pihak Ketiga / Third-Party Notices
 
-NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Paket rilis biner Windows juga menggunakan atau menyertakan komponen pihak ketiga berikut:
+NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Paket rilis biner Windows dan Linux juga menggunakan atau menyertakan komponen pihak ketiga berikut:
 
-## 1. FFmpeg (`ffmpeg.exe` — Build LGPL Minimal, Sidecar Terpisah)
+## 1. FFmpeg (`ffmpeg.exe` / `ffmpeg` — Build LGPL Minimal, Sidecar Terpisah)
 
-- **Penggunaan**: Dipanggil sebagai proses *sidecar* terpisah (`ffmpeg.exe`) untuk mengekstrak 1 frame thumbnail video dan mendekode video/audio saat diputar di pratinjau. NusaDisk **tidak** melakukan *static-linking* terhadap library FFmpeg.
-- **Lisensi**: GNU Lesser General Public License v2.1 atau lebih baru (**LGPL-2.1+**). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt` dalam paket Installer dan Portable.
-- **Sumber Build**: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) varian **`win64-lgpl`** (tanpa komponen GPL seperti `libx264`/`libx265`).
+- **Penggunaan**: Dipanggil sebagai proses *sidecar* terpisah untuk mengekstrak 1 frame thumbnail video dan mendekode video/audio saat diputar di pratinjau. NusaDisk **tidak** melakukan *static-linking* terhadap library FFmpeg.
+- **Lisensi**: GNU Lesser General Public License v3 atau lebih baru (**LGPL-3.0+**; BtbN membangunnya dengan `--enable-version3`). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt` dalam paket Installer, Portable, dan AppImage (`usr/share/doc/nusadisk`).
+- **Sumber Build**: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) varian **`win64-lgpl`** dan **`linux64-lgpl`** (tanpa komponen GPL seperti `libx264`/`libx265`).
 - **Source Code FFmpeg**: [https://ffmpeg.org/download.html](https://ffmpeg.org/download.html)
-- **Penggantian Sidecar**: Anda bebas mengganti file `ffmpeg.exe` di sebelah `nusadisk.exe` dengan build FFmpeg lain yang kompatibel.
+- **Penggantian Sidecar**: Anda bebas mengganti file `ffmpeg.exe` di sebelah `nusadisk.exe` dengan build FFmpeg lain yang kompatibel. Untuk AppImage, ekstrak dengan `--appimage-extract`, ganti `usr/bin/ffmpeg`, lalu jalankan `squashfs-root/AppRun`.
 
 ## 2. WinFsp (Driver Kernel Windows — Tidak Di-bundle Langsung)
 
@@ -17,7 +17,12 @@ NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Pak
 - **Sumber Resmi**: [https://winfsp.dev/](https://winfsp.dev/) / [https://github.com/winfsp/winfsp](https://github.com/winfsp/winfsp).
 - Installer NusaDisk hanya menawarkan opsi mengunduh dan menjalankan MSI resmi dari rilis GitHub `winfsp/winfsp` atas persetujuan pengguna.
 
-## 3. Dependensi Rust Utama
+## 3. Komponen Khusus Linux
+
+- **Runtime AppImage** ([AppImage/type2-runtime](https://github.com/AppImage/type2-runtime), MIT) berada di awal file AppImage. Runtime ini memuat `libfuse` (LGPL-2.1), `squashfuse` (BSD-2-Clause), `zstd` (BSD-3-Clause), `mimalloc` dan `musl` (MIT), serta `zlib`. Teks lisensinya ada di `usr/share/doc/nusadisk` di dalam AppImage.
+- **FUSE** (`fusermount3` dari paket `fuse3`) memakai yang sudah terpasang di sistem pengguna dan tidak ikut dibagikan.
+
+## 4. Dependensi Rust Utama
 
 Daftar lengkap dependensi crate Rust beserta versinya tercatat di `Cargo.lock`:
 
@@ -29,10 +34,11 @@ Daftar lengkap dependensi crate Rust beserta versinya tercatat di `Cargo.lock`:
 - `hyper`, `hyper-util`, `http-body-util`, `bytes`, `rand` (MIT / Apache-2.0) — server lokal `127.0.0.1` untuk pemutar
 - `cpal` (Apache-2.0) — keluaran suara
 - `hayro` dan crate `hayro-*`, `vello_cpu` (MIT / Apache-2.0) — perender PDF murni Rust, tanpa DLL tambahan
+- Khusus Linux: `fuser`, `oo7`, `ashpd`, `wayland-client`, `wayland-protocols` (MIT), `ksni` (Unlicense), `x11rb`, `rustix`, `async-io` (MIT / Apache-2.0)
 
-## 4. Font dan Tabel Karakter untuk Pratinjau PDF
+## 5. Font dan Tabel Karakter untuk Pratinjau PDF
 
-Data berikut tertanam di dalam `nusadisk.exe` melalui `hayro`:
+Data berikut tertanam di dalam program NusaDisk melalui `hayro`:
 
 ### Font Foxit dari PDFium
 

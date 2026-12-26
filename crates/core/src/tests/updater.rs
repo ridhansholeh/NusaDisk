@@ -189,3 +189,138 @@ fn download_url_validation_rejects_http_and_foreign_hosts() {
     assert!(validate_github_https_url("https://evil.example.com/app.exe").is_err());
     assert!(validate_github_https_url("https://github.com.evil.com/app.exe").is_err());
 }
+
+#[test]
+fn linux_modes_use_the_appimage_asset() {
+    for mode in [InstallMode::AppImage, InstallMode::LinkOnly] {
+        assert_eq!(
+            expected_asset_name("0.3.0", mode),
+            "NusaDisk-v0.3.0-linux-x64.AppImage"
+        );
+    }
+}
+
+#[test]
+fn windows_packages_download_to_the_temporary_folder() {
+    let folder = std::env::temp_dir().join("NusaDisk-update").join("0.3.0");
+    for mode in [InstallMode::Installer, InstallMode::Portable] {
+        let path = download_path(mode, "0.3.0", "a.exe", None).unwrap();
+        assert_eq!(path, folder.join("a.exe"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod appimage {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nusadisk-{name}-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = fs::read_dir(dir).unwrap();
+        entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn replacing_keeps_the_name_and_makes_it_executable() {
+        let dir = temp_dir("replace");
+        let target = dir.join("My NusaDisk.AppImage");
+        let part = download_path(InstallMode::AppImage, "0.3.0", "x.AppImage", Some(&target));
+        let part = part.unwrap();
+        assert_eq!(part.parent(), Some(dir.as_path()));
+        fs::write(&target, "old").unwrap();
+        fs::write(&part, "new").unwrap();
+
+        replace_appimage(&part, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(names(&dir), ["My NusaDisk.AppImage"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replacement_leaves_the_old_program() {
+        let dir = temp_dir("replace-fail");
+        // Folder berisi: `rename` pasti gagal, juga bagi root.
+        let target = dir.join("NusaDisk.AppImage");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("content"), "old").unwrap();
+        let part = dir.join(".NusaDisk-update.part");
+        fs::write(&part, "new").unwrap();
+
+        assert!(replace_appimage(&part, &target).is_err());
+        assert_eq!(fs::read(target.join("content")).unwrap(), b"old");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Terminal atau pengelola file yang berupa AppImage mewariskan `APPIMAGE` miliknya.
+    #[test]
+    fn only_the_appimage_that_holds_this_program_counts() {
+        let dir = temp_dir("own");
+        let file = dir.join("NusaDisk.AppImage");
+        fs::write(&file, "").unwrap();
+        let mount = dir.join("mount");
+        fs::create_dir_all(mount.join("usr/bin")).unwrap();
+        let exe = mount.join("usr/bin/nusadisk");
+
+        let own = |file: &Path, mount: &Path| own_appimage(Some(file), Some(mount), &exe);
+        assert_eq!(own(&file, &mount), Some(file.clone()));
+        assert_eq!(own(&file, &dir.join("other")), None);
+        assert_eq!(own(&dir.join("moved.AppImage"), &mount), None);
+        assert_eq!(own_appimage(None, None, &exe), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_folder_only_gets_a_link() {
+        let dir = temp_dir("read-only");
+        let file = dir.join("NusaDisk.AppImage");
+        fs::write(&file, "").unwrap();
+
+        assert_eq!(appimage_install_mode(None), InstallMode::LinkOnly);
+        assert_eq!(appimage_install_mode(Some(&file)), InstallMode::AppImage);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root boleh menulis di mana saja.
+        if fs::write(dir.join("probe"), "").is_err() {
+            assert_eq!(appimage_install_mode(Some(&file)), InstallMode::LinkOnly);
+        }
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Path dikirim sebagai argumen, jadi isinya tidak pernah dijalankan sebagai perintah.
+    #[test]
+    fn restart_waits_for_the_old_process() {
+        let dir = temp_dir("restart");
+        let program = dir.join("a b$(touch injected)\"'.AppImage");
+        fs::write(&program, "#!/bin/sh\necho started > \"$0.log\"\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.join("a b$(touch injected)\"'.AppImage.log");
+        let mut old = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+
+        let mut waiting = restart_after(old.id(), &program).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!log.exists(), "started while the old process was running");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(waiting.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "started\n");
+        assert_eq!(names(&dir).len(), 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

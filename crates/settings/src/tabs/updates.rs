@@ -175,19 +175,21 @@ impl SettingsDialogView {
                             h_flex()
                                 .gap_2()
                                 .flex_wrap()
-                                .child(
-                                    Button::new("settings-update-install")
-                                        .xsmall()
-                                        .primary()
-                                        .cursor_pointer()
-                                        .icon(LucideIcon::Download)
-                                        .label(tr(cx, TextKey::UpdateDownloadInstallAction))
-                                        .on_click(move |_, _, _| {
-                                            (send_dl)(EngineCommand::DownloadAndVerifyUpdate {
-                                                release: release_clone.clone(),
-                                            });
-                                        }),
-                                )
+                                .when(release.install_mode != InstallMode::LinkOnly, |row| {
+                                    row.child(
+                                        Button::new("settings-update-install")
+                                            .xsmall()
+                                            .primary()
+                                            .cursor_pointer()
+                                            .icon(LucideIcon::Download)
+                                            .label(tr(cx, TextKey::UpdateDownloadInstallAction))
+                                            .on_click(move |_, _, _| {
+                                                (send_dl)(EngineCommand::DownloadAndVerifyUpdate {
+                                                    release: release_clone.clone(),
+                                                });
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new("settings-update-notes")
                                         .xsmall()

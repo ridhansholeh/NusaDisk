@@ -8,11 +8,11 @@
   <a href="README.md">English</a> · <strong>Bahasa Indonesia</strong>
 </p>
 
-# NusaDisk — Penyimpanan Cloud Telegram Terenkripsi untuk Windows
+# NusaDisk — Penyimpanan Cloud Telegram Terenkripsi untuk Windows dan Linux
 
-NusaDisk adalah aplikasi Windows native dan open source yang mengubah **1 Private Channel Telegram** menjadi penyimpanan cloud terenkripsi untuk foto, video, file ISO, dan arsip berukuran besar. File dienkripsi di PC Anda sebelum diunggah, lalu bisa dibuka lewat aplikasi atau sebagai drive virtual di Windows Explorer. Dibuat dengan Rust dan `gpui-kit`, tanpa Electron atau WebView.
+NusaDisk adalah aplikasi desktop native dan open source untuk Windows dan Linux yang mengubah **1 Private Channel Telegram** menjadi penyimpanan cloud terenkripsi untuk foto, video, file ISO, dan arsip berukuran besar. File dienkripsi di PC Anda sebelum diunggah, lalu bisa dibuka lewat aplikasi atau sebagai drive virtual di Windows Explorer atau pengelola file Linux. Dibuat dengan Rust dan `gpui-kit`, tanpa Electron atau WebView.
 
-[**Unduh untuk Windows**](https://github.com/ridhansholeh/NusaDisk/releases/latest) · [Panduan singkat](#panduan-setup-singkat) · [Keamanan](SECURITY.md)
+[**Unduh**](https://github.com/ridhansholeh/NusaDisk/releases/latest) · [Panduan singkat](#panduan-setup-singkat) · [Keamanan](SECURITY.md)
 
 | Mode gelap, galeri | Mode terang, daftar file |
 | :--- | :--- |
@@ -28,14 +28,14 @@ NusaDisk adalah aplikasi Windows native dan open source yang mengubah **1 Privat
 
 - **Enkripsi Client-Side Wajib (`NDKB` v1)**: XChaCha20-Poly1305 dengan blok seekable tepat **1 MiB** (sejajar dengan MTProto `upload.getFile`), Argon2id KDF (64 MiB), *per-blob DEK* berbasis BLAKE3, serta Recovery Key Base32 dengan checksum.
 - **Zero-Plaintext & Tanpa Enkripsi Ulang saat Ganti Passphrase**: Root Key dibungkus KEK sehingga penggantian Master Passphrase cukup me-*rewrap* kunci dalam milidetik.
-- **Virtual Drive Windows**: Berbasis driver native [WinFsp](https://winfsp.dev/). Buat folder serta edit, ganti nama, pindahkan, atau hapus file langsung dari Windows Explorer dan aplikasi Anda, atau nyalakan mode hanya baca. Item yang dihapus dan 5 versi lama terakhir dari file yang diedit masuk ke Sampah NusaDisk. File baru yang disalin ke drive dienkripsi di komputer lalu diunggah otomatis, juga bila ukurannya melebihi sisa disk; mengedit file yang sudah diunggah hanya mengunggah ulang bagian yang berubah. Browse folder instan dari SQLite lokal tanpa request jaringan, dilengkapi **LRU Disk Cache terenkripsi** (default `5 GiB`) dan *sequential read-ahead prefetcher*.
+- **Drive Virtual**: Berbasis [WinFsp](https://winfsp.dev/) di Windows dan FUSE di Linux. Buat folder serta edit, ganti nama, pindahkan, atau hapus file langsung dari pengelola file dan aplikasi Anda, atau nyalakan mode hanya baca. Item yang dihapus dan 5 versi lama terakhir dari file yang diedit masuk ke Sampah NusaDisk. File baru yang disalin ke drive dienkripsi di komputer lalu diunggah otomatis, juga bila ukurannya melebihi sisa disk; mengedit file yang sudah diunggah hanya mengunggah ulang bagian yang berubah. Browse folder instan dari SQLite lokal tanpa request jaringan, dilengkapi **LRU Disk Cache terenkripsi** (default `5 GiB`) dan *sequential read-ahead prefetcher*.
 - **Dual Storage Layout**: File `> 32 MiB` dipecah per chunk (maks `1 GiB`), sementara ribuan foto/file kecil `≤ 32 MiB` digabung otomatis ke **Packfile** (`256–512 MiB`) agar aman dari `FLOOD_WAIT`.
-- **Galeri Thumbnail WebP Terenkripsi**: Thumbnail foto dibuat langsung di Rust; thumbnail video menggunakan sidecar **`ffmpeg.exe` (build LGPL minimal)** yang sudah di-bundle otomatis pada paket Installer maupun Portable.
+- **Galeri Thumbnail WebP Terenkripsi**: Thumbnail foto dibuat langsung di Rust; thumbnail video menggunakan sidecar **`ffmpeg` (build LGPL minimal)** yang sudah di-bundle otomatis di setiap paket rilis.
 - **Upload Paralel Multi-Koneksi Zero-Gzip**: Pool koneksi MTProto paralel (default `4`, bisa diatur `1–6`) tanpa overhead Gzip pada payload terenkripsi, plus *resumable part-level* dan telemetri kecepatan live (`MiB/s`).
 - **Bot Worker Pool (Opsional, 1–8 Bot)**: Tambahkan bot admin *readonly* via MTProto untuk mempercepat unduhan paralel dan merotasi beban `FLOOD_WAIT`.
 - **Pemulihan Penuh (Disaster Recovery)**: Snapshot SQLite (`zstd` + terenkripsi) di-pin sebagai `NUSADISK_INDEX_v1` di Private Channel agar seluruh struktur folder & thumbnail bisa dipulihkan di PC baru.
-- **Pembaruan Otomatis Terverifikasi**: Cek pembaruan via GitHub Releases dengan verifikasi kriptografis **Minisign (Ed25519) + SHA-256**, mendukung mode **Installer** dan **Portable** dengan guard pause transfer & unmount WinFsp.
-- **Tema Warm Amber / Gold & System Tray**: Mendukung mode Gelap/Terang, i18n **`id` / `en`**, serta minimize ke System Tray Windows.
+- **Pembaruan Otomatis Terverifikasi**: Cek pembaruan via GitHub Releases dengan verifikasi kriptografis **Minisign (Ed25519) + SHA-256**, mendukung paket **Installer**, **Portable**, dan **AppImage** dengan guard pause transfer & pelepasan drive.
+- **Tema Warm Amber / Gold & System Tray**: Mendukung mode Gelap/Terang, i18n **`id` / `en`**, serta minimize ke system tray.
 
 ---
 
@@ -54,7 +54,38 @@ Unduh rilis terbaru dari halaman [Releases](https://github.com/ridhansholeh/Nusa
 2. Ekstrak ke folder pilihan Anda (sudah mencakup `nusadisk.exe`, `ffmpeg.exe` LGPL, dan file lisensi).
 3. Jalankan `nusadisk.exe`. Untuk mengaktifkan drive virtual `Z:\`, pasang driver [WinFsp](https://winfsp.dev/rel/).
 
-### Verifikasi Checksum & Tanda Tangan Minisign (Opsional)
+## Instalasi Linux
+
+Versi Linux dibagikan sebagai satu AppImage, mulai rilis setelah `v0.1.1`.
+
+1. Unduh `NusaDisk-<versi>-linux-x64.AppImage` ke folder milik Anda, misalnya `~/Applications`.
+2. Beri izin jalan, lalu jalankan:
+
+   ```bash
+   chmod +x NusaDisk-*-linux-x64.AppImage
+   ./NusaDisk-*-linux-x64.AppImage
+   ```
+
+3. Untuk menambahkan NusaDisk ke menu aplikasi, pakai tombolnya di **Pengaturan**. Pembaruan mengganti file itu di tempatnya dan mempertahankan namanya.
+
+Yang dibutuhkan:
+
+- x86_64 dengan glibc 2.35 atau lebih baru (Ubuntu 22.04, Debian 12, Fedora 36, atau sesudahnya)
+- Driver Vulkan, serta `libxkbcommon-x11` yang sudah ada di GNOME dan KDE
+- Paket `fuse3`, untuk AppImage itu sendiri dan drive virtual
+- Layanan Secret Service yang aktif, seperti GNOME Keyring, KWallet, atau KeePassXC. NusaDisk tidak pernah menyimpan sesi Telegram tanpa enkripsi, jadi login ditolak bila layanan ini tidak ada
+- Di GNOME, [ekstensi AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/) untuk ikon tray. Tanpa tray, menutup jendela berarti keluar dari NusaDisk
+
+Perbedaan dari Windows:
+
+- Drive muncul di `~/NusaDisk`, bukan sebagai huruf drive, dan hanya bisa dibuka oleh pengguna Anda.
+- Nama file tampil apa adanya, termasuk `:` dan `?`. Dua nama yang hanya berbeda huruf besar-kecil tidak bisa berada di folder yang sama.
+- `chmod` dan `chown` diterima tetapi tidak disimpan. Symlink, hard link, dan atribut tambahan tidak didukung.
+- Bila ada tray, menutup jendela meminimalkannya, bukan menyembunyikannya.
+
+---
+
+## Verifikasi Checksum & Tanda Tangan Minisign (Opsional)
 
 Unduh dulu `SHA256SUMS.txt` dan `SHA256SUMS.txt.minisig` ke folder yang sama.
 
@@ -66,6 +97,12 @@ minisign -Vm SHA256SUMS.txt -P RWRFP++Y4LcPbMnhOnKK6XIm87kTspjh8DF4mopbqmbLcnuHt
 Get-FileHash NusaDisk-v*-windows-x64-setup.exe -Algorithm SHA256
 ```
 
+Di Linux, jalankan perintah `minisign` yang sama, lalu:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
 ---
 
 ## Panduan Setup Singkat
@@ -73,7 +110,7 @@ Get-FileHash NusaDisk-v*-windows-x64-setup.exe -Algorithm SHA256
 1. **Dapatkan `api_id` & `api_hash`**: Masuk ke [my.telegram.org](https://my.telegram.org) memakai akun Telegram sekunder, lalu buat aplikasi baru di menu *API development tools*.
 2. **Onboarding NusaDisk**: Pilih bahasa → login Telegram (**Kode QR** atau **Nomor HP** + OTP/2FA) → buat/pilih **1 Private Channel** → buat **Master Passphrase** (min. 8 karakter) → **simpan Recovery Key** di tempat aman offline.
 3. **Bot Worker Pool (Opsional)**: Buat 1–8 bot di `@BotFather`, masukkan ke Private Channel yang sama sebagai **admin hanya-baca**, lalu tambahkan tokennya di **Pengaturan → Bot Pool**.
-4. **Mount Drive Virtual**: Klik tombol **Pasang Drive** di sidebar kiri untuk mengakses arsip di `Z:\` (atau huruf drive pilihan Anda).
+4. **Mount Drive Virtual**: Klik tombol **Pasang Drive** di sidebar kiri untuk mengakses arsip di `Z:\` (atau huruf drive pilihan Anda), atau di `~/NusaDisk` pada Linux.
 
 ---
 
@@ -81,8 +118,8 @@ Get-FileHash NusaDisk-v*-windows-x64-setup.exe -Algorithm SHA256
 
 | Crate | Package | Peran |
 | :--- | :--- | :--- |
-| `crates/core` | `nusadisk-core` | Tokio runtime terisolasi, MTProto (`grammers`), kripto `NDKB` v1, packfile, SQLite WAL, thumbnail WebP, DPAPI, auto-updater Minisign |
-| `crates/vfs` | `nusadisk-vfs` | Mount drive Windows berbasis `winfsp`, LRU disk cache terenkripsi, sequential read-ahead prefetcher |
+| `crates/core` | `nusadisk-core` | Tokio runtime terisolasi, MTProto (`grammers`), kripto `NDKB` v1, packfile, SQLite WAL, thumbnail WebP, DPAPI / Secret Service, auto-updater Minisign |
+| `crates/vfs` | `nusadisk-vfs` | Mount drive virtual berbasis `winfsp` (Windows) dan FUSE (Linux), LRU disk cache terenkripsi, sequential read-ahead prefetcher |
 | `crates/shared` | `nusadisk-shared` | Tema **Warm Amber / Gold** (Dark & Light), i18n (`id` default, `en`), format helper |
 | `crates/explorer` | `nusadisk-explorer` | Folder Tree, DataTable / Galeri Thumbnail, Breadcrumb, native picker |
 | `crates/transfers` | `nusadisk-transfers` | Antrean transfer resumable, kontrol jeda/lanjut/batal, telemetri kecepatan & `FLOOD_WAIT` |
@@ -107,6 +144,18 @@ cargo test --workspace
 cargo build --release -p nusadisk
 ```
 
+## Build dari Source (Linux)
+
+Pasang Rust stable toolchain dan paket berikut (nama paket Ubuntu dan Debian):
+
+```bash
+sudo apt install gcc g++ clang pkg-config libfontconfig-dev libwayland-dev \
+  libxkbcommon-x11-dev libx11-xcb-dev libasound2-dev libvulkan1 fuse3
+cargo build --release -p nusadisk
+```
+
+`scripts/build-appimage.sh` membungkus hasilnya menjadi AppImage.
+
 > Untuk mengaktifkan verifikasi auto-updater saat build rilis sendiri, set env `NUSADISK_UPDATE_PUBKEY` ke public key Minisign Anda. Lihat `scripts/generate-signing-key.ps1` untuk membuat keypair lokal.
 
 ---
@@ -122,4 +171,4 @@ Dual-licensed under either of:
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. Pemberitahuan lisensi komponen pihak ketiga (termasuk **`ffmpeg.exe` LGPL** dan **WinFsp**) tersedia di [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+at your option. Pemberitahuan lisensi komponen pihak ketiga (termasuk **`ffmpeg` LGPL** dan **WinFsp**) tersedia di [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

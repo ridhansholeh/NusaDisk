@@ -28,6 +28,12 @@ fn main() {
         )
         .init();
 
+    #[cfg(target_os = "linux")]
+    {
+        platform::keep_open_files_from_children();
+        platform::refresh_desktop_entries();
+    }
+
     let window_title = t(Locale::Id, TextKey::AppWindowTitle);
 
     gpui_kit::application()
