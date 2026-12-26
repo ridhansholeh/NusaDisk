@@ -209,6 +209,32 @@ fn windows_packages_download_to_the_temporary_folder() {
     }
 }
 
+#[test]
+fn failures_are_grouped_by_what_the_user_can_do() {
+    let mismatch = UpdaterError::ChecksumMismatch {
+        expected: "a".into(),
+        actual: "b".into(),
+    };
+    for (err, failure) in [
+        (mismatch, UpdateFailure::Unverified),
+        (UpdaterError::KeyIdMismatch, UpdateFailure::Unverified),
+        (
+            UpdaterError::MissingAsset("a.exe".into()),
+            UpdateFailure::IncompleteRelease,
+        ),
+        (
+            UpdaterError::Io(std::io::ErrorKind::StorageFull.into()),
+            UpdateFailure::Storage,
+        ),
+        (
+            UpdaterError::UnsupportedPlatform,
+            UpdateFailure::Unsupported,
+        ),
+    ] {
+        assert_eq!(err.failure(), failure, "{err}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod appimage {
     use super::*;
@@ -242,6 +268,28 @@ mod appimage {
         let mode = fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
         assert_eq!(names(&dir), ["My NusaDisk.AppImage"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unused_download_is_removed_but_nothing_else() {
+        let dir = temp_dir("leftover");
+        let program = dir.join("NusaDisk.AppImage");
+        fs::write(&program, "old").unwrap();
+        let part = download_path(InstallMode::AppImage, "0.3.0", "x", Some(&program)).unwrap();
+        fs::write(&part, "new").unwrap();
+
+        // Bisa jadi sedang diunduh oleh NusaDisk lain.
+        remove_download_beside(&program);
+        assert!(part.exists());
+
+        let yesterday = std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+        let file = fs::File::options().write(true).open(&part).unwrap();
+        file.set_modified(yesterday).unwrap();
+        remove_download_beside(&program);
+        remove_download_beside(&program);
+        assert_eq!(names(&dir), ["NusaDisk.AppImage"]);
 
         fs::remove_dir_all(&dir).unwrap();
     }

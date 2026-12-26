@@ -68,6 +68,8 @@ pub(super) async fn run_engine_loop(
             }
         }
     });
+    // Dua unduhan menulis ke berkas yang sama, jadi hanya boleh satu.
+    let mut update_download: Option<tokio::task::JoinHandle<()>> = None;
     let mut db = db;
     if let Some(d) = db.as_mut() {
         let now = unix_now();
@@ -1947,6 +1949,12 @@ pub(super) async fn run_engine_loop(
                     }
                 }
             }
+            EngineCommand::CheckForUpdates { .. }
+            | EngineCommand::DownloadAndVerifyUpdate { .. }
+                if update_download.as_ref().is_some_and(|d| !d.is_finished()) =>
+            {
+                debug!("an update is already being downloaded");
+            }
             EngineCommand::CheckForUpdates { force } => {
                 let now = unix_now();
                 if !force
@@ -1996,9 +2004,11 @@ pub(super) async fn run_engine_loop(
                                 .await;
                         }
                         Err(err) => {
+                            warn!(?err, "update check failed");
                             let _ = tx
                                 .send(EngineEvent::UpdateStateChanged(UpdateState::Error {
-                                    message: err.to_string(),
+                                    failure: err.failure(),
+                                    release: None,
                                 }))
                                 .await;
                         }
@@ -2018,7 +2028,7 @@ pub(super) async fn run_engine_loop(
                     }),
                 )
                 .await;
-                tokio::spawn(async move {
+                update_download = Some(tokio::spawn(async move {
                     let pubkey = effective_signing_pubkey();
                     let progress_tx = tx.clone();
                     let progress_ver = version.clone();
@@ -2054,14 +2064,16 @@ pub(super) async fn run_engine_loop(
                                 .await;
                         }
                         Err(err) => {
+                            warn!(?err, "update download failed");
                             let _ = tx
                                 .send(EngineEvent::UpdateStateChanged(UpdateState::Error {
-                                    message: err.to_string(),
+                                    failure: err.failure(),
+                                    release: Some(release),
                                 }))
                                 .await;
                         }
                     }
-                });
+                }));
             }
             EngineCommand::SkipUpdateVersion { version } => {
                 ctx.vfs_settings.skipped_update_version = Some(version);

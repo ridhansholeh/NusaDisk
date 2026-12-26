@@ -473,6 +473,21 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::UpdateBannerViewDetails => "Detail",
         TextKey::UpdateDismissAction => "Tutup",
         TextKey::UpdateErrorPrefix => "Gagal memeriksa/memasang pembaruan",
+        TextKey::UpdateFailureNetwork => {
+            "GitHub tidak bisa dihubungi. Periksa koneksi internet, lalu coba lagi."
+        }
+        TextKey::UpdateFailureIncompleteRelease => {
+            "Rilis di GitHub belum lengkap atau tidak bisa dibaca. Coba lagi nanti."
+        }
+        TextKey::UpdateFailureUnverified => {
+            "Paketnya tidak lolos pemeriksaan keamanan, jadi tidak dipasang."
+        }
+        TextKey::UpdateFailureStorage => {
+            "Berkas pembaruan tidak bisa disimpan atau dibuka. Periksa sisa disk dan izin foldernya."
+        }
+        TextKey::UpdateFailureUnsupported => {
+            "Salinan NusaDisk ini tidak bisa memasang pembaruan sendiri. Unduh dari halaman rilis."
+        }
         TextKey::UpdateNoReleaseNotes => "Tidak ada catatan rilis tambahan.",
     }
 }

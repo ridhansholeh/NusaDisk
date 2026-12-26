@@ -62,6 +62,8 @@ const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.minisig";
 const INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E9A3F64-4F2B-4E1A-9D8C-7B2C1F5A0E31}_is1";
 #[cfg(windows)]
 const INSTALLER_MARKER_FILE: &str = ".installed";
+/// Unduhan AppImage di folder yang sama dengan programnya.
+const APPIMAGE_PART_NAME: &str = ".NusaDisk-update.part";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -126,8 +128,31 @@ pub enum UpdateState {
         verified_path: PathBuf,
     },
     Error {
-        message: String,
+        failure: UpdateFailure,
+        /// Rilis yang gagal diunduh dan bisa dicoba lagi.
+        release: Option<UpdateReleaseInfo>,
     },
+}
+
+impl UpdateState {
+    /// Pemeriksaan atau unduhan sedang berjalan.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Verifying { .. }
+        )
+    }
+}
+
+/// Penyebab pembaruan gagal menurut tindakan yang bisa diambil pengguna.
+/// Rinciannya hanya dicatat di log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFailure {
+    Network,
+    IncompleteRelease,
+    Unverified,
+    Storage,
+    Unsupported,
 }
 
 /// Error yang dihasilkan oleh modul updater.
@@ -161,6 +186,26 @@ pub enum UpdaterError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("this copy of NusaDisk cannot install updates by itself")]
     UnsupportedPlatform,
+}
+
+impl UpdaterError {
+    pub fn failure(&self) -> UpdateFailure {
+        match self {
+            Self::Http(_) => UpdateFailure::Network,
+            Self::Io(_) => UpdateFailure::Storage,
+            Self::Json(_)
+            | Self::InvalidVersion(..)
+            | Self::DisallowedUrl(_)
+            | Self::MissingAsset(_)
+            | Self::ChecksumNotFound(_) => UpdateFailure::IncompleteRelease,
+            Self::InvalidPublicKey(_)
+            | Self::InvalidSignature(_)
+            | Self::KeyIdMismatch
+            | Self::SignatureVerificationFailed
+            | Self::ChecksumMismatch { .. } => UpdateFailure::Unverified,
+            Self::SigningKeyNotConfigured | Self::UnsupportedPlatform => UpdateFailure::Unsupported,
+        }
+    }
 }
 
 /// Mengembalikan public key Minisign efektif (env compile-time diprioritaskan).
@@ -584,9 +629,29 @@ fn download_path(
             .join(version)
             .join(asset_name)),
         InstallMode::AppImage => appimage
-            .map(|file| file.with_file_name(".NusaDisk-update.part"))
+            .map(|file| file.with_file_name(APPIMAGE_PART_NAME))
             .ok_or(UpdaterError::UnsupportedPlatform),
         InstallMode::LinkOnly => Err(UpdaterError::UnsupportedPlatform),
+    }
+}
+
+/// Membuang unduhan yang tidak jadi dipasang. Dipanggil saat aplikasi dibuka.
+#[cfg(target_os = "linux")]
+pub fn remove_leftover_download() {
+    if let Some(file) = appimage_path() {
+        remove_download_beside(&file);
+    }
+}
+
+/// Unduhan yang masih baru dibiarkan: bisa jadi milik NusaDisk lain yang terbuka.
+#[cfg(target_os = "linux")]
+fn remove_download_beside(appimage: &Path) {
+    const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+    let part = appimage.with_file_name(APPIMAGE_PART_NAME);
+    let age = fs::metadata(&part).and_then(|file| file.modified());
+    let is_old = age.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFTOVER_AGE));
+    if is_old && let Err(err) = fs::remove_file(&part) {
+        warn!(?err, "failed to remove a leftover update download");
     }
 }
 
@@ -770,16 +835,33 @@ fn replace_appimage(verified: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Membuka `program` setelah proses `pid` selesai, paling lama 30 detik.
+///
+/// NusaDisk yang dibuka otomatis adalah layanan systemd, dan systemd sebelum 250
+/// menghentikan semua proses di layanan itu begitu NusaDisk keluar. Karena itu
+/// skripnya dipindahkan ke luar layanan selama `systemd-run` tersedia.
 #[cfg(target_os = "linux")]
 fn restart_after(pid: u32, program: &Path) -> std::io::Result<std::process::Child> {
-    const SCRIPT: &str = "i=0\n\
+    use std::process::{Command, Stdio};
+
+    // Baris pertamanya menandakan skrip sudah berjalan, dan sudah di luar layanan.
+    const SCRIPT: &str = "echo; exec >&2; i=0\n\
          while [ $i -lt 30 ] && kill -0 \"$2\" 2>/dev/null; do sleep 1; i=$((i + 1)); done\n\
          exec \"$1\"";
-    std::process::Command::new("sh")
-        .args(["-c", SCRIPT, "sh"])
-        .arg(program)
-        .arg(pid.to_string())
-        .spawn()
+    let start = |mut shell: Command| {
+        let mut child = shell
+            .args(["-c", SCRIPT, "sh"])
+            .arg(program)
+            .arg(pid.to_string())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdout) = child.stdout.take() {
+            stdout.read_exact(&mut [0])?;
+        }
+        Ok(child)
+    };
+    let mut outside = Command::new("systemd-run");
+    outside.args(["--user", "--scope", "--quiet", "--collect", "sh"]);
+    start(outside).or_else(|_: std::io::Error| start(Command::new("sh")))
 }
 
 #[cfg(target_os = "windows")]

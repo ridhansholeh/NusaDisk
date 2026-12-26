@@ -28,8 +28,8 @@ pub use crate::engine::{
     VaultReadSession,
 };
 pub use crate::updater::{
-    APP_VERSION, AUTO_CHECK_COOLDOWN_SECS, InstallMode, UpdateReleaseInfo, UpdateState,
-    detect_install_mode, effective_signing_pubkey, launch_verified_update,
+    APP_VERSION, AUTO_CHECK_COOLDOWN_SECS, InstallMode, UpdateFailure, UpdateReleaseInfo,
+    UpdateState, detect_install_mode, effective_signing_pubkey, launch_verified_update,
 };
 pub use crate::vault::{
     DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS,

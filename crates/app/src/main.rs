@@ -32,6 +32,7 @@ fn main() {
     {
         platform::keep_open_files_from_children();
         platform::refresh_desktop_entries();
+        nusadisk_core::updater::remove_leftover_download();
     }
 
     let window_title = t(Locale::Id, TextKey::AppWindowTitle);

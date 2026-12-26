@@ -27,7 +27,7 @@ use gpui_kit::{
 };
 use nusadisk_core::security::SECRET_STORE_UNAVAILABLE;
 use nusadisk_core::{
-    BotWorkerView, EngineCommand, InstallMode, UpdateState, VfsSettings, Zeroizing,
+    BotWorkerView, EngineCommand, InstallMode, UpdateFailure, UpdateState, VfsSettings, Zeroizing,
     detect_install_mode,
 };
 use nusadisk_shared::{Locale, TextKey, current_locale, t, tr, with_placeholder};
@@ -43,6 +43,19 @@ fn localized_error(locale: Locale, message: String) -> String {
         return t(locale, TextKey::ErrorSecretStoreUnavailable).to_owned();
     }
     message
+}
+
+/// Penyebab pembaruan gagal, beserta awalannya, dalam bahasa pengguna.
+pub fn update_failure_text(locale: Locale, failure: UpdateFailure) -> String {
+    let reason = match failure {
+        UpdateFailure::Network => TextKey::UpdateFailureNetwork,
+        UpdateFailure::IncompleteRelease => TextKey::UpdateFailureIncompleteRelease,
+        UpdateFailure::Unverified => TextKey::UpdateFailureUnverified,
+        UpdateFailure::Storage => TextKey::UpdateFailureStorage,
+        UpdateFailure::Unsupported => TextKey::UpdateFailureUnsupported,
+    };
+    let prefix = t(locale, TextKey::UpdateErrorPrefix);
+    format!("{prefix}: {}", t(locale, reason))
 }
 
 type InstallUpdateCallback = Rc<dyn Fn(&mut Window, &mut App)>;

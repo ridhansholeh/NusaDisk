@@ -456,6 +456,11 @@ pub enum TextKey {
     UpdateBannerViewDetails,
     UpdateDismissAction,
     UpdateErrorPrefix,
+    UpdateFailureNetwork,
+    UpdateFailureIncompleteRelease,
+    UpdateFailureUnverified,
+    UpdateFailureStorage,
+    UpdateFailureUnsupported,
     UpdateNoReleaseNotes,
 }
 
@@ -830,6 +835,11 @@ impl TextKey {
         Self::UpdateBannerViewDetails,
         Self::UpdateDismissAction,
         Self::UpdateErrorPrefix,
+        Self::UpdateFailureNetwork,
+        Self::UpdateFailureIncompleteRelease,
+        Self::UpdateFailureUnverified,
+        Self::UpdateFailureStorage,
+        Self::UpdateFailureUnsupported,
         Self::UpdateNoReleaseNotes,
     ];
 }
