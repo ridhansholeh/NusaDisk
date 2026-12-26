@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use nusadisk_core::VaultReadHandle;
 use nusadisk_core::db::{NodeKind, VaultDb};
 use tracing::info;
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
     FILE_WRITE_DATA,
@@ -53,6 +54,26 @@ static WINFSP_INIT: OnceLock<Result<FspInit, String>> = OnceLock::new();
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// `path` yang diminta, dengan besar-kecil huruf nama akhirnya seperti di vault.
+///
+/// Tanpa nama ini WinFsp mencatat path-nya dalam huruf besar, lalu mengabaikan
+/// penggantian nama menjadi huruf besar semua karena dianggap sudah sama.
+fn path_with_name(path: &[u16], name: &str) -> Vec<u16> {
+    let name: Vec<u16> = name.encode_utf16().collect();
+    let mut path = path.to_vec();
+    if let Some(start) = path.len().checked_sub(name.len()) {
+        let len = name.len() as i32;
+        // WinFsp menolak nama yang berbeda lebih dari besar-kecil hurufnya.
+        let same = unsafe {
+            CompareStringOrdinal(path[start..].as_ptr(), len, name.as_ptr(), len, 1) == CSTR_EQUAL
+        };
+        if same {
+            path[start..].copy_from_slice(&name);
+        }
+    }
+    path
 }
 
 fn read_winfsp_install_dir(subkey: &str) -> Option<PathBuf> {
@@ -260,7 +281,11 @@ impl FileSystemContext for NusaDiskFs {
         let node =
             match resolve_virtual_path(&db, &file_name.to_string_lossy()).map_err(io_error)? {
                 Some(ResolvedNode::Root) => None,
-                Some(ResolvedNode::Entry(entry)) => Some(entry.node),
+                Some(ResolvedNode::Entry(entry)) => {
+                    let path = path_with_name(file_name.as_slice(), &entry.virtual_name);
+                    file_info.set_normalized_name(&path, None);
+                    Some(entry.node)
+                }
                 None => return Err(DriveError::NotFound.into()),
             };
         let writes = granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
@@ -412,6 +437,7 @@ impl FileSystemContext for NusaDiskFs {
             self.drive.create_file(&mut db, parent_id, name)?
         };
         drop(db);
+        file_info.set_normalized_name(file_name.as_slice(), None);
         let context = NusaFileContext::from(handle);
         self.fill_info(&context, file_info.as_mut());
         Ok(context)

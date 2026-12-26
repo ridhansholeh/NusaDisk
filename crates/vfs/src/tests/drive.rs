@@ -56,6 +56,26 @@ fn a_deleted_file_reads_in_full_through_an_old_handle() {
     let mut text = [0; 16];
     assert_eq!(drive.read(&reader, &mut text, 0), Ok(8));
     assert_eq!(&text[..8], b"isi foto");
+
+    // Data yang kurang dari ukurannya: galat, bukan sukses tanpa isi yang membuat
+    // Windows mengulang selamanya, atau file terpotong di Linux.
+    let extents = drive.db().unwrap().get_file_extents(&id).unwrap();
+    for stored in [Vec::new(), extents] {
+        let broken = {
+            let mut db = drive.db().unwrap();
+            let node = db
+                .create_file_node(None, "rusak.bin", 12, None, &[1; 32], 1)
+                .unwrap();
+            db.insert_file_extents(&node.id, &stored).unwrap();
+            drive.open(&db, Some(node), false).unwrap()
+        };
+        assert_eq!(drive.read(&broken, &mut text, 0), Err(DriveError::Io));
+        assert_eq!(drive.read(&broken, &mut text, 8), Err(DriveError::Io));
+        assert_eq!(
+            drive.read(&broken, &mut text, 12),
+            Err(DriveError::EndOfFile)
+        );
+    }
     drop((drive, engine));
     let _ = std::fs::remove_dir_all(dir);
 }

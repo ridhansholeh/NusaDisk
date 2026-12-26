@@ -704,14 +704,7 @@ impl Drive {
     ) -> DriveResult<()> {
         while let Some((offset, len)) = file.missing_base(start, end).map_err(staging_error)? {
             let mut old = Zeroizing::new(vec![0; len]);
-            let mut done = 0;
-            while done < len {
-                let rest = &mut old[done..];
-                match self.read_uploaded(handle, file.node_id(), rest, offset + done as u64)? {
-                    0 => return Err(io_error("old content of the file is missing")),
-                    count => done += count,
-                }
-            }
+            self.read_uploaded(handle, file.node_id(), &mut old, offset)?;
             file.fill_base(offset, &old).map_err(staging_error)?;
         }
         Ok(())
@@ -741,6 +734,8 @@ impl Drive {
         Ok(active)
     }
 
+    /// Mengisi seluruh `buffer`. Data yang kurang menjadi galat: sukses tanpa isi
+    /// membuat Windows mengulang bacaannya selamanya.
     fn read_extents(
         &self,
         handle: &Handle,
@@ -770,10 +765,14 @@ impl Drive {
             Some(&rt_handle),
         ));
         match bytes {
+            Ok(data) if data.len() == buffer.len() => {
+                buffer.copy_from_slice(&data);
+                Ok(data.len())
+            }
             Ok(data) => {
-                let count = data.len().min(buffer.len());
-                buffer[..count].copy_from_slice(&data[..count]);
-                Ok(count)
+                let (len, found) = (buffer.len(), data.len());
+                warn!(offset, len, found, "file content is incomplete");
+                Err(DriveError::Io)
             }
             Err(err) => {
                 warn!(offset, len = buffer.len(), ?err, "VFS block read failed");
