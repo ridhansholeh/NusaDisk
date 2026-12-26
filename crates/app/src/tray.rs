@@ -110,6 +110,11 @@ impl TrayController {
         ))
     }
 
+    /// Ikon tray Windows selalu ada selama aplikasi berjalan.
+    pub fn is_available(&self) -> bool {
+        true
+    }
+
     pub fn update_labels(&self, open_label: &str, mount_label: &str, pause_label: &str) {
         self.open_item.set_text(open_label);
         self.mount_item.set_text(mount_label);
@@ -173,6 +178,10 @@ pub fn show_window_hwnd(hwnd: isize, was_maximized: bool) {
         }
         SetForegroundWindow(raw);
     }
+}
+
+pub fn activate_window(window: &gpui_kit::Window) {
+    window.activate_window();
 }
 
 /// Membuka folder drive (`Z:\`) atau file di aplikasi default Windows (VLC/MPV/dll.).

@@ -49,6 +49,8 @@ fn main() {
                     title: Some(window_title.into()),
                     ..Default::default()
                 }),
+                #[cfg(target_os = "linux")]
+                app_id: Some(platform::APP_ID.to_owned()),
                 ..Default::default()
             };
 

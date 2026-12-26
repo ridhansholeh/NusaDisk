@@ -100,11 +100,8 @@ fn export_recovery_key_requires_valid_passphrase() {
 fn linux_folders_follow_xdg_and_ignore_relative_values() {
     let home = Path::new("/home/u");
     let dir = |v: Option<&str>| xdg_dir(v.map(Into::into), home, ".local/share");
-    assert_eq!(dir(None), Path::new("/home/u/.local/share/NusaDisk"));
-    assert_eq!(dir(Some("/data")), Path::new("/data/NusaDisk"));
-    assert_eq!(dir(Some("")), Path::new("/home/u/.local/share/NusaDisk"));
-    assert_eq!(
-        dir(Some("relatif")),
-        Path::new("/home/u/.local/share/NusaDisk")
-    );
+    assert_eq!(dir(None), Path::new("/home/u/.local/share"));
+    assert_eq!(dir(Some("/data")), Path::new("/data"));
+    assert_eq!(dir(Some("")), Path::new("/home/u/.local/share"));
+    assert_eq!(dir(Some("relatif")), Path::new("/home/u/.local/share"));
 }

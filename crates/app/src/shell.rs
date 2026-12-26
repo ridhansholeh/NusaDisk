@@ -17,13 +17,13 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::resizable::{ResizableState, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task,
-    Window, px,
+    AppContext as _, Context, Decorations, Entity, IntoElement, ParentElement as _, Render,
+    Styled as _, Task, Window, div, px,
 };
 use nusadisk_core::db::{DriveBacklog, TransferStatus, VaultDb};
 use nusadisk_core::telegram::TelegramSessionState;
@@ -42,15 +42,11 @@ use nusadisk_vfs::{
 use tracing::{debug, error, info, warn};
 
 use crate::platform::{
-    TrayController, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
+    TrayController, activate_window, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
     open_https_url_in_browser, open_path, show_window_hwnd,
 };
 
 /// Aksi yang dikirim dari ikon/menu System Tray ke shell GPUI.
-#[cfg_attr(
-    target_os = "linux",
-    expect(dead_code, reason = "tray belum ada di Linux")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
@@ -65,6 +61,22 @@ enum Leave {
     Unmount,
     Lock,
     Quit,
+}
+
+/// Akibat menekan tombol tutup jendela.
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    ToTray,
+    Quit,
+}
+
+/// Tanpa ikon tray, jendela yang disembunyikan tidak bisa dipanggil lagi.
+fn close_action(quitting: bool, to_tray: bool, tray_available: bool) -> CloseAction {
+    if !quitting && to_tray && tray_available {
+        CloseAction::ToTray
+    } else {
+        CloseAction::Quit
+    }
 }
 
 /// Root view aplikasi desktop NusaDisk (dibungkus otomatis oleh `Root` lewat
@@ -96,7 +108,8 @@ pub struct NusaDiskShell {
     engine_status: Option<EngineStatus>,
     drive_available: bool,
     quitting_flag: Arc<AtomicBool>,
-    minimize_to_tray_flag: Arc<AtomicBool>,
+    window_hwnd: Option<isize>,
+    window_was_maximized: Arc<AtomicBool>,
     tray: Option<TrayController>,
     _event_task: Task<()>,
     _tray_task: Option<Task<()>>,
@@ -179,7 +192,7 @@ impl NusaDiskShell {
             let engine_ref = Arc::clone(&engine);
             Rc::new(move |settings: VfsSettings| {
                 if let Err(err) = apply_launch_at_startup(settings.launch_at_startup) {
-                    warn!(?err, "failed to update Windows startup registry entry");
+                    warn!(?err, "failed to update the launch at startup setting");
                 }
                 if let Err(err) = engine_ref.send(EngineCommand::SaveVfsSettings { settings }) {
                     error!(?err, "failed to save VFS settings");
@@ -198,7 +211,7 @@ impl NusaDiskShell {
             })
         };
         let settings_view = cx.new(|cx| {
-            SettingsDialogView::new(
+            let view = SettingsDialogView::new(
                 vfs_settings.clone(),
                 send_for_settings,
                 on_clear_cache,
@@ -207,7 +220,10 @@ impl NusaDiskShell {
                 on_install_ready_update,
                 window,
                 cx,
-            )
+            );
+            #[cfg(target_os = "linux")]
+            let view = view.on_add_to_app_menu(crate::platform::install_app_menu_entry);
+            view
         });
         let vertical_split = cx.new(|_| ResizableState::default());
         let drive_available = is_drive_available();
@@ -232,49 +248,7 @@ impl NusaDiskShell {
         let send_for_unlock = make_sender(&engine, "unlock");
         let unlock = cx.new(|cx| UnlockView::new(send_for_unlock, window, cx));
 
-        let window_hwnd = extract_hwnd(window);
-        let window_was_maximized = Arc::new(AtomicBool::new(false));
-        let quitting_flag = Arc::new(AtomicBool::new(false));
-        let minimize_to_tray_flag = Arc::new(AtomicBool::new(vfs_settings.minimize_to_tray));
-
-        {
-            let quitting = Arc::clone(&quitting_flag);
-            let min_tray = Arc::clone(&minimize_to_tray_flag);
-            let was_maximized_close = Arc::clone(&window_was_maximized);
-            let vfs_close = Arc::clone(&vfs);
-            let engine_close = Arc::clone(&engine);
-            let shell = cx.entity().downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                // Video selayar penuh: jangan sampai jendela kembali dari tray tanpa bingkai.
-                if window.is_fullscreen() {
-                    window.toggle_fullscreen();
-                }
-                if !quitting.load(Ordering::Acquire)
-                    && min_tray.load(Ordering::Acquire)
-                    && let Some(hwnd) = window_hwnd
-                {
-                    let was_max = hide_window_hwnd(hwnd);
-                    was_maximized_close.store(was_max, Ordering::Release);
-                    return false;
-                }
-                let warned = !quitting.load(Ordering::Acquire)
-                    && shell
-                        .update(cx, |shell, cx| {
-                            shell.warn_before_leaving(Leave::Quit, window, cx)
-                        })
-                        .unwrap_or_default();
-                if warned {
-                    return false;
-                }
-                if let Ok(mut v) = vfs_close.lock() {
-                    v.unmount();
-                }
-                let _ = engine_close.send(EngineCommand::Shutdown);
-                true
-            });
-        }
-
-        let (tray, tray_task) = if let Some((controller, rx)) = TrayController::new(
+        let tray = TrayController::new(
             tr(cx, TextKey::TrayOpenApp),
             &format!(
                 "{} {}",
@@ -283,23 +257,35 @@ impl NusaDiskShell {
             ),
             tr(cx, TextKey::TrayPauseTransfers),
             tr(cx, TextKey::TrayQuit),
-        ) {
+        );
+        let window_hwnd = extract_hwnd(window);
+        let window_was_maximized = Arc::new(AtomicBool::new(false));
+        let quitting_flag = Arc::new(AtomicBool::new(false));
+
+        let shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| shell.close_window(window, cx))
+                .unwrap_or(true)
+        });
+
+        let (tray, tray_task) = if let Some((controller, rx)) = tray {
             let win_handle = window.window_handle();
             let tray_hwnd = window_hwnd;
             let tray_was_maximized = Arc::clone(&window_was_maximized);
+            let show_window = move |cx: &mut gpui_kit::AsyncApp| {
+                if let Some(hwnd) = tray_hwnd {
+                    show_window_hwnd(hwnd, tray_was_maximized.load(Ordering::Acquire));
+                }
+                let _ = win_handle.update(cx, |_, window, _| activate_window(window));
+            };
             let task = cx.spawn(async move |this, cx| {
                 while let Ok(action) = rx.recv().await {
                     if matches!(action, TrayAction::ShowWindow) {
                         if this.upgrade().is_none() {
                             break;
                         }
-                        if let Some(hwnd) = tray_hwnd {
-                            let was_max = tray_was_maximized.load(Ordering::Acquire);
-                            show_window_hwnd(hwnd, was_max);
-                        }
-                        let _ = win_handle.update(cx, |_, window, _| {
-                            window.activate_window();
-                        });
+                        show_window(cx);
                         continue;
                     }
                     // Peringatan hanya terlihat bila jendelanya tampil.
@@ -313,8 +299,8 @@ impl NusaDiskShell {
                     }) else {
                         break;
                     };
-                    if warns && let Some(hwnd) = tray_hwnd {
-                        show_window_hwnd(hwnd, tray_was_maximized.load(Ordering::Acquire));
+                    if warns {
+                        show_window(cx);
                     }
                     let updated = win_handle.update(cx, |_, window, cx| {
                         this.update(cx, |shell, cx| {
@@ -382,7 +368,8 @@ impl NusaDiskShell {
             engine_status: None,
             drive_available,
             quitting_flag,
-            minimize_to_tray_flag,
+            window_hwnd,
+            window_was_maximized,
             tray,
             _event_task: event_task,
             _tray_task: tray_task,
@@ -439,6 +426,53 @@ impl NusaDiskShell {
             }
             TrayAction::Quit => self.request_leave(Leave::Quit, window, cx),
         }
+    }
+
+    /// Menangani tombol tutup jendela; `true` bila jendelanya boleh ditutup.
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Video selayar penuh: jangan sampai jendela kembali dari tray tanpa bingkai.
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        let quitting = self.quitting_flag.load(Ordering::Acquire);
+        let tray_available = self.tray.as_ref().is_some_and(TrayController::is_available);
+        let to_tray = self.vfs_settings.minimize_to_tray;
+        if close_action(quitting, to_tray, tray_available) == CloseAction::ToTray {
+            if let Some(hwnd) = self.window_hwnd {
+                self.window_was_maximized
+                    .store(hide_window_hwnd(hwnd), Ordering::Release);
+            } else {
+                window.minimize_window();
+            }
+            return false;
+        }
+        if !quitting && self.warn_before_leaving(Leave::Quit, window, cx) {
+            return false;
+        }
+        if let Ok(mut v) = self.vfs.lock() {
+            v.unmount();
+        }
+        let _ = self.engine.send(EngineCommand::Shutdown);
+        true
+    }
+
+    /// Bilah judul buatan sendiri, untuk desktop yang tidak menggambarnya (GNOME).
+    fn render_title_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let needed = matches!(window.window_decorations(), Decorations::Client { .. })
+            && !window.is_fullscreen();
+        needed.then(|| {
+            TitleBar::new()
+                .on_close_window(cx.listener(|shell, _, window, cx| {
+                    if shell.close_window(window, cx) {
+                        window.remove_window();
+                    }
+                }))
+                .child(div().text_sm().child(tr(cx, TextKey::AppTitle)))
+        })
     }
 
     /// Menjalankan `leave`, setelah persetujuan bila masih ada file yang belum
@@ -667,8 +701,6 @@ impl NusaDiskShell {
                 });
             }
             EngineEvent::VfsSettingsLoaded(settings) => {
-                self.minimize_to_tray_flag
-                    .store(settings.minimize_to_tray, Ordering::Release);
                 if let Ok(v) = self.vfs.lock() {
                     v.set_cache_limit(settings.cache_limit_bytes);
                 }
@@ -766,7 +798,7 @@ impl NusaDiskShell {
 }
 
 impl Render for NusaDiskShell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = if self.onboarding_hold
             || self.reconnecting_telegram
             || matches!(self.vault_state, VaultState::NeedsOnboarding)
@@ -811,9 +843,14 @@ impl Render for NusaDiskShell {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .children(self.render_title_bar(window, cx))
             .child(self.render_top_bar(cx))
             .when_some(update_banner, |this, el| this.child(el))
             .child(v_flex().flex_1().min_h_0().w_full().child(content))
             .child(self.render_status_bar(cx))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/shell.rs"]
+mod tests;
