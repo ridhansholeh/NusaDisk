@@ -27,6 +27,10 @@ winfsp.workspace = true
 [target.'cfg(windows)'.build-dependencies]
 winfsp.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.23", default-features = false }
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true

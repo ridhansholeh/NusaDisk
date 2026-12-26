@@ -1,15 +1,27 @@
-//! NusaDisk virtual filesystem untuk Windows berbasis WinFsp,
+//! NusaDisk virtual filesystem berbasis WinFsp di Windows dan FUSE di Linux,
 //! lengkap dengan Encrypted LRU Disk Cache (default `5 GiB`) dan Sequential
 //! Read-Ahead Prefetcher.
 
 pub mod cache;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod drive;
+#[cfg(target_os = "linux")]
+mod fuse_fs;
 mod media_server;
+#[cfg(target_os = "linux")]
+mod mount_point;
 pub mod path;
 mod read_file;
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[path = "tests/support.rs"]
+mod test_support;
 #[cfg(target_os = "windows")]
 mod winfsp_fs;
+
+#[cfg(target_os = "linux")]
+use fuse_fs::MountedHost;
+#[cfg(target_os = "windows")]
+use winfsp_fs::MountedHost;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,14 +29,14 @@ use std::sync::Arc;
 use nusadisk_core::telegram::TelegramError;
 use nusadisk_core::{DEFAULT_CACHE_LIMIT_BYTES, VaultReadHandle};
 use thiserror::Error;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use tracing::info;
 
 pub use cache::{CacheStats, CachedBlockReader, DEFAULT_PREFETCH_BLOCKS};
 pub use media_server::{MediaStream, open_media_stream};
 pub use path::{
     ResolvedNode, VirtualEntry, build_virtual_path_for_node, resolve_directory_entries,
-    resolve_virtual_path, sanitize_windows_name,
+    resolve_virtual_path,
 };
 pub use read_file::{read_node_bytes_limited, read_vault_file};
 
@@ -123,6 +135,13 @@ impl MountConfig {
         self
     }
 
+    /// Memasang di folder lain, untuk tes.
+    #[cfg(all(test, target_os = "linux"))]
+    fn at(mut self, root: PathBuf) -> Self {
+        self.root = root;
+        self
+    }
+
     pub fn drive_letter(&self) -> char {
         self.drive_letter
     }
@@ -147,11 +166,23 @@ pub enum VfsError {
     InvalidDriveLetter(char),
     #[error("volume label cannot be empty")]
     EmptyVolumeLabel,
-    #[error("WinFsp driver is not installed on this system")]
+    #[cfg_attr(
+        target_os = "linux",
+        error("FUSE is not available; install the fuse3 package")
+    )]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        error("WinFsp driver is not installed on this system")
+    )]
     DriverMissing,
     #[error("vault must be unlocked with an active channel before mounting")]
     VaultNotReady,
-    #[error("WinFsp mount failed: {0}")]
+    #[error("{} already exists and is not an empty folder", .0.display())]
+    MountPointNotEmpty(PathBuf),
+    #[error("{} is already in use by another NusaDisk process", .0.display())]
+    MountPointBusy(PathBuf),
+    #[cfg_attr(target_os = "linux", error("the drive could not be mounted: {0}"))]
+    #[cfg_attr(not(target_os = "linux"), error("WinFsp mount failed: {0}"))]
     MountFailed(String),
     #[error("file is {size} bytes, over the {limit} byte limit")]
     FileTooLarge { size: u64, limit: u64 },
@@ -161,7 +192,7 @@ pub enum VfsError {
     FloodWait { seconds: u64 },
     #[error("VFS I/O error: {0}")]
     Io(String),
-    #[error("WinFsp mount is only supported on Windows")]
+    #[error("the virtual drive is not supported on this system")]
     UnsupportedPlatform,
 }
 
@@ -174,14 +205,19 @@ impl From<TelegramError> for VfsError {
     }
 }
 
-/// Memeriksa apakah drive bisa dipasang di sistem ini (driver WinFsp di Windows).
+/// Memeriksa apakah drive bisa dipasang di sistem ini: driver WinFsp di Windows,
+/// paket `fuse3` di Linux.
 pub fn is_drive_available() -> bool {
     #[cfg(target_os = "windows")]
     {
         Path::new(r"C:\Program Files (x86)\WinFsp").exists()
             || Path::new(r"C:\Program Files\WinFsp").exists()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/dev/fuse").exists() && mount_point::fusermount_available()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -209,8 +245,8 @@ pub fn available_drive_letters() -> Vec<char> {
 pub struct VfsController {
     state: MountState,
     cache: Arc<CachedBlockReader>,
-    #[cfg(target_os = "windows")]
-    host: Option<winfsp_fs::MountedHost>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    host: Option<MountedHost>,
 }
 
 impl Default for VfsController {
@@ -224,7 +260,7 @@ impl VfsController {
         Self {
             state: MountState::Unmounted,
             cache: Arc::new(CachedBlockReader::new(cache_dir, cache_limit_bytes)),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             host: None,
         }
     }
@@ -265,7 +301,7 @@ impl VfsController {
         }
     }
 
-    /// Memasang virtual drive `readonly` melalui driver WinFsp.
+    /// Memasang virtual drive.
     pub fn mount(
         &mut self,
         config: &MountConfig,
@@ -286,9 +322,9 @@ impl VfsController {
         self.unmount();
         self.state = MountState::Mounting;
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            match winfsp_fs::MountedHost::mount(config, read_handle, Arc::clone(&self.cache)) {
+            match MountedHost::mount(config, read_handle, Arc::clone(&self.cache)) {
                 Ok(host) => {
                     self.host = Some(host);
                     self.state = MountState::Mounted {
@@ -297,7 +333,7 @@ impl VfsController {
                         read_only: config.is_readonly(),
                     };
                     info!(
-                        drive = %config.drive_letter(),
+                        drive = %config.root().display(),
                         label = %config.volume_label(),
                         "virtual drive mounted"
                     );
@@ -309,7 +345,7 @@ impl VfsController {
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = config;
             self.state = MountState::Error(VfsError::UnsupportedPlatform.to_string());
@@ -319,7 +355,7 @@ impl VfsController {
 
     /// Melepas virtual drive dan membersihkan hot plaintext cache di RAM.
     pub fn unmount(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(host) = self.host.take() {
             host.unmount();
         }
