@@ -4,19 +4,29 @@
 //! ada di [`Drive`].
 
 use std::ffi::c_void;
+use std::io;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use nusadisk_core::VaultReadHandle;
 use nusadisk_core::db::{NodeKind, VaultDb};
 use tracing::info;
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
     FILE_WRITE_DATA,
 };
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -74,6 +84,67 @@ fn path_with_name(path: &[u16], name: &str) -> Vec<u16> {
         }
     }
     path
+}
+
+fn check(succeeded: i32) -> io::Result<()> {
+    if succeeded == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn process_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
+    let mut token = std::ptr::null_mut();
+    unsafe {
+        check(OpenProcessToken(GetCurrentProcess(), access, &mut token))?;
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+/// `TOKEN_USER` pemilik `token`. `u64` menjaga perataan pointer di dalamnya.
+fn token_user(token: &OwnedHandle) -> io::Result<[u64; 16]> {
+    // Cukup untuk SID terpanjang (68 byte).
+    let mut user = [0u64; 16];
+    let (size, mut used) = (size_of_val(&user) as u32, 0);
+    check(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size,
+            &mut used,
+        )
+    })?;
+    Ok(user)
+}
+
+/// Izin semua isi drive: hanya pengguna ini dan sistem (antivirus, pencarian).
+///
+/// Tanpa izin, WinFsp melewati pemeriksaannya, dan akun lain di PC yang sama bisa
+/// membuka file lewat perangkat drive.
+fn owner_only_descriptor() -> io::Result<Vec<u8>> {
+    let user = token_user(&process_token(TOKEN_QUERY)?)?;
+    let sid = unsafe {
+        let mut text = std::ptr::null_mut();
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        check(ConvertSidToStringSidW(sid, &mut text))?;
+        let sid = U16CStr::from_ptr_str(text).to_string_lossy();
+        LocalFree(text.cast());
+        sid
+    };
+    let rules = to_wide_null(&format!("O:{sid}G:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)"));
+    let (mut descriptor, mut len) = (std::ptr::null_mut(), 0);
+    unsafe {
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            rules.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            &mut len,
+        ))?;
+        let bytes = std::slice::from_raw_parts(descriptor.cast::<u8>(), len as usize).to_vec();
+        LocalFree(descriptor);
+        Ok(bytes)
+    }
 }
 
 fn read_winfsp_install_dir(subkey: &str) -> Option<PathBuf> {
@@ -219,6 +290,8 @@ impl From<Handle> for NusaFileContext {
 pub struct NusaDiskFs {
     drive: Arc<Drive>,
     volume_label: String,
+    /// Lihat [`owner_only_descriptor`].
+    security: Vec<u8>,
 }
 
 impl NusaDiskFs {
@@ -251,7 +324,7 @@ impl FileSystemContext for NusaDiskFs {
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        _security_descriptor: Option<&mut [c_void]>,
+        security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> FspResult<FileSecurity> {
         let path_str = file_name.to_string_lossy();
@@ -263,9 +336,18 @@ impl FileSystemContext for NusaDiskFs {
             Some(ResolvedNode::Entry(entry)) => entry.node.kind == NodeKind::Folder,
             None => return Err(DriveError::NotFound.into()),
         };
+        // WinFsp menyediakan 1 KiB; izin ini sekitar 150 byte.
+        if let Some(buffer) = security_descriptor
+            && buffer.len() >= self.security.len()
+        {
+            unsafe {
+                let to = buffer.as_mut_ptr().cast::<u8>();
+                to.copy_from_nonoverlapping(self.security.as_ptr(), self.security.len());
+            }
+        }
         Ok(FileSecurity {
             reparse: false,
-            sz_security_descriptor: 0,
+            sz_security_descriptor: self.security.len() as u64,
             attributes: attributes(is_dir, self.drive.read_only),
         })
     }
@@ -609,6 +691,8 @@ impl MountedHost {
         let fs = NusaDiskFs {
             drive: Arc::clone(&drive),
             volume_label: config.volume_label().to_owned(),
+            security: owner_only_descriptor()
+                .map_err(|err| VfsError::MountFailed(format!("drive permissions: {err}")))?,
         };
 
         let mut volume_params = VolumeParams::new();

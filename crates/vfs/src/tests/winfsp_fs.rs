@@ -8,8 +8,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use nusadisk_core::EngineHandle;
 use nusadisk_core::db::TransferStatus;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Security::{
+    CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, SID_AND_ATTRIBUTES,
+    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_DELETE_ON_CLOSE, GetDiskFreeSpaceExW, ReplaceFileW,
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, GetDiskFreeSpaceExW, QueryDosDeviceW, ReplaceFileW,
 };
 
 use super::*;
@@ -57,6 +61,86 @@ fn capacity(root: &Path) -> (u64, u64) {
         unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
     assert_ne!(ok, 0);
     (total, free)
+}
+
+/// Menjalankan `work` tanpa hak milik pengguna ini, seperti akun lain di PC yang sama.
+fn as_another_user<T>(work: impl FnOnce() -> T) -> T {
+    let access = TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY;
+    let token = process_token(access).unwrap();
+    let user = token_user(&token).unwrap();
+    let owner = SID_AND_ATTRIBUTES {
+        Sid: unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid },
+        Attributes: 0,
+    };
+    let mut other = std::ptr::null_mut();
+    let none = std::ptr::null();
+    let other = unsafe {
+        let token = token.as_raw_handle();
+        check(CreateRestrictedToken(
+            token,
+            0,
+            1,
+            &owner,
+            0,
+            none,
+            0,
+            none.cast(),
+            &mut other,
+        ))
+        .unwrap();
+        OwnedHandle::from_raw_handle(other)
+    };
+    check(unsafe { ImpersonateLoggedOnUser(other.as_raw_handle()) }).unwrap();
+    let result = work();
+    // Thread yang gagal kembali tidak boleh dipakai lagi.
+    if unsafe { RevertToSelf() } == 0 {
+        std::process::abort();
+    }
+    result
+}
+
+#[test]
+#[ignore = "butuh driver WinFsp: cargo test -p nusadisk-vfs -- --ignored"]
+fn mounted_drive_refuses_other_accounts() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-owner-{}", std::process::id()));
+    let engine = EngineHandle::start_with_data_dir(dir.clone()).unwrap();
+    // Huruf lain dari tes yang berjalan bersamaan.
+    let letters = available_drive_letters();
+    let letter = letters[letters.len() / 4];
+    let config = MountConfig::new(letter, "Uji").unwrap();
+    let cache = Arc::new(CachedBlockReader::new(dir.join("cache"), 1024 * 1024));
+    let host = MountedHost::mount(&config, engine.read_handle(), cache).unwrap();
+    let db = VaultDb::open(engine.read_handle().db_path()).unwrap();
+    db.create_file_node(None, "rahasia.txt", 0, None, &[1; 32], 1)
+        .unwrap();
+
+    // Akun lain tidak melihat huruf drive ini, tetapi bisa membuka perangkatnya.
+    let mut device = [0u16; 260];
+    let drive = to_wide_null(&format!("{letter}:"));
+    let len = unsafe { QueryDosDeviceW(drive.as_ptr(), device.as_mut_ptr(), 260) };
+    assert_ne!(len, 0);
+    let device = String::from_utf16_lossy(&device);
+    let device = device.split('\0').next().unwrap();
+    let mut opened = Vec::new();
+    for root in [format!("{letter}:\\"), format!(r"\\?\GLOBALROOT{device}\")] {
+        let secret = format!("{root}rahasia.txt");
+        let new = format!("{root}Titipan");
+        assert!(fs::File::open(&secret).is_ok(), "pemilik: {secret}");
+        assert!(fs::read_dir(&root).is_ok(), "pemilik: {root}");
+        let results = as_another_user(|| {
+            [
+                fs::File::open(&secret).err(),
+                fs::read_dir(&root).err(),
+                fs::create_dir(&new).err(),
+            ]
+        });
+        opened.push(results.map(|err| err.map(|err| err.kind())));
+    }
+    host.unmount();
+    drop((db, engine));
+    let _ = fs::remove_dir_all(&dir);
+    let refused = [Some(ErrorKind::PermissionDenied); 3];
+    assert_eq!(opened, [refused; 2]);
 }
 
 /// Memasang drive sungguhan dengan vault sementara dan memakainya lewat API
