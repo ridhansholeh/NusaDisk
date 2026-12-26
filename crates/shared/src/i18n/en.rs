@@ -288,7 +288,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
             "No password manager is available. Install and unlock GNOME Keyring, KWallet, or KeePassXC."
         }
         TextKey::DriveErrorNotEmpty => "this folder already exists and is not empty",
-        TextKey::DriveErrorBusy => "in use by another NusaDisk",
+        TextKey::DriveErrorBusy => "already in use by NusaDisk or another drive",
         TextKey::DriveErrorMountFailed => "The drive could not be mounted:",
         TextKey::SettingsBotsHint => {
             "Add 1–8 bots from @BotFather as read-only admins in the same Private Channel to speed up parallel downloads."

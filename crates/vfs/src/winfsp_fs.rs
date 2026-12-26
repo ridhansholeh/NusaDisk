@@ -506,8 +506,12 @@ impl FileSystemContext for NusaDiskFs {
             }
             _ => None,
         };
-        self.drive
+        let disposable = self
+            .drive
             .rename(&mut db, node_id, parent_id, name, replaced)?;
+        if let Some(id) = disposable {
+            self.drive.discard(&mut db, &id)?;
+        }
         Ok(())
     }
 

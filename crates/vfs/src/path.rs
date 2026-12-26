@@ -1,7 +1,7 @@
 //! Sanitasi nama Windows, disambiguasi tabrakan *case-insensitive*, dan resolusi
 //! path virtual 100% lokal dari database SQLite (nol panggilan jaringan).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::MAIN_SEPARATOR_STR;
 
 use nusadisk_core::db::{NodeKind, NodeRecord, VaultDb};
@@ -115,12 +115,19 @@ fn split_stem_ext(name: &str) -> (&str, &str) {
 /// Menetapkan nama virtual yang aman dan unik secara *case-insensitive* pada
 /// satu daftar children direktori.
 pub fn resolve_directory_entries(mut children: Vec<NodeRecord>) -> Vec<VirtualEntry> {
+    // Di Linux, nama asli tidak boleh tampil pada item lain: `a/b` mengalah pada
+    // `a_b`. Di Windows urutan lamanya dipertahankan.
+    let keeps_name =
+        |node: &NodeRecord| cfg!(target_os = "linux") && display_name(&node.name) == node.name;
+    let kept: HashSet<String> = children
+        .iter()
+        .filter(|node| keeps_name(node))
+        .map(|node| node.name.to_lowercase())
+        .collect();
     // Urutkan stabil berdasarkan ID agar suffix "(2)" selalu deterministik.
-    children.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then(a.id.cmp(&b.id))
+    children.sort_by_cached_key(|node| {
+        let changed = !keeps_name(node);
+        (changed, node.name.to_lowercase(), node.id.clone())
     });
 
     let mut used_lower: HashMap<String, usize> = HashMap::new();
@@ -138,7 +145,7 @@ pub fn resolve_directory_entries(mut children: Vec<NodeRecord>) -> Vec<VirtualEn
             loop {
                 let candidate = format!("{stem} ({counter}){ext}");
                 let candidate_lower = candidate.to_lowercase();
-                if !used_lower.contains_key(&candidate_lower) {
+                if !used_lower.contains_key(&candidate_lower) && !kept.contains(&candidate_lower) {
                     used_lower.insert(base_lower, counter);
                     used_lower.insert(candidate_lower, 1);
                     break candidate;

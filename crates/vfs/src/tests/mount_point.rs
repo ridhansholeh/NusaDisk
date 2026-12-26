@@ -8,15 +8,22 @@ fn only_an_empty_folder_becomes_the_drive() {
     fs::create_dir(&dir).unwrap();
     let point = dir.join("NusaDisk");
 
-    prepare(&point).unwrap();
-    assert!(point.is_dir());
-    prepare(&point).unwrap();
+    let mode = || fs::metadata(&point).unwrap().permissions().mode() & 0o777;
+
+    // Bisa ditulis hanya selama drive sedang dipasang.
+    let folder = prepare(&point).unwrap();
+    assert_eq!(mode(), 0o700);
+    drop(folder);
+    assert_eq!(mode(), 0o500);
 
     let photo = point.join("foto.jpg");
+    let folder = prepare(&point).unwrap();
     fs::write(&photo, b"isi").unwrap();
+    drop(folder);
     let refused = VfsError::MountPointNotEmpty(point.canonicalize().unwrap());
-    assert_eq!(prepare(&point), Err(refused));
+    assert_eq!(prepare(&point).err(), Some(refused));
     assert_eq!(fs::read(&photo).unwrap(), b"isi");
+    fs::set_permissions(&point, Permissions::from_mode(0o700)).unwrap();
 
     let (link, empty) = (dir.join("tautan"), dir.join("kosong"));
     fs::create_dir(&empty).unwrap();
@@ -28,6 +35,23 @@ fn only_an_empty_folder_becomes_the_drive() {
         ));
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn another_mount_is_never_covered() {
+    // `/proc` selalu berupa pemasangan milik sistem.
+    let refused = VfsError::MountPointBusy(PathBuf::from("/proc"));
+    assert_eq!(prepare(Path::new("/proc")).err(), Some(refused));
+}
+
+#[test]
+fn a_covered_drive_is_still_attached() {
+    let mounts = concat!(
+        "43 22 0:53 / /mnt/dua rw - fuse.nusadisk NusaDisk rw\n",
+        "44 43 0:54 / /mnt/dua rw - fuse.lain host:/ rw\n",
+    );
+    let attached = |path: &str| mounts_at(mounts, Path::new(path)).any(|kind| kind == FS_TYPE);
+    assert!(attached("/mnt/dua") && !attached("/mnt"));
 }
 
 #[test]

@@ -118,16 +118,41 @@ impl NusaDiskShell {
         true
     }
 
+    fn show_drive_released(&mut self, cx: &mut Context<Self>) {
+        self.explorer.update(cx, |panel, cx| {
+            panel.set_mounted_drive(None, cx);
+        });
+        self.sync_tray_labels(cx);
+        cx.notify();
+    }
+
+    /// Mengikuti drive yang dilepas dari luar aplikasi, misalnya lewat tombol eject.
+    #[cfg(target_os = "linux")]
+    pub(super) fn watch_drive(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let updated = this.update(cx, |shell, cx| {
+                    let released = shell.vfs.lock().is_ok_and(|mut v| v.release_if_detached());
+                    if released {
+                        warn!("the drive was released outside NusaDisk");
+                        shell.show_drive_released(cx);
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_mount_drive(&mut self, cx: &mut Context<Self>) {
         if self.is_drive_mounted() {
             if let Ok(mut v) = self.vfs.lock() {
                 v.unmount();
             }
-            self.explorer.update(cx, |panel, cx| {
-                panel.set_mounted_drive(None, cx);
-            });
-            self.sync_tray_labels(cx);
-            cx.notify();
+            self.show_drive_released(cx);
             return;
         }
 

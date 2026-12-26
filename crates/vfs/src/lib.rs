@@ -179,7 +179,7 @@ pub enum VfsError {
     VaultNotReady,
     #[error("{} already exists and is not an empty folder", .0.display())]
     MountPointNotEmpty(PathBuf),
-    #[error("{} is already in use by another NusaDisk process", .0.display())]
+    #[error("{} is already in use by NusaDisk or another drive", .0.display())]
     MountPointBusy(PathBuf),
     #[cfg_attr(target_os = "linux", error("the drive could not be mounted: {0}"))]
     #[cfg_attr(not(target_os = "linux"), error("WinFsp mount failed: {0}"))]
@@ -351,6 +351,17 @@ impl VfsController {
             self.state = MountState::Error(VfsError::UnsupportedPlatform);
             Err(VfsError::UnsupportedPlatform)
         }
+    }
+
+    /// Membereskan drive yang dilepas dari luar aplikasi, misalnya lewat tombol eject.
+    /// `true` bila itu baru saja terjadi.
+    #[cfg(target_os = "linux")]
+    pub fn release_if_detached(&mut self) -> bool {
+        let detached = self.host.as_ref().is_some_and(|host| !host.is_attached());
+        if detached {
+            self.unmount();
+        }
+        detached
     }
 
     /// Melepas virtual drive dan membersihkan hot plaintext cache di RAM.

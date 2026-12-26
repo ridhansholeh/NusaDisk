@@ -78,7 +78,8 @@ Yang dibutuhkan:
 
 Perbedaan dari Windows:
 
-- Drive muncul di `~/NusaDisk`, bukan sebagai huruf drive, dan hanya bisa dibuka oleh pengguna Anda.
+- Drive muncul di `~/NusaDisk`, bukan sebagai huruf drive, dan hanya bisa dibuka oleh pengguna Anda. Selama drive tidak terpasang, folder itu dikunci supaya tidak ada file yang tersimpan di sana tanpa enkripsi.
+- Pengelola file menampilkan ikon biasa untuk file di drive. Membuat thumbnail berarti mengunduh seluruh file dan menyimpan gambar kecilnya di PC tanpa enkripsi. Thumbnail di dalam NusaDisk tetap tampil.
 - Nama file tampil apa adanya, termasuk `:` dan `?`. Dua nama yang hanya berbeda huruf besar-kecil tidak bisa berada di folder yang sama.
 - `chmod` dan `chown` diterima tetapi tidak disimpan. Symlink, hard link, dan atribut tambahan tidak didukung.
 - Bila ada tray, menutup jendela meminimalkannya, bukan menyembunyikannya.

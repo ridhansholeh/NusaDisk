@@ -78,7 +78,8 @@ Requirements:
 
 Differences from Windows:
 
-- The drive appears at `~/NusaDisk` instead of a drive letter, and only your user can open it.
+- The drive appears at `~/NusaDisk` instead of a drive letter, and only your user can open it. While it is not mounted, that folder is locked, so nothing can be saved there unencrypted by mistake.
+- File managers show plain icons for files on the drive. Making a thumbnail would download the whole file and keep an unencrypted copy of the picture on your PC. Thumbnails inside NusaDisk still work.
 - File names show as they are, including `:` and `?`. Two names that differ only in upper and lower case cannot exist in the same folder.
 - `chmod` and `chown` are accepted but not saved. Symlinks, hard links, and extended attributes are not supported.
 - With a tray, closing the window minimizes it instead of hiding it.

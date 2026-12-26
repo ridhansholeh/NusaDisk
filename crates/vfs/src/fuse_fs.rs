@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,8 +12,8 @@ use fuser::{
     BackgroundSession, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
     INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL, SetAttr,
-    TimeOrNow, WriteFlags,
+    ReplyOpen, ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL,
+    SessionUnmounter, SetAttr, TimeOrNow, WriteFlags,
 };
 use nusadisk_core::VaultReadHandle;
 use nusadisk_core::db::{NodeKind, NodeRecord, VaultDb};
@@ -221,7 +222,7 @@ impl FuseFs {
     fn find(&self, db: &VaultDb, parent: Option<&str>, name: &OsStr) -> DriveResult<NodeRecord> {
         let name = name.to_str().ok_or(DriveError::NotFound)?;
         // Tanpa membaca seluruh isi folder, yang membuat `ls -l` di folder besar
-        // sangat lambat.
+        // sangat lambat. Aman, karena nama asli tidak pernah tampil pada item lain.
         let named = db.find_child_by_name(parent, name).map_err(io_error)?;
         if let Some(node) = named
             && node.name == name
@@ -562,8 +563,18 @@ impl FuseFs {
                 _ => Some(other),
             },
         };
-        self.drive
-            .rename(&mut db, &node.id, new_parent, new_name, replaced)
+        let disposable = self
+            .drive
+            .rename(&mut db, &node.id, new_parent, new_name, replaced)?;
+        match disposable {
+            Some(id) if self.open_files(&id).is_empty() => self.drive.discard(&mut db, &id),
+            Some(id) => {
+                // Aplikasi masih memakai isinya.
+                lock(&self.discard_on_close).insert(id);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     fn list_folder(&self, ino: INodeNo) -> DriveResult<FileHandle> {
@@ -583,6 +594,20 @@ impl FuseFs {
         lock(&self.folders).insert(fh, Arc::new(listing));
         Ok(FileHandle(fh))
     }
+}
+
+/// `true` bila `command_line` (isi `/proc/<pid>/cmdline`) milik pembuat thumbnail
+/// manajer file. Dilihat dari nama programnya, bukan dari nama file yang dibuka.
+fn is_thumbnailer(command_line: &[u8]) -> bool {
+    let mut args = command_line.split(|byte| *byte == 0).map(|arg| {
+        let name = arg.rsplit(|byte| *byte == b'/').next();
+        String::from_utf8_lossy(name.unwrap_or_default())
+    });
+    let program = args.next().unwrap_or_default();
+    // KDE menjalankannya sebagai plugin: `kioslave5 …/kio/thumbnail.so`.
+    program.contains("thumb")
+        || program == "tumblerd"
+        || args.next().is_some_and(|plugin| plugin == "thumbnail.so")
 }
 
 fn answer(result: DriveResult<()>, reply: ReplyEmpty) {
@@ -687,12 +712,19 @@ impl Filesystem for FuseFs {
 
     fn open(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        // Setiap thumbnail mengunduh seluruh filenya, dan salinannya disimpan manajer
+        // file tanpa enkripsi.
+        if std::fs::read(format!("/proc/{}/cmdline", req.pid()))
+            .is_ok_and(|command_line| is_thumbnailer(&command_line))
+        {
+            return reply.error(Errno::EACCES);
+        }
         let opened = if OFlags::from_bits_retain(flags.0 as u32).contains(OFlags::TRUNC) {
             self.open_emptied(ino)
         } else {
@@ -854,7 +886,9 @@ impl Filesystem for FuseFs {
 }
 
 pub(crate) struct MountedHost {
+    root: PathBuf,
     session: BackgroundSession,
+    unmounter: SessionUnmounter,
     drive: Arc<Drive>,
     gate: Arc<RwLock<()>>,
     files: Arc<OpenFiles>,
@@ -875,7 +909,8 @@ impl MountedHost {
         cache: Arc<CachedBlockReader>,
         staging_limit: u64,
     ) -> Result<Self, VfsError> {
-        mount_point::prepare(config.root())?;
+        // Terkunci lagi begitu fungsi ini selesai, berhasil maupun gagal.
+        let _folder = mount_point::prepare(config.root())?;
         let drive = Arc::new(Drive::new(
             read_handle,
             cache,
@@ -902,8 +937,8 @@ impl MountedHost {
         ];
         options.acl = SessionACL::Owner;
         options.n_threads = Some(THREADS);
-        let session = Session::new(fs, config.root(), &options)
-            .and_then(Session::spawn)
+        let (unmounter, session) = Session::new(fs, config.root(), &options)
+            .and_then(|mut session| Ok((session.unmount_callable(), session.spawn()?)))
             .map_err(|err| VfsError::MountFailed(err.to_string()))?;
         info!(
             root = %config.root().display(),
@@ -911,20 +946,34 @@ impl MountedHost {
             "NusaDisk FUSE drive mounted"
         );
         Ok(Self {
+            root: config.root().to_owned(),
             session,
+            unmounter,
             drive,
             gate,
             files,
         })
     }
 
-    pub(crate) fn unmount(self) {
+    /// `false` setelah drive dilepas dari luar aplikasi, misalnya lewat tombol eject.
+    pub(crate) fn is_attached(&self) -> bool {
+        mount_point::is_attached(&self.root).unwrap_or(true)
+    }
+
+    pub(crate) fn unmount(mut self) {
         self.drive.stop();
-        // Gagal dengan `EBUSY` bila aplikasi lain masih memegang file: drive sudah
-        // lepas, tetapi `FuseFs` baru hilang setelah file itu ditutup.
-        if let Err(err) = self.session.umount_and_join() {
-            warn!(?err, "the drive is still in use after it was released");
+        if let Err(err) = self.unmounter.unmount() {
+            warn!(?err, "the drive could not be released");
         }
+        // Drive sudah lepas, tetapi `FuseFs` baru hilang setelah aplikasi lain menutup
+        // semua filenya. `fuser` menunggunya sampai 5 detik, dan pemanggil di sini
+        // adalah thread UI.
+        let session = self.session;
+        std::thread::spawn(move || {
+            if let Err(err) = session.umount_and_join() {
+                warn!(?err, "the drive is still in use after it was released");
+            }
+        });
         // Menunggu tulisan yang masih berjalan; yang baru sudah ditolak.
         let _idle = self.gate.write();
         // Suntingan pada file lama disimpan, seolah-olah aplikasinya sudah menutup.

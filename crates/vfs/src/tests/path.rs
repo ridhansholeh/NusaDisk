@@ -14,9 +14,8 @@ fn sanitizes_forbidden_windows_chars_and_reserved_names() {
     assert_eq!(sanitize_windows_name("normal-file.mkv"), "normal-file.mkv");
 }
 
-#[test]
-fn disambiguates_case_insensitive_collisions_deterministically() {
-    let make = |id: &str, name: &str| NodeRecord {
+fn make(id: &str, name: &str) -> NodeRecord {
+    NodeRecord {
         id: id.to_owned(),
         parent_id: None,
         name: name.to_owned(),
@@ -27,7 +26,35 @@ fn disambiguates_case_insensitive_collisions_deterministically() {
         created_at: 1,
         modified_at: 1,
         deleted_at: None,
-    };
+    }
+}
+
+/// Nama tampil tiap item, menurut urutan `names`.
+#[cfg(target_os = "linux")]
+fn shown(names: &[&str]) -> Vec<String> {
+    let nodes = names.iter().map(|name| make(name, name)).collect();
+    let entries = resolve_directory_entries(nodes);
+    let of = |name| entries.iter().find(|entry| entry.node.name == name);
+    names
+        .iter()
+        .map(|name| of(*name).unwrap().virtual_name.clone())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_name_never_takes_the_name_of_another_item() {
+    assert_eq!(shown(&["a/b", "a_b"]), ["a_b (2)", "a_b"]);
+    assert_eq!(
+        shown(&["a/b.txt", "a_b (2).txt", "a_b.txt"]),
+        ["a_b (3).txt", "a_b (2).txt", "a_b.txt"]
+    );
+    assert_eq!(shown(&["É", "é", "é (2)"]), ["É", "é (3)", "é (2)"]);
+    assert_eq!(shown(&["a/b", "c"]), ["a_b", "c"]);
+}
+
+#[test]
+fn disambiguates_case_insensitive_collisions_deterministically() {
     let entries = resolve_directory_entries(vec![
         make("id-2", "Photo.jpg"),
         make("id-1", "photo.jpg"),
