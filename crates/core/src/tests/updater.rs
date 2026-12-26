@@ -200,6 +200,15 @@ fn linux_modes_use_the_appimage_asset() {
     }
 }
 
+#[test]
+fn windows_packages_download_to_the_temporary_folder() {
+    let folder = std::env::temp_dir().join("NusaDisk-update").join("0.3.0");
+    for mode in [InstallMode::Installer, InstallMode::Portable] {
+        let path = download_path(mode, "0.3.0", "a.exe", None).unwrap();
+        assert_eq!(path, folder.join("a.exe"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod appimage {
     use super::*;
@@ -240,11 +249,15 @@ mod appimage {
     #[test]
     fn a_failed_replacement_leaves_the_old_program() {
         let dir = temp_dir("replace-fail");
+        // Folder berisi: `rename` pasti gagal, juga bagi root.
         let target = dir.join("NusaDisk.AppImage");
-        fs::write(&target, "old").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("content"), "old").unwrap();
+        let part = dir.join(".NusaDisk-update.part");
+        fs::write(&part, "new").unwrap();
 
-        assert!(replace_appimage(&dir.join("missing"), &target).is_err());
-        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(replace_appimage(&part, &target).is_err());
+        assert_eq!(fs::read(target.join("content")).unwrap(), b"old");
 
         fs::remove_dir_all(&dir).unwrap();
     }

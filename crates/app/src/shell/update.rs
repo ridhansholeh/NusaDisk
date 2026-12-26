@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::{FontWeight, div};
 use nusadisk_core::{InstallMode, launch_verified_update};
 use nusadisk_settings::open_settings_dialog;
@@ -11,12 +12,7 @@ use nusadisk_settings::open_settings_dialog;
 use super::*;
 
 impl NusaDiskShell {
-    fn execute_verified_update_install(
-        &mut self,
-        verified_path: PathBuf,
-        mode: InstallMode,
-        cx: &mut Context<Self>,
-    ) {
+    fn release_drive_for_update(&mut self, cx: &mut Context<Self>) {
         let _ = self.engine.send(EngineCommand::PauseAllTransfers);
         if let Ok(mut v) = self.vfs.lock() {
             v.unmount();
@@ -25,14 +21,34 @@ impl NusaDiskShell {
             panel.set_mounted_drive(None, cx);
         });
         std::thread::sleep(Duration::from_millis(250));
+    }
+
+    fn execute_verified_update_install(
+        &mut self,
+        verified_path: PathBuf,
+        mode: InstallMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Pemasang Windows butuh drive dilepas lebih dulu. Di Linux berkasnya bisa diganti
+        // selagi drive dipakai, jadi kegagalan tidak memutus drive dan transfer.
+        let release_first = !cfg!(target_os = "linux");
+        if release_first {
+            self.release_drive_for_update(cx);
+        }
         match launch_verified_update(&verified_path, mode) {
             Ok(()) => {
+                if !release_first {
+                    self.release_drive_for_update(cx);
+                }
                 self.quitting_flag.store(true, Ordering::Release);
                 let _ = self.engine.send(EngineCommand::Shutdown);
                 cx.quit();
             }
             Err(err) => {
                 error!(?err, "failed to launch verified update");
+                let message = format!("{}: {err}", tr(cx, TextKey::UpdateErrorPrefix));
+                window.push_notification(Notification::error(message).autohide(false), cx);
                 let err_state = UpdateState::Error {
                     message: err.to_string(),
                 };
@@ -61,7 +77,7 @@ impl NusaDiskShell {
 
         let writing = self.read_drive_backlog().writing;
         if self.active_transfer_count == 0 && writing == 0 {
-            self.execute_verified_update_install(verified_path, mode, cx);
+            self.execute_verified_update_install(verified_path, mode, window, cx);
             return;
         }
 
@@ -110,7 +126,7 @@ impl NusaDiskShell {
                                     let shell = shell.clone();
                                     let path = path.clone();
                                     shell.update(cx, |s, cx| {
-                                        s.execute_verified_update_install(path, mode, cx);
+                                        s.execute_verified_update_install(path, mode, window, cx);
                                     });
                                 }),
                         ),
