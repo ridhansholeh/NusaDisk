@@ -14,9 +14,11 @@
   #define OutputDir "..\dist"
 #endif
 
-#ifndef WinFspMsiUrl
-  #define WinFspMsiUrl "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi"
-#endif
+; Versi sebelum 2.2 punya celah keamanan di driver kernelnya (CVE-2026-3006 dan
+; CVE-2026-7162). Ubah ketiganya bersamaan.
+#define WinFspVersion "2.2.26323.0"
+#define WinFspMsiUrl "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+#define WinFspMsiSha256 "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
 
 #define AppName "NusaDisk"
 #define AppPublisher "NusaDisk Contributors"
@@ -60,16 +62,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 indonesian.WinFspPageTitle=Driver Virtual Drive (WinFsp)
 indonesian.WinFspPageDesc=WinFsp dibutuhkan agar NusaDisk dapat memasang drive virtual Z: di Windows.
 indonesian.WinFspInfoLine1=Driver WinFsp belum terdeteksi di PC ini. Tanpa WinFsp, Anda tetap dapat menggunakan NusaDisk Explorer & Galeri, tetapi fitur mount drive virtual Z: tidak aktif.
+indonesian.WinFspOutdated=WinFsp di PC ini versi lama yang punya celah keamanan. Perbarui agar drive virtual Z: tetap aman dipakai.
 indonesian.WinFspInfoLine2=Pemasangan WinFsp membutuhkan konfirmasi Administrator (UAC) dari Windows.
 indonesian.WinFspCheckboxLabel=Unduh dan pasang WinFsp resmi sekarang (opsional, butuh internet & UAC)
+indonesian.WinFspAsk=Unduh dan pasang WinFsp resmi sekarang?
 indonesian.WinFspLaunchFailed=Gagal meluncurkan installer WinFsp. Buka halaman unduhan resmi winfsp.dev?
 indonesian.WinFspDownloadFailed=Gagal mengunduh WinFsp (%1). Buka halaman unduhan resmi winfsp.dev?
 
 english.WinFspPageTitle=Virtual Drive Driver (WinFsp)
 english.WinFspPageDesc=WinFsp is required for NusaDisk to mount the Z: virtual drive on Windows.
 english.WinFspInfoLine1=WinFsp driver was not detected on this PC. Without WinFsp, you can still use NusaDisk Explorer & Gallery, but virtual drive Z: mounting will be disabled.
+english.WinFspOutdated=This PC has an older WinFsp version with known security vulnerabilities. Update it to keep using virtual drive Z: safely.
 english.WinFspInfoLine2=Installing WinFsp requires Windows Administrator confirmation (UAC).
 english.WinFspCheckboxLabel=Download and install official WinFsp now (optional, requires internet & UAC)
+english.WinFspAsk=Download and install official WinFsp now?
 english.WinFspLaunchFailed=Failed to launch the WinFsp installer. Open the official winfsp.dev download page?
 english.WinFspDownloadFailed=Failed to download WinFsp (%1). Open the official winfsp.dev download page?
 
@@ -103,6 +109,7 @@ var
   WinFspCheckbox: TNewCheckBox;
   DownloadPage: TDownloadWizardPage;
   NeedWinFspInstall: Boolean;
+  WinFspReason: String;
 
 function IsWinFspInstalled(): Boolean;
 var
@@ -121,6 +128,19 @@ begin
     Result := True;
 end;
 
+function IsWinFspOutdated(): Boolean;
+var
+  Dir: String;
+  Installed, Required: Int64;
+begin
+  if not RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\WinFsp', 'InstallDir', Dir) then
+    Dir := ExpandConstant('{commonpf32}\WinFsp');
+  Result :=
+    GetPackedVersion(AddBackslash(Dir) + 'bin\winfsp-x64.dll', Installed) and
+    StrToVersion('{#WinFspVersion}', Required) and
+    (ComparePackedVersion(Installed, Required) < 0);
+end;
+
 function OnDownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   if Progress = ProgressMax then
@@ -132,7 +152,11 @@ procedure InitializeWizard();
 var
   InfoLabel: TNewStaticText;
 begin
-  NeedWinFspInstall := not IsWinFspInstalled();
+  if not IsWinFspInstalled() then
+    WinFspReason := CustomMessage('WinFspInfoLine1')
+  else if IsWinFspOutdated() then
+    WinFspReason := CustomMessage('WinFspOutdated');
+  NeedWinFspInstall := WinFspReason <> '';
   DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), SetupMessage(msgPreparingDesc), @OnDownloadProgress);
 
   if NeedWinFspInstall then
@@ -150,7 +174,7 @@ begin
     InfoLabel.Height := ScaleY(60);
     InfoLabel.WordWrap := True;
     InfoLabel.Caption :=
-      CustomMessage('WinFspInfoLine1') + #13#10 +
+      WinFspReason + #13#10 +
       CustomMessage('WinFspInfoLine2');
 
     WinFspCheckbox := TNewCheckBox.Create(WinFspPage);
@@ -163,6 +187,18 @@ begin
   end;
 end;
 
+// Pembaruan otomatis berjalan dengan /SILENT: halaman WinFsp tidak tampil, tetapi
+// NextButtonClick tetap dipanggil. Tanpa pertanyaan ini UAC muncul tanpa penjelasan.
+function WantsWinFsp(): Boolean;
+begin
+  if WizardSilent then
+    Result := SuppressibleMsgBox(
+      WinFspReason + #13#10#13#10 + CustomMessage('WinFspInfoLine2') + #13#10#13#10 +
+      CustomMessage('WinFspAsk'), mbConfirmation, MB_YESNO, IDNO) = IDYES
+  else
+    Result := WinFspCheckbox.Checked;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   MsiPath: String;
@@ -172,10 +208,10 @@ begin
   Result := True;
   if NeedWinFspInstall and (WinFspPage <> nil) and (CurPageID = WinFspPage.ID) then
   begin
-    if WinFspCheckbox.Checked then
+    if WantsWinFsp() then
     begin
       DownloadPage.Clear;
-      DownloadPage.Add('{#WinFspMsiUrl}', 'winfsp-setup.msi', '');
+      DownloadPage.Add('{#WinFspMsiUrl}', 'winfsp-setup.msi', '{#WinFspMsiSha256}');
       DownloadPage.Show;
       try
         try
