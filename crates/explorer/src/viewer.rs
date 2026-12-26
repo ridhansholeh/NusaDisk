@@ -25,7 +25,8 @@ use gpui_kit::{
 };
 use image::metadata::Orientation;
 use image::{
-    DynamicImage, Frame, ImageBuffer, ImageDecoder as _, ImageReader, Rgba, RgbaImage, imageops,
+    DynamicImage, Frame, ImageBuffer, ImageDecoder as _, ImageReader, Limits, Rgba, RgbaImage,
+    imageops,
 };
 use nusadisk_core::db::NodeRecord;
 use zeroize::Zeroizing;
@@ -118,6 +119,9 @@ fn decode_image(bytes: &[u8]) -> Result<Picture, String> {
     let decode = || {
         let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let mut decoder = reader.into_decoder()?;
+        // `from_decoder` tidak memeriksa batas untuk hasil akhirnya, dan kehabisan
+        // memori mematikan seluruh aplikasi.
+        Limits::default().reserve(decoder.total_bytes())?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let mut image = DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
