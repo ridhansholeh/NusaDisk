@@ -1,9 +1,16 @@
 //! Wrapper keamanan kredensial lokal berbasis **Windows DPAPI**
 //! (`CryptProtectData` / `CryptUnprotectData`), terikat akun pengguna Windows.
+//! Di Linux rahasia dienkripsi dengan kunci acak yang disimpan di Secret Service
+//! (GNOME Keyring, KWallet, KeePassXC).
 //!
 //! Digunakan untuk melindungi sesi MTProto (`grammers-session`) dan bot token
 //! pada tabel `bot_workers`.
 
+#[cfg(any(test, target_os = "linux"))]
+use chacha20poly1305::{
+    Key, XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -18,6 +25,123 @@ pub enum SecurityError {
     InvalidInput(String),
     #[error("DPAPI is only supported on Windows")]
     UnsupportedPlatform,
+    #[error(
+        "no password manager is available; install and unlock GNOME Keyring, KWallet, or KeePassXC"
+    )]
+    SecretStoreUnavailable(String),
+    #[error("the NusaDisk key is no longer in the password manager")]
+    SecretKeyMissing,
+    #[error("the saved secret does not match the key in the password manager")]
+    SecretUnreadable,
+}
+
+impl SecurityError {
+    /// Rahasia yang tersimpan tidak akan pernah bisa dibuka lagi.
+    pub fn needs_new_login(&self) -> bool {
+        matches!(self, Self::SecretKeyMissing | Self::SecretUnreadable)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+const SEAL_NONCE_LEN: usize = 24;
+
+/// Hasilnya `nonce || ciphertext`; `aad` mengikat rahasia ke kegunaannya.
+#[cfg(any(test, target_os = "linux"))]
+fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; SEAL_NONCE_LEN];
+    rand::fill(&mut nonce);
+    let ciphertext = XChaCha20Poly1305::new(&Key::from(*key))
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .expect("secret fits in one message");
+    [&nonce[..], &ciphertext].concat()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn open(key: &[u8; 32], sealed: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecurityError> {
+    let (nonce, msg) = sealed
+        .split_first_chunk::<SEAL_NONCE_LEN>()
+        .ok_or(SecurityError::SecretUnreadable)?;
+    XChaCha20Poly1305::new(&Key::from(*key))
+        .decrypt(&XNonce::from(*nonce), Payload { msg, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| SecurityError::SecretUnreadable)
+}
+
+/// Tes tidak boleh menyentuh pengelola sandi milik pengguna.
+#[cfg(all(test, target_os = "linux"))]
+fn device_key(_create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityError> {
+    Ok(Zeroizing::new([7; 32]))
+}
+
+/// Kunci perangkat dari Secret Service, diambil sekali per proses. Pemanggil
+/// menunggu selama pengguna membuka pengelola sandinya.
+#[cfg(all(not(test), target_os = "linux"))]
+fn device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityError> {
+    use std::sync::{Mutex, PoisonError};
+
+    static KEY: Mutex<Option<Zeroizing<[u8; 32]>>> = Mutex::new(None);
+
+    let mut cached = KEY.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(key) = cached.as_ref() {
+        return Ok(key.clone());
+    }
+    // Thread sendiri: pemanggil biasanya sudah berada di dalam runtime Tokio.
+    let key = std::thread::spawn(move || async_io::block_on(fetch_device_key(create)))
+        .join()
+        .unwrap_or_else(|_| {
+            Err(SecurityError::SecretStoreUnavailable(
+                "worker panicked".into(),
+            ))
+        })
+        .inspect_err(|err| tracing::warn!(?err, "device key is not available"))?;
+    Ok(cached.insert(key).clone())
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+async fn fetch_device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityError> {
+    let unavailable = |err: oo7::Error| SecurityError::SecretStoreUnavailable(err.to_string());
+    let attributes = [("application", "nusadisk"), ("purpose", "device-key")];
+
+    let keyring = oo7::Keyring::host().await.map_err(unavailable)?;
+    keyring.unlock().await.map_err(unavailable)?;
+    if keyring.is_locked().await.map_err(unavailable)? {
+        return Err(SecurityError::SecretStoreUnavailable(
+            "keyring is locked".into(),
+        ));
+    }
+    for item in keyring
+        .search_items(&attributes)
+        .await
+        .map_err(unavailable)?
+    {
+        let secret = item.secret().await.map_err(unavailable)?;
+        if let Ok(key) = <[u8; 32]>::try_from(secret.as_bytes()) {
+            return Ok(Zeroizing::new(key));
+        }
+    }
+    if !create {
+        return Err(SecurityError::SecretKeyMissing);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand::fill(&mut key[..]);
+    keyring
+        .create_item("NusaDisk", &attributes, &key[..], true)
+        .await
+        .map_err(unavailable)?;
+    Ok(key)
+}
+
+/// Memastikan rahasia bisa disimpan sebelum pengguna mulai login.
+pub fn ensure_secret_store() -> Result<(), SecurityError> {
+    #[cfg(target_os = "linux")]
+    device_key(true)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -158,13 +282,18 @@ mod platform {
     }
 }
 
-/// Mengenkripsi `plaintext` menggunakan Windows DPAPI akun pengguna saat ini.
+/// Mengenkripsi `plaintext` untuk akun pengguna saat ini.
 pub fn protect_secret(plaintext: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, SecurityError> {
     #[cfg(windows)]
     {
         platform::protect_secret(plaintext, entropy)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let key = device_key(true)?;
+        Ok(seal(&key, plaintext, entropy.unwrap_or_default()))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (plaintext, entropy);
         Err(SecurityError::UnsupportedPlatform)
@@ -180,13 +309,18 @@ pub fn unprotect_secret(
     {
         platform::unprotect_secret(ciphertext, entropy)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let key = device_key(false)?;
+        open(&key, ciphertext, entropy.unwrap_or_default())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (ciphertext, entropy);
         Err(SecurityError::UnsupportedPlatform)
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "tests/security.rs"]
 mod tests;
