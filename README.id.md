@@ -41,7 +41,7 @@ NusaDisk adalah aplikasi desktop native dan open source untuk Windows dan Linux 
 
 ## Instalasi Windows
 
-Unduh rilis terbaru dari halaman [Releases](https://github.com/ridhansholeh/NusaDisk/releases/latest) (`<versi>` adalah nomor rilis, misalnya `v0.1.1`):
+Unduh rilis terbaru dari halaman [Releases](https://github.com/ridhansholeh/NusaDisk/releases/latest) (`<versi>` adalah nomor rilis, misalnya `v0.2.0`):
 
 ### Opsi 1 — Installer (Direkomendasikan)
 1. Unduh `NusaDisk-<versi>-windows-x64-setup.exe`.
@@ -56,7 +56,7 @@ Unduh rilis terbaru dari halaman [Releases](https://github.com/ridhansholeh/Nusa
 
 ## Instalasi Linux
 
-Versi Linux dibagikan sebagai satu AppImage, mulai rilis setelah `v0.1.1`.
+Versi Linux dibagikan sebagai satu AppImage, mulai `v0.2.0`.
 
 1. Unduh `NusaDisk-<versi>-linux-x64.AppImage` ke folder milik Anda, misalnya `~/Applications`.
 2. Beri izin jalan, lalu jalankan:
