@@ -12,28 +12,24 @@ on:
         default: "0.1.0"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  LIBCLANG_PATH: C:\Program Files\LLVM\bin
-  WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
-  FFMPEG_LGPL_FALLBACK_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip
 
 jobs:
-  release-windows:
-    name: Build, Bundle FFmpeg LGPL & Publish Release
-    runs-on: windows-latest
+  version:
+    name: Resolve Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Exclude Cargo and workspace from Windows Defender
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", $env:RUNNER_TEMP -ErrorAction SilentlyContinue
 
       - name: Resolve release version
         id: ver
@@ -66,6 +62,24 @@ jobs:
           "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building NusaDisk v$version (Cargo.toml: $cargoVersion, prerelease: $isPrerelease)"
+
+  build-windows:
+    name: Build Windows Packages
+    needs: version
+    runs-on: windows-latest
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
+      FFMPEG_LGPL_FALLBACK_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Exclude Cargo and workspace from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", $env:RUNNER_TEMP -ErrorAction SilentlyContinue
 
       - name: Install WinFsp driver and SDK
         shell: pwsh
@@ -149,7 +163,7 @@ jobs:
       - name: Create Portable ZIP
         shell: pwsh
         run: |
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = "${{ needs.version.outputs.version }}"
           $zipOut = "dist\NusaDisk-v$ver-windows-x64-portable.zip"
           if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
           Compress-Archive -Path "dist\staging\*" -DestinationPath $zipOut -CompressionLevel Optimal
@@ -169,19 +183,102 @@ jobs:
           } else {
             $isccPath = $iscc.Source
           }
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = "${{ needs.version.outputs.version }}"
           & $isccPath "/DAppVersion=$ver" "/DSourceDir=..\dist\staging" "/DOutputDir=..\dist" "installer\nusadisk.iss"
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup (ISCC) gagal dengan exit code $LASTEXITCODE."
           }
 
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux AppImage
+    needs: version
+    # Sengaja yang tertua, supaya AppImage jalan di distro dengan glibc 2.35 ke atas.
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ clang pkg-config \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libasound2-dev file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        env:
+          NUSADISK_UPDATE_PUBKEY: ${{ vars.NUSADISK_UPDATE_PUBKEY }}
+        run: cargo build --release -p nusadisk
+
+      - name: Download LGPL ffmpeg
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          asset=$(gh release view latest --repo BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' |
+            grep -E '^ffmpeg-n([0-9]+\.[0-9]+)-latest-linux64-lgpl-\1\.tar\.xz$' | sort -V | tail -n 1 || true)
+          asset=${asset:-ffmpeg-master-latest-linux64-lgpl.tar.xz}
+          echo "Downloading FFmpeg LGPL: $asset"
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$asset" |
+            tar -xJ -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
+
+      - name: Build AppImage
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          bash scripts/build-appimage.sh "$VERSION" target/release/nusadisk \
+            "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" "$RUNNER_TEMP/ffmpeg/LICENSE.txt" dist
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-linux
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  publish:
+    name: Sign & Publish Release
+    needs: [version, build-windows, build-linux]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = "${{ needs.version.outputs.version }}"
           $files = @(
             "NusaDisk-v$ver-windows-x64-setup.exe",
-            "NusaDisk-v$ver-windows-x64-portable.zip"
+            "NusaDisk-v$ver-windows-x64-portable.zip",
+            "NusaDisk-v$ver-linux-x64.AppImage"
           )
           $lines = foreach ($name in $files) {
             $full = Join-Path "dist" $name
@@ -268,7 +365,7 @@ jobs:
       - name: Extract release notes from CHANGELOG.md
         shell: pwsh
         run: |
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = "${{ needs.version.outputs.version }}"
           $escapedVer = [regex]::Escape($ver)
           $changelog = Get-Content "CHANGELOG.md" -Raw
           $pattern = "(?ms)^## \[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
@@ -276,7 +373,7 @@ jobs:
             $sectionBody = $Matches[1].Trim()
           } else {
             Write-Warning "Bagian [$ver] tidak ditemukan di CHANGELOG.md; memakai catatan ringkas."
-            $sectionBody = "Rilis NusaDisk v$ver untuk Windows (64-bit)."
+            $sectionBody = "Rilis NusaDisk v$ver untuk Windows (64-bit) dan Linux (x86_64)."
           }
 
           $footer = @'
@@ -286,6 +383,7 @@ jobs:
           ### Paket Unduhan & Verifikasi
           - `NusaDisk-v__VER__-windows-x64-setup.exe` — Installer Windows per-user (Inno Setup, bilingual ID/EN) + deteksi opsional driver WinFsp.
           - `NusaDisk-v__VER__-windows-x64-portable.zip` — Versi portabel tanpa instalasi (cukup ekstrak & jalankan `nusadisk.exe`).
+          - `NusaDisk-v__VER__-linux-x64.AppImage` — Linux x86_64 dalam satu file (glibc 2.35 ke atas); beri izin jalan dengan `chmod +x`.
           - `SHA256SUMS.txt` & `SHA256SUMS.txt.minisig` — Checksum SHA-256 dan tanda tangan Minisign (Ed25519) untuk verifikasi integritas.
 
           Untuk memverifikasi tanda tangan dengan Minisign:
@@ -302,10 +400,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: nusadisk-windows-release
+          name: nusadisk-release
           path: |
             dist/*.exe
             dist/*.zip
+            dist/*.AppImage
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.minisig
             dist/RELEASE_NOTES.md
@@ -315,13 +414,14 @@ jobs:
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: NusaDisk ${{ steps.ver.outputs.tag }}
-          prerelease: ${{ steps.ver.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: NusaDisk ${{ needs.version.outputs.tag }}
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
-            dist/NusaDisk-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe
-            dist/NusaDisk-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/NusaDisk-v${{ needs.version.outputs.version }}-windows-x64-setup.exe
+            dist/NusaDisk-v${{ needs.version.outputs.version }}-windows-x64-portable.zip
+            dist/NusaDisk-v${{ needs.version.outputs.version }}-linux-x64.AppImage
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.minisig
