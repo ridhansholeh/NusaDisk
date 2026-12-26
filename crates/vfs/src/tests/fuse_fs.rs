@@ -646,7 +646,7 @@ fn mounted_drive_follows_linux_rules() {
     // File uji yang kosong dan file sementara tidak memenuhi Sampah.
     fs::write(at("4913"), b"").unwrap();
     fs::remove_file(at("4913")).unwrap();
-    assert!(rig.trash().is_empty());
+    wait_until("file uji dibuang", || rig.trash().is_empty());
     let temp = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -753,6 +753,49 @@ fn unmounting_keeps_open_files() {
     assert!(fs::read(&path).unwrap() == expected);
     assert_eq!(rig.trash(), [version("lama.bin", 8)]);
     host.unmount();
+    rig.finish();
+}
+
+#[test]
+#[ignore = "butuh /dev/fuse: cargo test -p nusadisk-vfs -- --ignored"]
+fn files_closed_during_unmount_are_kept() {
+    let (rig, telegram) = Rig::unlocked("tutup");
+    let host = rig.mount(false, u64::MAX);
+    let at = |name: &str| rig.root.join(name);
+    for name in ["lama.txt", "tertimpa.txt"] {
+        fs::write(at(name), b"isi lama").unwrap();
+    }
+    rig.settle(&telegram);
+
+    // `fsync` tetap menyimpan sisa tulisan setelah waktunya diatur aplikasi.
+    let mut synced = File::create(at("tersimpan.txt")).unwrap();
+    synced.write_all(b"tersimpan").unwrap();
+    synced.set_modified(UNIX_EPOCH).unwrap();
+    synced.sync_all().unwrap();
+    assert!(rig.engine.read_handle().staging().used_bytes() > 0);
+
+    let mut edited = OpenOptions::new().write(true).open(at("lama.txt")).unwrap();
+    edited.write_all(b"ISI").unwrap();
+    let mut copies = [at("tertimpa.txt"), at("baru.txt")].map(|path| File::create(path).unwrap());
+    copies[0].write_all(b"separuh").unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            for copy in &mut copies {
+                assert!(copy.write_all(b"ditolak").is_err());
+            }
+            drop((edited, copies));
+        });
+        host.unmount();
+    });
+
+    let host = rig.mount(false, u64::MAX);
+    assert_eq!(fs::read(at("lama.txt")).unwrap(), b"ISI lama");
+    assert_eq!(fs::read(at("tersimpan.txt")).unwrap(), b"tersimpan");
+    assert_eq!(fs::read(at("tertimpa.txt")).unwrap(), b"isi lama");
+    assert!(!at("baru.txt").exists());
+    host.unmount();
+    drop(synced);
     rig.finish();
 }
 

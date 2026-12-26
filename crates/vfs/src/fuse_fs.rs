@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,9 +63,18 @@ struct OpenFile {
     handle: Handle,
     /// Waktu tulisan terakhir yang belum dicatat di vault; `0` bila tidak ada.
     written_at: AtomicI64,
+    /// Ada tulisan yang belum disimpan lewat `flush` (dikirim setiap `close`) atau
+    /// `fsync`.
+    dirty: AtomicBool,
 }
 
 impl OpenFile {
+    /// Salinan yang terputus karena drive dilepas. Dibatalkan, bukan disimpan
+    /// separuh; suntingan pada file lama selalu disimpan.
+    fn is_interrupted_copy(&self, drive: &Drive) -> bool {
+        self.dirty.load(Ordering::Acquire) && drive.is_copy(&self.handle)
+    }
+
     fn node_id(&self) -> &str {
         self.handle.node_id.as_deref().unwrap_or_default()
     }
@@ -200,6 +209,7 @@ impl FuseFs {
     fn add_file(&self, handle: Handle) -> FileHandle {
         let fh = self.next_handle();
         let file = OpenFile {
+            dirty: AtomicBool::new(self.drive.is_copy(&handle)),
             handle,
             written_at: AtomicI64::new(0),
         };
@@ -387,28 +397,41 @@ impl FuseFs {
     fn write_file(&self, fh: FileHandle, offset: u64, data: &[u8]) -> DriveResult<()> {
         let _guard = self.change()?;
         let file = self.file(fh)?;
-        self.drive.write(&file.handle, data, offset)?;
+        let written = self.drive.write(&file.handle, data, offset);
+        file.dirty.store(true, Ordering::Release);
+        written?;
         file.written_at.store(unix_now(), Ordering::Release);
         Ok(())
     }
 
     fn flush_file(&self, fh: FileHandle) -> DriveResult<()> {
         let file = self.file(fh)?;
-        if file.written_at.load(Ordering::Acquire) == 0 {
+        if !file.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
         let _guard = self.change()?;
-        self.drive.flush(&file.handle)?;
+        // Dihapus lebih dulu, supaya tulisan yang datang selagi menyimpan tetap
+        // tercatat.
+        file.dirty.store(false, Ordering::Release);
+        if let Err(err) = self.drive.flush(&file.handle) {
+            file.dirty.store(true, Ordering::Release);
+            return Err(err);
+        }
         file.save_written_at(&self.drive)
     }
 
     fn close_file(&self, fh: FileHandle) -> DriveResult<()> {
         let file = self.file(fh)?;
-        let Ok(_guard) = self.hold() else {
-            // Drive sudah dilepas, dan `Drive::finish` membereskan isinya.
+        // Tetap disimpan selagi drive dilepas: aplikasi sering baru menutup file
+        // setelah tulisannya ditolak.
+        let _guard = self.gate.read().map_err(io_error)?;
+        if self.drive.is_finished()
+            || (self.drive.is_stopping() && file.is_interrupted_copy(&self.drive))
+        {
+            // Isinya sudah atau akan dibereskan `Drive::finish`.
             lock(&self.files).remove(&fh.0);
             return Ok(());
-        };
+        }
         let saved = file.save_written_at(&self.drive);
         self.drive.close(&file.handle);
         // Selagi `db` dipegang, supaya penghapusan tidak salah mengira file ini
@@ -465,7 +488,9 @@ impl FuseFs {
     fn resize(&self, ino: INodeNo, fh: Option<FileHandle>, size: u64) -> DriveResult<()> {
         if let Some(fh) = fh {
             let file = self.file(fh)?;
-            self.drive.resize(&file.handle, size)?;
+            let resized = self.drive.resize(&file.handle, size);
+            file.dirty.store(true, Ordering::Release);
+            resized?;
             file.written_at.store(unix_now(), Ordering::Release);
             return Ok(());
         }
@@ -904,7 +929,7 @@ impl MountedHost {
         let _idle = self.gate.write();
         // Suntingan pada file lama disimpan, seolah-olah aplikasinya sudah menutup.
         for file in lock(&self.files).values() {
-            if self.drive.is_partial_copy(&file.handle) {
+            if file.is_interrupted_copy(&self.drive) {
                 continue;
             }
             if let Err(err) = file.save_written_at(&self.drive) {

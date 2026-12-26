@@ -550,10 +550,15 @@ impl Drive {
         self.stopping.load(Ordering::Acquire)
     }
 
-    /// Apakah `handle` sedang mengisi salinan yang belum utuh. Saat drive dilepas,
-    /// salinan itu dibatalkan; suntingan pada file lama disimpan.
     #[cfg(target_os = "linux")]
-    pub(crate) fn is_partial_copy(&self, handle: &Handle) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Apakah isi file seluruhnya berasal dari `handle`: file baru, atau file lama
+    /// yang dikosongkan dulu.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_copy(&self, handle: &Handle) -> bool {
         handle.created || handle.overwritten.load(Ordering::Acquire)
     }
 
