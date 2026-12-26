@@ -941,3 +941,19 @@ fn index_backups_leave_out_files_that_are_only_on_this_computer() {
     assert_eq!(ids, [folder.id]);
     assert_eq!(vault.db.list_children(None).unwrap().len(), 2);
 }
+
+#[test]
+fn editors_have_their_own_temp_names_on_linux() {
+    let linux = cfg!(target_os = "linux");
+    for name in [
+        ".goutputstream-A1B2C3",
+        ".~lock.surat.odt#",
+        ".catatan.txt.swp",
+    ] {
+        assert_eq!(is_temp_name(name), linux, "{name}");
+    }
+    for name in ["4913", "catatan.swp", ".swp", ".goutputstream", "~lock.a#"] {
+        assert!(!is_temp_name(name), "{name}");
+    }
+    assert!(is_temp_name("~$laporan.docx") && is_temp_name("a.TMP"));
+}

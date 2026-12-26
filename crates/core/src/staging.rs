@@ -63,6 +63,18 @@ pub fn is_temp_name(name: &str) -> bool {
         || [".tmp", ".part", ".crdownload"]
             .iter()
             .any(|ext| name.ends_with(ext))
+        || (cfg!(target_os = "linux") && is_linux_temp_name(&name))
+}
+
+/// Penyimpanan GNOME, kunci LibreOffice, dan swap vim. Berkas uji vim (`4913`)
+/// sengaja tidak termasuk: file pengguna bernama itu tidak akan pernah terunggah.
+fn is_linux_temp_name(name: &str) -> bool {
+    name.starts_with(".goutputstream-")
+        || (name.starts_with(".~lock.") && name.ends_with('#'))
+        || name
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_suffix(".swp"))
+            .is_some_and(|stem| !stem.is_empty())
 }
 
 /// Hasil membaca penampungan.
