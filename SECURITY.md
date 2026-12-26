@@ -4,7 +4,8 @@
 
 | Versi | Didukung |
 | :--- | :--- |
-| `0.1.x` | Ya |
+| `0.2.x` | Ya |
+| `0.1.x` | Tidak, perbarui ke `0.2.x` |
 
 ## Melaporkan Kerentanan
 

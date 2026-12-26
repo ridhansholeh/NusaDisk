@@ -41,7 +41,7 @@ NusaDisk is a native, open-source desktop app for Windows and Linux that turns *
 
 ## Windows Installation
 
-Download the latest release from the [Releases](https://github.com/ridhansholeh/NusaDisk/releases/latest) page (`<version>` is the release number, such as `v0.1.1`):
+Download the latest release from the [Releases](https://github.com/ridhansholeh/NusaDisk/releases/latest) page (`<version>` is the release number, such as `v0.2.0`):
 
 ### Option 1 — Installer (Recommended)
 1. Download `NusaDisk-<version>-windows-x64-setup.exe`.
@@ -56,7 +56,7 @@ Download the latest release from the [Releases](https://github.com/ridhansholeh/
 
 ## Linux Installation
 
-The Linux build ships as one AppImage, starting with the release after `v0.1.1`.
+The Linux build ships as one AppImage, starting with `v0.2.0`.
 
 1. Download `NusaDisk-<version>-linux-x64.AppImage` to a folder you own, such as `~/Applications`.
 2. Make it executable and run it:
