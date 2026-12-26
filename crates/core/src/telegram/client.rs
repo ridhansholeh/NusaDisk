@@ -19,6 +19,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
+use crate::security::ensure_secret_store;
 use crate::vault::DEFAULT_UPLOAD_CONNECTIONS;
 
 use super::*;
@@ -67,8 +68,10 @@ impl GrammersTransport {
     }
 
     /// Menghubungkan client MTProto dengan sesi kosong baru (tanpa memakai ulang
-    /// auth key lama) untuk alur login QR / Nomor HP baru.
+    /// auth key lama) untuk alur login QR / Nomor HP baru. Ditolak lebih dulu bila
+    /// sesinya nanti tidak bisa disimpan.
     pub fn connect_fresh(api_id: i32, session_path: PathBuf) -> Result<Self, TelegramError> {
+        ensure_secret_store()?;
         Self::connect_with_session(api_id, session_path, DpapiSession::new_empty())
     }
 

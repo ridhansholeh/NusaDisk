@@ -19,6 +19,17 @@ use crate::workers::BotWorkerView;
 
 use super::*;
 
+/// Kunci yang hilang tidak akan kembali, jadi hanya login ulang yang menolong. File
+/// sesi dibiarkan: gangguan lain bisa pulih sendiri.
+pub(super) fn state_after_connect_error(err: &TelegramError) -> TelegramSessionState {
+    match err {
+        TelegramError::Security(err) if err.needs_new_login() => {
+            TelegramSessionState::SessionRevoked
+        }
+        _ => TelegramSessionState::Disconnected,
+    }
+}
+
 impl EngineContext {
     pub(super) fn sync_read_handle(&self) {
         if let Some(rk) = self.root_key.as_ref() {
@@ -822,7 +833,7 @@ impl EngineContext {
                         .send(InternalEvent::ReconnectFinished {
                             generation,
                             transport: None,
-                            state: TelegramSessionState::Disconnected,
+                            state: state_after_connect_error(&err),
                         })
                         .await;
                     return;

@@ -1,5 +1,6 @@
 use super::drop_zone::filter_dropped_paths;
 use super::*;
+#[cfg(windows)]
 use std::path::PathBuf;
 
 #[test]

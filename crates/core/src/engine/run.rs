@@ -8,6 +8,7 @@ use crate::db::{self, TransferDirection, TransferStatus};
 use crate::recovery::{
     INDEX_SNAPSHOT_CAPTION_PREFIX, load_last_snapshot_meta, restore_index_snapshot_to_path,
 };
+use crate::security::SecurityError;
 use crate::storage::{DEFAULT_MAX_BLOB_PLAIN_SIZE, download_file_decrypted, upload_file_encrypted};
 use crate::telegram::{
     AuthChallenge, BlobTransport, QrPollOutcome, TelegramError, clear_session_file,
@@ -1634,8 +1635,11 @@ pub(super) async fn run_engine_loop(
                         .await;
                         continue;
                     }
-                    if decrypt_bot_token(&rec.token_dpapi).is_err() {
-                        let msg = "DPAPI token unreadable".to_owned();
+                    if let Err(err) = decrypt_bot_token(&rec.token_dpapi) {
+                        let msg = match err {
+                            SecurityError::SecretStoreUnavailable(_) => err.to_string(),
+                            _ => "Bot token unreadable; remove and re-add the bot".to_owned(),
+                        };
                         if let Some(db) = ctx.db.as_ref() {
                             let _ = db.update_bot_worker_status(&worker_id, None, Some(&msg));
                         }

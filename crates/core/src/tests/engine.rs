@@ -383,3 +383,30 @@ fn data_folder_is_private_on_linux() {
     }
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn only_a_lost_device_key_ends_the_telegram_session() {
+    use super::context::state_after_connect_error;
+    use crate::security::SecurityError;
+    use crate::telegram::TelegramError;
+
+    for err in [
+        SecurityError::SecretKeyMissing,
+        SecurityError::SecretUnreadable,
+    ] {
+        assert_eq!(
+            state_after_connect_error(&TelegramError::Security(err)),
+            TelegramSessionState::SessionRevoked
+        );
+    }
+    for err in [
+        TelegramError::Security(SecurityError::SecretStoreUnavailable("x".into())),
+        TelegramError::Security(SecurityError::DpapiUnprotectFailed(5)),
+        TelegramError::Transport("x".into()),
+    ] {
+        assert_eq!(
+            state_after_connect_error(&err),
+            TelegramSessionState::Disconnected
+        );
+    }
+}
