@@ -128,6 +128,7 @@ impl NusaDiskShell {
         match &self.update_state {
             UpdateState::Available(release) => {
                 let rel_dl = release.clone();
+                let link_only = release.install_mode == InstallMode::LinkOnly;
                 let title = format!(
                     "{}: {}",
                     tr(cx, TextKey::UpdateAvailableTitle),
@@ -169,8 +170,19 @@ impl NusaDiskShell {
                                         .xsmall()
                                         .primary()
                                         .cursor_pointer()
-                                        .label(tr(cx, TextKey::UpdateDownloadInstallAction))
+                                        .label(tr(
+                                            cx,
+                                            if link_only {
+                                                TextKey::UpdateOpenReleaseAction
+                                            } else {
+                                                TextKey::UpdateDownloadInstallAction
+                                            },
+                                        ))
                                         .on_click(cx.listener(move |this, _, _, _| {
+                                            if link_only {
+                                                open_https_url_in_browser(&rel_dl.html_url);
+                                                return;
+                                            }
                                             let _ = this.engine.send(
                                                 EngineCommand::DownloadAndVerifyUpdate {
                                                     release: rel_dl.clone(),

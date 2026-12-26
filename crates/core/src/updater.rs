@@ -70,6 +70,10 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum InstallMode {
     Installer,
     Portable,
+    /// Berkas AppImage yang bisa diganti di tempatnya.
+    AppImage,
+    /// Tidak bisa memasang sendiri; hanya menampilkan tautan rilis.
+    LinkOnly,
 }
 
 impl InstallMode {
@@ -77,6 +81,8 @@ impl InstallMode {
         match self {
             Self::Installer => "Installer",
             Self::Portable => "Portable",
+            Self::AppImage => "AppImage",
+            Self::LinkOnly => "Manual",
         }
     }
 }
@@ -153,7 +159,7 @@ pub enum UpdaterError {
     ChecksumNotFound(String),
     #[error("SHA-256 verification failed: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
-    #[error("auto-update installation is only supported on Windows")]
+    #[error("this copy of NusaDisk cannot install updates by itself")]
     UnsupportedPlatform,
 }
 
@@ -173,7 +179,8 @@ pub fn effective_signing_pubkey() -> Option<&'static str> {
     }
 }
 
-/// Mendeteksi apakah NusaDisk berjalan dari instalasi Inno Setup atau arsip Portable.
+/// Mendeteksi cara NusaDisk dipasang: Inno Setup atau arsip Portable di Windows,
+/// AppImage atau lainnya di Linux.
 pub fn detect_install_mode() -> InstallMode {
     #[cfg(target_os = "windows")]
     {
@@ -188,9 +195,46 @@ pub fn detect_install_mode() -> InstallMode {
         }
         InstallMode::Portable
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
-        InstallMode::Portable
+        appimage_install_mode(appimage_path().as_deref())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        InstallMode::LinkOnly
+    }
+}
+
+/// Berkas AppImage yang sedang berjalan, bila ada.
+#[cfg(target_os = "linux")]
+pub fn appimage_path() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    own_appimage(
+        var("APPIMAGE").as_deref(),
+        var("APPDIR").as_deref(),
+        &std::env::current_exe().ok()?,
+    )
+}
+
+/// `APPIMAGE` juga diwariskan oleh AppImage lain yang membuka NusaDisk, misalnya
+/// terminal; karena itu programnya harus benar-benar berada di dalam `APPDIR`.
+#[cfg(target_os = "linux")]
+fn own_appimage(file: Option<&Path>, mount: Option<&Path>, exe: &Path) -> Option<PathBuf> {
+    let mount = mount?.canonicalize().ok()?;
+    if !exe.starts_with(mount) {
+        return None;
+    }
+    file?.canonicalize().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn appimage_install_mode(appimage: Option<&Path>) -> InstallMode {
+    use rustix::fs::{Access, access};
+    match appimage.and_then(Path::parent) {
+        Some(dir) if access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok() => {
+            InstallMode::AppImage
+        }
+        _ => InstallMode::LinkOnly,
     }
 }
 
@@ -265,6 +309,9 @@ fn expected_asset_name(version: &str, mode: InstallMode) -> String {
     match mode {
         InstallMode::Installer => format!("NusaDisk-v{version}-windows-x64-setup.exe"),
         InstallMode::Portable => format!("NusaDisk-v{version}-windows-x64-portable.zip"),
+        InstallMode::AppImage | InstallMode::LinkOnly => {
+            format!("NusaDisk-v{version}-linux-x64.AppImage")
+        }
     }
 }
 
@@ -522,6 +569,27 @@ pub async fn check_latest_release(
     parse_github_release_json(&json, APP_VERSION, mode)
 }
 
+/// Tempat paket diunduh. AppImage diunduh ke foldernya sendiri: bisa diganti secara
+/// atomik, dan pengguna lain tidak bisa menukar isinya setelah diverifikasi seperti di
+/// `/tmp`.
+fn download_path(
+    mode: InstallMode,
+    version: &str,
+    asset_name: &str,
+    appimage: Option<&Path>,
+) -> Result<PathBuf, UpdaterError> {
+    match mode {
+        InstallMode::Installer | InstallMode::Portable => Ok(std::env::temp_dir()
+            .join("NusaDisk-update")
+            .join(version)
+            .join(asset_name)),
+        InstallMode::AppImage => appimage
+            .map(|file| file.with_file_name(".NusaDisk-update.part"))
+            .ok_or(UpdaterError::UnsupportedPlatform),
+        InstallMode::LinkOnly => Err(UpdaterError::UnsupportedPlatform),
+    }
+}
+
 /// Mengunduh `SHA256SUMS.txt`, `SHA256SUMS.txt.minisig`, dan paket pembaruan,
 /// lalu memverifikasi tanda tangan Minisign **sebelum** mempercayai checksum SHA-256.
 pub async fn download_and_verify_update(
@@ -558,11 +626,23 @@ pub async fn download_and_verify_update(
     let checksums_text = String::from_utf8_lossy(&checksums_bytes);
     let expected_sha256 = parse_sha256sums(&checksums_text, &release.asset_name)?;
 
-    let dest_dir = std::env::temp_dir()
-        .join("NusaDisk-update")
-        .join(&release.version);
-    fs::create_dir_all(&dest_dir)?;
-    let dest_path = dest_dir.join(&release.asset_name);
+    #[cfg(target_os = "linux")]
+    let appimage = appimage_path();
+    #[cfg(not(target_os = "linux"))]
+    let appimage: Option<PathBuf> = None;
+    let dest_path = download_path(
+        release.install_mode,
+        &release.version,
+        &release.asset_name,
+        appimage.as_deref(),
+    )?;
+    if let Some(dir) = dest_path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::remove_file(&dest_path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
 
     let result: Result<(), UpdaterError> = async {
         let resp = client
@@ -572,7 +652,8 @@ pub async fn download_and_verify_update(
             .error_for_status()?;
         let total = resp.content_length().unwrap_or(release.asset_size);
         let mut done = 0u64;
-        let mut file = tokio::fs::File::create(&dest_path).await?;
+        // `create_new`: tidak pernah menulis ke berkas yang disiapkan pihak lain.
+        let mut file = tokio::fs::File::create_new(&dest_path).await?;
         let mut stream = resp.bytes_stream();
         let mut last_reported = 0u64;
         while let Some(chunk) = stream.next().await {
@@ -605,9 +686,10 @@ pub async fn download_and_verify_update(
     Ok(dest_path)
 }
 
-/// Meluncurkan pemasang pembaruan yang sudah terverifikasi (Installer atau helper Portable).
+/// Meluncurkan pemasang pembaruan yang sudah terverifikasi (Installer atau helper
+/// Portable), atau mengganti AppImage lalu membukanya lagi setelah proses ini selesai.
 ///
-/// Pemanggil wajib melakukan pause transfer aktif & unmount drive WinFsp terlebih
+/// Pemanggil wajib melakukan pause transfer aktif & unmount drive virtual terlebih
 /// dahulu, lalu segera menutup proses NusaDisk setelah fungsi ini berhasil.
 pub fn launch_verified_update(verified_path: &Path, mode: InstallMode) -> Result<(), UpdaterError> {
     #[cfg(target_os = "windows")]
@@ -657,13 +739,47 @@ pub fn launch_verified_update(verified_path: &Path, mode: InstallMode) -> Result
                     .spawn()?;
                 Ok(())
             }
+            InstallMode::AppImage | InstallMode::LinkOnly => Err(UpdaterError::UnsupportedPlatform),
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let target = appimage_path()
+            .filter(|_| mode == InstallMode::AppImage)
+            .ok_or(UpdaterError::UnsupportedPlatform)?;
+        replace_appimage(verified_path, &target)?;
+        restart_after(std::process::id(), &target)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (verified_path, mode);
         Err(UpdaterError::UnsupportedPlatform)
     }
+}
+
+/// Mengganti `target` dengan `verified` di folder yang sama; namanya dipertahankan.
+#[cfg(target_os = "linux")]
+fn replace_appimage(verified: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = File::open(verified)?;
+    file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    // Isinya harus sampai di disk dulu, supaya listrik padam tidak menyisakan berkas kosong.
+    file.sync_all()?;
+    fs::rename(verified, target)
+}
+
+/// Membuka `program` setelah proses `pid` selesai, paling lama 30 detik.
+#[cfg(target_os = "linux")]
+fn restart_after(pid: u32, program: &Path) -> std::io::Result<std::process::Child> {
+    const SCRIPT: &str = "i=0\n\
+         while [ $i -lt 30 ] && kill -0 \"$2\" 2>/dev/null; do sleep 1; i=$((i + 1)); done\n\
+         exec \"$1\"";
+    std::process::Command::new("sh")
+        .args(["-c", SCRIPT, "sh"])
+        .arg(program)
+        .arg(pid.to_string())
+        .spawn()
 }
 
 #[cfg(target_os = "windows")]
