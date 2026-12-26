@@ -11,9 +11,7 @@ use super::*;
 
 impl NusaDiskShell {
     pub(super) fn is_drive_mounted(&self) -> bool {
-        self.vfs
-            .lock()
-            .is_ok_and(|v| v.mounted_drive_letter().is_some())
+        self.vfs.lock().is_ok_and(|v| v.mounted_root().is_some())
     }
 
     pub(super) fn press_mount_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -135,9 +133,9 @@ impl NusaDiskShell {
             });
         match mount_res {
             Ok(()) => {
-                let letter = cfg.drive_letter();
+                let root = cfg.root().to_owned();
                 self.explorer.update(cx, |panel, cx| {
-                    panel.set_mounted_drive(Some(letter), cx);
+                    panel.set_mounted_drive(Some(root), cx);
                 });
             }
             Err(err) => {

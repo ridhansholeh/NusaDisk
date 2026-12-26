@@ -1,7 +1,6 @@
 use super::drop_zone::filter_dropped_paths;
 use super::*;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::Path;
 
 #[test]
 fn formats_blake3_digest_as_lowercase_64_hex() {
@@ -45,22 +44,34 @@ fn dropped_paths_from_own_drive_or_missing_are_filtered() {
 
     // Campuran file + folder dari drive lain lolos; path yang tidak ada dibuang.
     let missing = dir.join("nusadisk-tidak-ada-sama-sekali");
-    let mixed = filter_dropped_paths(&[file.clone(), dir.clone(), missing], Some('?'));
+    let other_drive = Path::new(if cfg!(windows) { r"?:\" } else { "/tidak-ada" });
+    let mixed = filter_dropped_paths(&[file.clone(), dir.clone(), missing], Some(other_drive));
     assert_eq!(mixed.valid_paths, vec![file.clone(), dir.clone()]);
     assert_eq!(mixed.rejected_self_drive_count, 0);
 
-    // Huruf drive hanya dikenal di Windows.
     #[cfg(windows)]
     {
         let own: Vec<PathBuf> = [r"Z:\a.txt", "z:/a.txt", r"\\?\Z:\a.txt", r"Z:\"]
             .iter()
             .map(PathBuf::from)
             .collect();
-        for drive in ['Z', 'z'] {
-            let filtered = filter_dropped_paths(&own, Some(drive));
+        for root in [r"Z:\", r"z:\"] {
+            let filtered = filter_dropped_paths(&own, Some(Path::new(root)));
             assert_eq!(filtered.valid_paths, Vec::<PathBuf>::new());
             assert_eq!(filtered.rejected_self_drive_count, own.len());
         }
+    }
+    // Folder tetangga dengan awalan nama yang sama bukan bagian dari drive.
+    #[cfg(target_os = "linux")]
+    {
+        let root = Path::new("/home/u/NusaDisk");
+        let own = [
+            "/home/u/NusaDisk",
+            "/home/u/NusaDisk/a",
+            "/home/u/NusaDisk2/a",
+        ];
+        let filtered = filter_dropped_paths(&own.map(PathBuf::from), Some(root));
+        assert_eq!(filtered.rejected_self_drive_count, 2);
     }
 
     assert_eq!(filter_dropped_paths(&[], None).valid_paths.len(), 0);
@@ -874,7 +885,9 @@ fn right_click_menu_acts_on_the_clicked_item(cx: &mut gpui_kit::TestAppContext) 
 
         // "Buka di Drive" hanya ada saat drive terpasang.
         assert!(opened.borrow().is_empty());
-        panel.update(cx, |p, cx| p.set_mounted_drive(Some('Z'), cx));
+        panel.update(cx, |p, cx| {
+            p.set_mounted_drive(Some(PathBuf::from(r"Z:\")), cx)
+        });
         cx.run_until_parked();
         choose_menu(cx, "drag-berkas", 2);
         assert_eq!(
@@ -1068,16 +1081,13 @@ fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::T
     assert!(panel.read_with(cx, |p, _| p.drop_target.is_none()));
 
     // Drive virtual sendiri: ditolak dengan peringatan.
-    #[cfg(windows)]
-    {
-        let own_drive = std::env::temp_dir().to_string_lossy().chars().next();
-        panel.update(cx, |p, cx| p.set_mounted_drive(own_drive, cx));
-        assert_eq!(drop_on(cx, "drop-sub").1, Vec::new());
-        assert!(panel.read_with(cx, |p, _| p.self_drive_warning));
-        panel.update(cx, |p, cx| p.set_mounted_drive(None, cx));
-        assert_eq!(drop_on(cx, "drop-sub").1, vec![id("sub")]);
-        assert!(!panel.read_with(cx, |p, _| p.self_drive_warning));
-    }
+    let own_drive = std::env::temp_dir().ancestors().last().map(PathBuf::from);
+    panel.update(cx, |p, cx| p.set_mounted_drive(own_drive, cx));
+    assert_eq!(drop_on(cx, "drop-sub").1, Vec::new());
+    assert!(panel.read_with(cx, |p, _| p.self_drive_warning));
+    panel.update(cx, |p, cx| p.set_mounted_drive(None, cx));
+    assert_eq!(drop_on(cx, "drop-sub").1, vec![id("sub")]);
+    assert!(!panel.read_with(cx, |p, _| p.self_drive_warning));
 
     // Offline dan Sampah: tidak ada yang diantrekan.
     panel.update(cx, |p, cx| p.set_telegram_connected(false, cx));

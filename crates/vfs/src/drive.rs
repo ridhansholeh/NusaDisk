@@ -13,6 +13,8 @@
 //! [`BotWorkerPool`]: nusadisk_core::workers::BotWorkerPool
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,9 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::VfsError;
 use crate::cache::{CachedBlockReader, SequentialDetector};
-use crate::path::{
-    VirtualEntry, node_index_number, resolve_directory_entries, sanitize_windows_name,
-};
+use crate::path::{VirtualEntry, display_name, node_index_number, resolve_directory_entries};
 
 pub(crate) const PIB: u64 = 1 << 50;
 
@@ -122,6 +122,9 @@ pub(crate) struct Drive {
     replacements: Mutex<Replacements>,
     /// Drive sedang dilepas; penulisan yang ditahan harus segera menyerah.
     stopping: AtomicBool,
+    /// [`Self::finish`] sudah dijalankan. Penampungan bisa sudah dipakai drive yang
+    /// dipasang berikutnya, jadi handle lama tidak boleh menyentuhnya lagi.
+    finished: AtomicBool,
     /// Batas penampungan khusus tes; normalnya hanya dibatasi sisa disk.
     staging_limit: u64,
 }
@@ -201,6 +204,7 @@ impl Drive {
             recently_deleted: Mutex::default(),
             replacements: Mutex::default(),
             stopping: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             staging_limit,
         })
     }
@@ -441,7 +445,8 @@ impl Drive {
         Ok(())
     }
 
-    /// Memindahkan atau mengganti nama item; `replaced` adalah file yang ditimpa.
+    /// Memindahkan atau mengganti nama item; `replaced` adalah file atau folder
+    /// kosong yang ditimpa.
     pub(crate) fn rename(
         &self,
         db: &mut VaultDb,
@@ -450,13 +455,20 @@ impl Drive {
         name: &str,
         replaced: Option<NodeRecord>,
     ) -> DriveResult<()> {
+        let replaced = match replaced {
+            Some(folder) if folder.kind == NodeKind::Folder => {
+                self.trash(db, true, &folder.id)?;
+                None
+            }
+            replaced => replaced,
+        };
         // Pindah tanpa ganti nama: pertahankan nama asli seperti "Foto:2026",
         // yang di Windows tampil sebagai "Foto_2026".
         let before = db.get_node(node_id).map_err(io_error)?;
         let original = before
             .as_ref()
             .map(|n| n.name.clone())
-            .filter(|original| sanitize_windows_name(original) == name);
+            .filter(|original| display_name(original) == name);
         db.relocate_node(
             node_id,
             parent.as_deref(),
@@ -502,6 +514,9 @@ impl Drive {
             return;
         };
         let closed = self.db().and_then(|mut db| {
+            if self.finished.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             self.read_handle
                 .staging()
                 .end_write(file, &mut db, unix_now())
@@ -535,9 +550,23 @@ impl Drive {
         self.stopping.load(Ordering::Acquire)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Apakah isi file seluruhnya berasal dari `handle`: file baru, atau file lama
+    /// yang dikosongkan dulu.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_copy(&self, handle: &Handle) -> bool {
+        handle.created || handle.overwritten.load(Ordering::Acquire)
+    }
+
     /// Menyelesaikan file yang masih terbuka. Aman dipanggil dua kali.
     pub(crate) fn finish(&self) {
-        if let Ok(mut db) = self.db.lock() {
+        if let Ok(mut db) = self.db.lock()
+            && !self.finished.swap(true, Ordering::AcqRel)
+        {
             self.read_handle
                 .staging()
                 .close_open_files(&mut db, unix_now());
@@ -827,11 +856,33 @@ impl Drive {
             }
             replacements.left(&(node.parent_id, node.name), node_id);
         }
-        self.move_to_trash(handle.is_dir, node_id)
+        self.trash(&mut *self.db()?, handle.is_dir, node_id)
     }
 
-    pub(crate) fn move_to_trash(&self, is_dir: bool, node_id: &str) -> DriveResult<()> {
-        let mut db = self.db()?;
+    /// Apakah file belum pernah terunggah dan tidak berisi apa pun yang perlu
+    /// disimpan.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_disposable(&self, db: &VaultDb, node: &NodeRecord) -> DriveResult<bool> {
+        if !db.awaits_first_upload(&node.id).map_err(io_error)? {
+            return Ok(false);
+        }
+        let staged = self.staged(db, &node.id)?;
+        let size = staged.map_or(node.size_bytes, |file| file.size());
+        Ok(size == 0 || is_temp_name(&node.name))
+    }
+
+    /// Membuang file yang belum pernah terunggah, tanpa lewat Sampah.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn discard(&self, db: &mut VaultDb, node_id: &str) -> DriveResult<()> {
+        self.read_handle
+            .staging()
+            .discard(db, node_id, unix_now())
+            .map_err(io_error)?;
+        self.read_handle.notify_drive_changed();
+        Ok(())
+    }
+
+    pub(crate) fn trash(&self, db: &mut VaultDb, is_dir: bool, node_id: &str) -> DriveResult<()> {
         let mut batch = self.recently_deleted.lock().map_err(io_error)?;
         if batch.last.is_none_or(|at| at.elapsed() > DELETE_BATCH_GAP) {
             batch.ids.clear();
@@ -869,7 +920,24 @@ fn display_capacity(used: u64) -> u64 {
     used.saturating_mul(2).max(PIB)
 }
 
+/// Memeriksa nama yang diberikan aplikasi untuk item baru. Batas 255 unit UTF-16
+/// menjaga nama tetap bisa dibuka di Windows.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_new_name(name: &OsStr) -> DriveResult<&str> {
+    name.to_str()
+        .filter(|name| name.encode_utf16().count() <= 255)
+        .ok_or(DriveError::InvalidName)
+}
+
 /// Sisa ruang disk tempat `path` berada.
+#[cfg(target_os = "linux")]
+fn local_free_bytes(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+/// Sisa ruang disk tempat `path` berada.
+#[cfg(windows)]
 fn local_free_bytes(path: &Path) -> Option<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 

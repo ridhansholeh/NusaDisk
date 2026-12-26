@@ -36,8 +36,8 @@ use nusadisk_settings::{OnboardingView, SettingsDialogView, UnlockView};
 use nusadisk_shared::{TextKey, tr};
 use nusadisk_transfers::TransferPanel;
 use nusadisk_vfs::{
-    VfsController, build_virtual_path_for_node, is_winfsp_installed, open_media_stream,
-    read_vault_file,
+    VfsController, build_virtual_path_for_node, default_root, drive_label, is_drive_available,
+    open_media_stream, read_vault_file,
 };
 use tracing::{debug, error, info, warn};
 
@@ -94,7 +94,7 @@ pub struct NusaDiskShell {
     update_banner_dismissed: bool,
     auto_update_triggered: bool,
     engine_status: Option<EngineStatus>,
-    winfsp_available: bool,
+    drive_available: bool,
     quitting_flag: Arc<AtomicBool>,
     minimize_to_tray_flag: Arc<AtomicBool>,
     tray: Option<TrayController>,
@@ -131,14 +131,13 @@ impl NusaDiskShell {
             let read_handle = engine.read_handle();
             let vfs_ref = Arc::clone(&vfs);
             panel.set_open_in_drive_handler(Rc::new(move |node_id| {
-                let drive = vfs_ref.lock().ok().and_then(|v| v.mounted_drive_letter());
-                let Some(letter) = drive else {
+                let Some(root) = vfs_ref.lock().ok().and_then(|v| v.mounted_root()) else {
                     return;
                 };
                 if let Ok(db) = VaultDb::open(read_handle.db_path())
                     && let Ok(Some(rel)) = build_virtual_path_for_node(&db, &node_id)
                 {
-                    open_path(&PathBuf::from(format!("{letter}:\\{rel}")));
+                    open_path(&root.join(rel));
                 }
             }));
             let read_handle = engine.read_handle();
@@ -211,7 +210,7 @@ impl NusaDiskShell {
             )
         });
         let vertical_split = cx.new(|_| ResizableState::default());
-        let winfsp_available = is_winfsp_installed();
+        let drive_available = is_drive_available();
 
         let send_for_onboarding = make_sender(&engine, "onboarding");
         let on_complete = {
@@ -278,9 +277,9 @@ impl NusaDiskShell {
         let (tray, tray_task) = if let Some((controller, rx)) = TrayController::new(
             tr(cx, TextKey::TrayOpenApp),
             &format!(
-                "{} {}:",
+                "{} {}",
                 tr(cx, TextKey::TrayMountDrive),
-                vfs_settings.drive_letter
+                drive_label(&default_root(vfs_settings.drive_letter))
             ),
             tr(cx, TextKey::TrayPauseTransfers),
             tr(cx, TextKey::TrayQuit),
@@ -381,7 +380,7 @@ impl NusaDiskShell {
             update_banner_dismissed: false,
             auto_update_triggered: false,
             engine_status: None,
-            winfsp_available,
+            drive_available,
             quitting_flag,
             minimize_to_tray_flag,
             tray,
@@ -395,16 +394,17 @@ impl NusaDiskShell {
         let Some(ref tray) = self.tray else {
             return;
         };
-        let mounted = self.vfs.lock().ok().and_then(|v| v.mounted_drive_letter());
-        let mount_label = if let Some(letter) = mounted {
-            format!("{} {letter}:", tr(cx, TextKey::TrayUnmountDrive))
-        } else {
-            format!(
-                "{} {}:",
-                tr(cx, TextKey::TrayMountDrive),
-                self.vfs_settings.drive_letter
-            )
-        };
+        let mounted = self.vfs.lock().ok().and_then(|v| v.mounted_root());
+        let action = tr(
+            cx,
+            if mounted.is_some() {
+                TextKey::TrayUnmountDrive
+            } else {
+                TextKey::TrayMountDrive
+            },
+        );
+        let root = mounted.unwrap_or_else(|| default_root(self.vfs_settings.drive_letter));
+        let mount_label = format!("{action} {}", drive_label(&root));
         let pause_label = if self.transfers_paused {
             tr(cx, TextKey::TrayResumeTransfers)
         } else {
@@ -493,12 +493,12 @@ impl NusaDiskShell {
                         });
                         if has_channel
                             && self.vfs_settings.auto_mount
-                            && self.winfsp_available
+                            && self.drive_available
                             && self
                                 .vfs
                                 .lock()
                                 .ok()
-                                .and_then(|v| v.mounted_drive_letter())
+                                .and_then(|v| v.mounted_root())
                                 .is_none()
                         {
                             self.toggle_mount_drive(cx);

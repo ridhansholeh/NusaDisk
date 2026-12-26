@@ -2,6 +2,7 @@
 //! path virtual 100% lokal dari database SQLite (nol panggilan jaringan).
 
 use std::collections::HashMap;
+use std::path::MAIN_SEPARATOR_STR;
 
 use nusadisk_core::db::{NodeKind, NodeRecord, VaultDb};
 
@@ -16,7 +17,7 @@ const RESERVED_DOS_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Entri direktori virtual dengan nama yang sudah aman & unik di Windows.
+/// Entri direktori virtual dengan nama yang sudah aman & unik.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualEntry {
     pub node: NodeRecord,
@@ -66,7 +67,18 @@ pub fn sanitize_windows_name(raw: &str) -> String {
     cleaned
 }
 
-/// Nama yang dibuat Windows sendiri di setiap drive; tidak boleh masuk vault.
+/// Nama yang ditampilkan di drive. Linux hanya melarang `/` dan karakter nol.
+pub fn display_name(raw: &str) -> String {
+    if !cfg!(target_os = "linux") {
+        return sanitize_windows_name(raw);
+    }
+    match raw {
+        "" | "." | ".." => "_".to_owned(),
+        raw => raw.replace(['/', '\0'], "_"),
+    }
+}
+
+/// Nama yang dibuat sistem operasi di setiap drive; tidak boleh masuk vault.
 const OS_JUNK_NAMES: &[&str] = &[
     "$RECYCLE.BIN",
     "System Volume Information",
@@ -80,6 +92,8 @@ pub fn is_os_junk(name: &str) -> bool {
     OS_JUNK_NAMES
         .iter()
         .any(|junk| name.eq_ignore_ascii_case(junk))
+        // Tempat sampah manajer file Linux; NusaDisk punya Sampah sendiri.
+        || (cfg!(target_os = "linux") && (name == ".Trash" || name.starts_with(".Trash-")))
 }
 
 /// Memisahkan path virtual menjadi folder induk dan nama terakhirnya.
@@ -113,7 +127,7 @@ pub fn resolve_directory_entries(mut children: Vec<NodeRecord>) -> Vec<VirtualEn
     let mut entries = Vec::with_capacity(children.len());
 
     for node in children {
-        let base = sanitize_windows_name(&node.name);
+        let base = display_name(&node.name);
         let base_lower = base.to_lowercase();
         let virtual_name = if !used_lower.contains_key(&base_lower) {
             used_lower.insert(base_lower, 1);
@@ -184,7 +198,7 @@ pub fn resolve_virtual_path(
     Ok(last_entry.map(ResolvedNode::Entry))
 }
 
-/// Membangun path relatif Windows (misal `Foto\2026\pantai.jpg`) dari `node_id`
+/// Membangun path relatif di drive (misal `Foto\2026\pantai.jpg`) dari `node_id`
 /// untuk aksi UI *Buka di Drive*.
 pub fn build_virtual_path_for_node(
     db: &VaultDb,
@@ -207,10 +221,10 @@ pub fn build_virtual_path_for_node(
             .into_iter()
             .find(|e| e.node.id == node.id)
             .map(|e| e.virtual_name)
-            .unwrap_or_else(|| sanitize_windows_name(&node.name));
+            .unwrap_or_else(|| display_name(&node.name));
         segments.push(virtual_name);
     }
-    Ok(Some(segments.join("\\")))
+    Ok(Some(segments.join(MAIN_SEPARATOR_STR)))
 }
 
 /// Mengonversi Unix epoch detik ke Windows FILETIME (interval 100ns sejak 1601).

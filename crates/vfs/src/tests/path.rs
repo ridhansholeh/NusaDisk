@@ -56,7 +56,13 @@ fn resolves_and_builds_virtual_paths_from_sqlite() {
         resolve_virtual_path(&db, "\\").unwrap(),
         Some(ResolvedNode::Root)
     ));
-    let found = resolve_virtual_path(&db, r"\foto_2026\LIBURAN.JPG")
+    // Nama aslinya hanya diganti di Windows.
+    let shown = if cfg!(windows) {
+        "Foto_2026"
+    } else {
+        "Foto:2026"
+    };
+    let found = resolve_virtual_path(&db, &format!(r"\{}\LIBURAN.JPG", shown.to_lowercase()))
         .unwrap()
         .expect("should resolve case-insensitively");
     match found {
@@ -67,7 +73,7 @@ fn resolves_and_builds_virtual_paths_from_sqlite() {
         ResolvedNode::Root => panic!("expected file entry"),
     }
     assert!(
-        resolve_virtual_path(&db, r"\Foto_2026\missing.jpg")
+        resolve_virtual_path(&db, &format!(r"\{shown}\missing.jpg"))
             .unwrap()
             .is_none()
     );
@@ -75,7 +81,7 @@ fn resolves_and_builds_virtual_paths_from_sqlite() {
         build_virtual_path_for_node(&db, &file.id)
             .unwrap()
             .as_deref(),
-        Some(r"Foto_2026\liburan.jpg")
+        Some([shown, "liburan.jpg"].join(MAIN_SEPARATOR_STR).as_str())
     );
     let time = unix_to_win_filetime(1_700_000_000);
     assert_eq!(win_filetime_to_unix(time), Some(1_700_000_000));
@@ -93,4 +99,22 @@ fn splits_paths_and_spots_names_windows_creates_itself() {
     assert_eq!(split_parent(r"\"), None);
     assert!(is_os_junk("$Recycle.Bin") && is_os_junk("thumbs.db"));
     assert!(!is_os_junk("Foto"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_names_are_shown_as_they_are() {
+    for name in ["foto:2026?.jpg", "CON", "akhir. ", r"a\b"] {
+        assert_eq!(display_name(name), name);
+    }
+    assert_eq!(display_name("a/b\0c"), "a_b_c");
+    assert_eq!([".", "..", ""].map(display_name), ["_", "_", "_"]);
+}
+
+#[test]
+fn file_manager_trash_folders_are_junk_on_linux() {
+    let linux = cfg!(target_os = "linux");
+    assert_eq!(is_os_junk(".Trash"), linux);
+    assert_eq!(is_os_junk(".Trash-1000"), linux);
+    assert!(!is_os_junk(".Trashcan") && !is_os_junk("Trash"));
 }
