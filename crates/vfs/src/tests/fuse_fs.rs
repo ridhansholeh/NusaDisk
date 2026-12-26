@@ -2,7 +2,9 @@ use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{
+    DirEntryExt as _, FileExt as _, MetadataExt as _, PermissionsExt as _, symlink,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -17,6 +19,7 @@ use super::*;
 use crate::drive::PIB;
 use crate::path::{ResolvedNode, resolve_virtual_path};
 use crate::test_support::{db_jobs, open_vault, pause, upload_queue, wait_until};
+use crate::{MountState, VfsController};
 
 const MIB: u64 = 1 << 20;
 
@@ -802,6 +805,106 @@ fn files_closed_during_unmount_are_kept() {
 const CHILD_DIR: &str = "NUSADISK_TEST_CHILD_DIR";
 
 /// Bukan tes: proses yang memasang drive lalu menunggu dimatikan.
+#[test]
+#[ignore = "butuh /dev/fuse: cargo test -p nusadisk-vfs -- --ignored"]
+fn similar_names_open_their_own_item() {
+    let rig = Rig::locked("nama-mirip");
+    let host = rig.mount(false, u64::MAX);
+    let add = |name: &str, size: u64| {
+        rig.db
+            .create_file_node(None, name, size, None, &[size as u8; 32], 1)
+            .unwrap()
+            .id
+    };
+    let (slash, underscore) = (add("a/b", 1), add("a_b", 2));
+
+    // Daftar folder dan pencarian nama harus menunjuk item yang sama.
+    let mut sizes = Vec::new();
+    for entry in fs::read_dir(&rig.root).unwrap().flatten() {
+        let found = fs::metadata(entry.path()).unwrap();
+        assert_eq!(found.ino(), entry.ino(), "{:?}", entry.file_name());
+        sizes.push((entry.file_name().into_string().unwrap(), found.len()));
+    }
+    sizes.sort();
+    assert_eq!(sizes, [("a_b".to_owned(), 2), ("a_b (2)".to_owned(), 1)]);
+
+    fs::remove_file(rig.root.join("a_b (2)")).unwrap();
+    assert!(rig.db.get_node(&slash).unwrap().is_none());
+    assert!(rig.db.get_node(&underscore).unwrap().is_some());
+    host.unmount();
+    rig.finish();
+}
+
+#[test]
+#[ignore = "butuh /dev/fuse: cargo test -p nusadisk-vfs -- --ignored"]
+fn a_drive_released_by_another_program_refuses_files() {
+    let rig = Rig::locked("dilepas");
+    let release = |option: &str| {
+        let status = Command::new("fusermount3")
+            .args([option, "--"])
+            .arg(&rig.root)
+            .status();
+        assert!(status.unwrap().success());
+    };
+    let assert_closed = || {
+        // Root tidak dibatasi izin folder.
+        if !rustix::process::getuid().is_root() {
+            let saved = fs::write(rig.root.join("rahasia.txt"), b"x");
+            assert_errno(saved, Errno::EACCES);
+        }
+        let folder = fs::metadata(&rig.root).unwrap();
+        assert_eq!(folder.mode() & 0o777, 0o500);
+    };
+
+    let host = rig.mount(false, u64::MAX);
+    assert!(host.is_attached());
+    release("-u");
+    assert_closed();
+    assert!(!host.is_attached());
+    host.unmount();
+    assert_closed();
+
+    // Dilepas selagi foldernya masih dipakai, lalu dipasang lagi.
+    let host = rig.mount(false, u64::MAX);
+    let in_use = File::open(&rig.root).unwrap();
+    release("-uz");
+    assert_closed();
+    assert!(!host.is_attached());
+    drop(in_use);
+    host.unmount();
+
+    let host = rig.mount(false, u64::MAX);
+    assert!(host.is_attached());
+    host.unmount();
+    assert_closed();
+    rig.finish();
+}
+
+#[test]
+#[ignore = "butuh /dev/fuse: cargo test -p nusadisk-vfs -- --ignored"]
+fn the_app_notices_a_drive_released_by_another_program() {
+    let (rig, _telegram) = Rig::unlocked("disadari");
+    let config = MountConfig::new('Z', "Uji").unwrap().at(rig.root.clone());
+    let mut vfs = VfsController::new(rig.dir.join("cache"), 64 * MIB);
+    assert!(!vfs.release_if_detached());
+    vfs.mount(&config, rig.engine.read_handle()).unwrap();
+    assert!(!vfs.release_if_detached());
+    assert!(vfs.mounted_root().is_some());
+
+    let release = Command::new("fusermount3")
+        .args(["-u", "--"])
+        .arg(&rig.root)
+        .status();
+    assert!(release.unwrap().success());
+    assert!(vfs.release_if_detached());
+    assert_eq!(vfs.state(), &MountState::Unmounted);
+    assert!(!vfs.release_if_detached());
+
+    vfs.mount(&config, rig.engine.read_handle()).unwrap();
+    vfs.unmount();
+    rig.finish();
+}
+
 #[test]
 #[ignore = "dijalankan oleh a_dead_mount_is_replaced"]
 fn child_that_holds_a_mount() {

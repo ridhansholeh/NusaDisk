@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -221,7 +222,7 @@ impl FuseFs {
     fn find(&self, db: &VaultDb, parent: Option<&str>, name: &OsStr) -> DriveResult<NodeRecord> {
         let name = name.to_str().ok_or(DriveError::NotFound)?;
         // Tanpa membaca seluruh isi folder, yang membuat `ls -l` di folder besar
-        // sangat lambat.
+        // sangat lambat. Aman, karena nama asli tidak pernah tampil pada item lain.
         let named = db.find_child_by_name(parent, name).map_err(io_error)?;
         if let Some(node) = named
             && node.name == name
@@ -854,6 +855,7 @@ impl Filesystem for FuseFs {
 }
 
 pub(crate) struct MountedHost {
+    root: PathBuf,
     session: BackgroundSession,
     drive: Arc<Drive>,
     gate: Arc<RwLock<()>>,
@@ -875,7 +877,8 @@ impl MountedHost {
         cache: Arc<CachedBlockReader>,
         staging_limit: u64,
     ) -> Result<Self, VfsError> {
-        mount_point::prepare(config.root())?;
+        // Terkunci lagi begitu fungsi ini selesai, berhasil maupun gagal.
+        let _folder = mount_point::prepare(config.root())?;
         let drive = Arc::new(Drive::new(
             read_handle,
             cache,
@@ -911,11 +914,17 @@ impl MountedHost {
             "NusaDisk FUSE drive mounted"
         );
         Ok(Self {
+            root: config.root().to_owned(),
             session,
             drive,
             gate,
             files,
         })
+    }
+
+    /// `false` setelah drive dilepas dari luar aplikasi, misalnya lewat tombol eject.
+    pub(crate) fn is_attached(&self) -> bool {
+        mount_point::is_attached(&self.root).unwrap_or(true)
     }
 
     pub(crate) fn unmount(self) {

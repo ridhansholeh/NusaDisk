@@ -353,6 +353,17 @@ impl VfsController {
         }
     }
 
+    /// Membereskan drive yang dilepas dari luar aplikasi, misalnya lewat tombol eject.
+    /// `true` bila itu baru saja terjadi.
+    #[cfg(target_os = "linux")]
+    pub fn release_if_detached(&mut self) -> bool {
+        let detached = self.host.as_ref().is_some_and(|host| !host.is_attached());
+        if detached {
+            self.unmount();
+        }
+        detached
+    }
+
     /// Melepas virtual drive dan membersihkan hot plaintext cache di RAM.
     pub fn unmount(&mut self) {
         #[cfg(any(target_os = "windows", target_os = "linux"))]

@@ -334,6 +334,9 @@ impl NusaDiskShell {
             }
         });
 
+        #[cfg(target_os = "linux")]
+        Self::watch_drive(cx);
+
         let update_check_task = {
             let engine_ref = Arc::clone(&engine);
             cx.spawn(async move |this, cx| {
