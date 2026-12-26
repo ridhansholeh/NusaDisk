@@ -74,3 +74,13 @@ fn an_entry_follows_the_renamed_program() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn child_processes_do_not_inherit_open_files() {
+    use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+
+    let file = fs::File::open("/dev/null").unwrap();
+    fcntl_setfd(&file, FdFlags::empty()).unwrap();
+    keep_open_files_from_children();
+    assert_eq!(fcntl_getfd(&file).unwrap(), FdFlags::CLOEXEC);
+}

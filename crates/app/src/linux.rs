@@ -295,6 +295,28 @@ pub fn install_app_menu_entry() -> Result<(), String> {
     install_menu_entry(&xdg_home("XDG_DATA_HOME", ".local/share")).map_err(|err| err.to_string())
 }
 
+/// AppImage tetap terpasang selama pipa bawaannya dipegang proses mana pun. Tanpa ini,
+/// browser yang dibuka dari sini, atau versi baru setelah pembaruan, ikut memegangnya.
+pub fn keep_open_files_from_children() {
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use std::os::fd::BorrowedFd;
+
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            && fd > 2
+        {
+            // SAFETY: hanya dipinjam selama panggilan ini; bila sudah ditutup, hasilnya galat.
+            let _ = fcntl_setfd(unsafe { BorrowedFd::borrow_raw(fd) }, FdFlags::CLOEXEC);
+        }
+    }
+}
+
 /// Nama AppImage memuat versi dan bisa diganti pengguna, jadi entri mulai otomatis dan
 /// menu aplikasi diarahkan ke berkas yang sedang berjalan setiap kali aplikasi dibuka.
 pub fn refresh_desktop_entries() {
