@@ -5,7 +5,7 @@ NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Pak
 ## 1. FFmpeg (`ffmpeg.exe` / `ffmpeg` — Build LGPL Minimal, Sidecar Terpisah)
 
 - **Penggunaan**: Dipanggil sebagai proses *sidecar* terpisah untuk mengekstrak 1 frame thumbnail video dan mendekode video/audio saat diputar di pratinjau. NusaDisk **tidak** melakukan *static-linking* terhadap library FFmpeg.
-- **Lisensi**: GNU Lesser General Public License v2.1 atau lebih baru (**LGPL-2.1+**). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt` dalam paket Installer, Portable, dan AppImage (`usr/share/doc/nusadisk`).
+- **Lisensi**: GNU Lesser General Public License v3 atau lebih baru (**LGPL-3.0+**; BtbN membangunnya dengan `--enable-version3`). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt` dalam paket Installer, Portable, dan AppImage (`usr/share/doc/nusadisk`).
 - **Sumber Build**: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) varian **`win64-lgpl`** dan **`linux64-lgpl`** (tanpa komponen GPL seperti `libx264`/`libx265`).
 - **Source Code FFmpeg**: [https://ffmpeg.org/download.html](https://ffmpeg.org/download.html)
 - **Penggantian Sidecar**: Anda bebas mengganti file `ffmpeg.exe` di sebelah `nusadisk.exe` dengan build FFmpeg lain yang kompatibel. Untuk AppImage, ekstrak dengan `--appimage-extract`, ganti `usr/bin/ffmpeg`, lalu jalankan `squashfs-root/AppRun`.
@@ -19,7 +19,7 @@ NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Pak
 
 ## 3. Komponen Khusus Linux
 
-- **Runtime AppImage** ([AppImage/type2-runtime](https://github.com/AppImage/type2-runtime), MIT) berada di awal file AppImage. Runtime ini antara lain memuat `libfuse` (LGPL-2.1), `squashfuse` (BSD-2-Clause), `zstd` (BSD-3-Clause), dan `zlib`.
+- **Runtime AppImage** ([AppImage/type2-runtime](https://github.com/AppImage/type2-runtime), MIT) berada di awal file AppImage. Runtime ini memuat `libfuse` (LGPL-2.1), `squashfuse` (BSD-2-Clause), `zstd` (BSD-3-Clause), `mimalloc` dan `musl` (MIT), serta `zlib`. Teks lisensinya ada di `usr/share/doc/nusadisk` di dalam AppImage.
 - **FUSE** (`fusermount3` dari paket `fuse3`) memakai yang sudah terpasang di sistem pengguna dan tidak ikut dibagikan.
 
 ## 4. Dependensi Rust Utama

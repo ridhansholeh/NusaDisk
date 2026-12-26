@@ -53,6 +53,11 @@ install -Dm755 "$program" "$app/usr/bin/nusadisk"
 install -Dm755 "$ffmpeg" "$app/usr/bin/ffmpeg"
 install -Dm644 "$ffmpeg_license" "$docs/FFMPEG-LICENSE.txt"
 install -m644 "$repo"/{LICENSE-MIT,LICENSE-APACHE,THIRD_PARTY_NOTICES.md} "$docs/"
+install -m644 "$repo/installer/appimage-runtime-licenses.txt" "$docs/APPIMAGE-RUNTIME-LICENSES.txt"
+# LGPL-3 milik ffmpeg merujuk GPL-3; libfuse di runtime memakai LGPL-2.1.
+for license in GPL-3 LGPL-2.1; do
+  install -m644 "/usr/share/common-licenses/$license" "$docs/$license.txt"
+done
 install -m644 "$repo/assets/brand/nusadisk-256.png" "$app/$app_id.png"
 ln -s usr/bin/nusadisk "$app/AppRun"
 cat > "$app/$app_id.desktop" <<DESKTOP
