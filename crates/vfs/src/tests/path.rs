@@ -75,7 +75,11 @@ fn resolves_and_builds_virtual_paths_from_sqlite() {
         build_virtual_path_for_node(&db, &file.id)
             .unwrap()
             .as_deref(),
-        Some(r"Foto_2026\liburan.jpg")
+        Some(
+            ["Foto_2026", "liburan.jpg"]
+                .join(MAIN_SEPARATOR_STR)
+                .as_str()
+        )
     );
     let time = unix_to_win_filetime(1_700_000_000);
     assert_eq!(win_filetime_to_unix(time), Some(1_700_000_000));

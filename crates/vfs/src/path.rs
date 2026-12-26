@@ -2,6 +2,7 @@
 //! path virtual 100% lokal dari database SQLite (nol panggilan jaringan).
 
 use std::collections::HashMap;
+use std::path::MAIN_SEPARATOR_STR;
 
 use nusadisk_core::db::{NodeKind, NodeRecord, VaultDb};
 
@@ -184,7 +185,7 @@ pub fn resolve_virtual_path(
     Ok(last_entry.map(ResolvedNode::Entry))
 }
 
-/// Membangun path relatif Windows (misal `Foto\2026\pantai.jpg`) dari `node_id`
+/// Membangun path relatif di drive (misal `Foto\2026\pantai.jpg`) dari `node_id`
 /// untuk aksi UI *Buka di Drive*.
 pub fn build_virtual_path_for_node(
     db: &VaultDb,
@@ -210,7 +211,7 @@ pub fn build_virtual_path_for_node(
             .unwrap_or_else(|| sanitize_windows_name(&node.name));
         segments.push(virtual_name);
     }
-    Ok(Some(segments.join("\\")))
+    Ok(Some(segments.join(MAIN_SEPARATOR_STR)))
 }
 
 /// Mengonversi Unix epoch detik ke Windows FILETIME (interval 100ns sejak 1601).

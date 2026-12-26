@@ -1,6 +1,8 @@
 //! Menerima file dan folder yang dilepas dari luar aplikasi.
 
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 
 use move_picker::can_move_into;
 
@@ -47,7 +49,7 @@ impl ExplorerPanel {
         if self.drop_blocked_reason().is_some() {
             return;
         }
-        let dropped = filter_dropped_paths(paths.paths(), self.mounted_drive);
+        let dropped = filter_dropped_paths(paths.paths(), self.mounted_drive.as_deref());
         self.self_drive_warning = dropped.rejected_self_drive_count > 0;
         if !dropped.valid_paths.is_empty() {
             (self.send_command)(EngineCommand::EnqueueUploads {
@@ -176,21 +178,35 @@ pub(super) struct FilteredDropPaths {
 /// sendiri, yang akan membuat aplikasi membaca vault sambil mengunggahnya.
 pub(super) fn filter_dropped_paths(
     paths: &[PathBuf],
-    mounted_drive: Option<char>,
+    mounted_drive: Option<&Path>,
 ) -> FilteredDropPaths {
-    // `Prefix` menyamakan `Z:\`, `z:/`, dan bentuk panjang `\\?\Z:\`.
-    let on_own_drive = |path: &Path| match (path.components().next(), mounted_drive) {
-        (Some(Component::Prefix(prefix)), Some(drive)) => matches!(
-            prefix.kind(),
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)
-                if char::from(letter).eq_ignore_ascii_case(&drive)
-        ),
-        _ => false,
-    };
-    let (own, other): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.iter().cloned().partition(|p| on_own_drive(p));
+    let (own, other): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .iter()
+        .cloned()
+        .partition(|path| mounted_drive.is_some_and(|root| is_inside(path, root)));
     FilteredDropPaths {
         valid_paths: other.into_iter().filter(|p| p.exists()).collect(),
         rejected_self_drive_count: own.len(),
     }
+}
+
+/// `Prefix` menyamakan `Z:\`, `z:/`, dan bentuk panjang `\\?\Z:\`, yang dianggap
+/// berbeda oleh `starts_with`.
+#[cfg(windows)]
+fn is_inside(path: &Path, root: &Path) -> bool {
+    let letter = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                Some(letter.to_ascii_uppercase())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    letter(path).is_some_and(|own| letter(root) == Some(own))
+}
+
+#[cfg(not(windows))]
+fn is_inside(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
 }

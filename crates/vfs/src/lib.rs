@@ -11,9 +11,7 @@ mod read_file;
 #[cfg(target_os = "windows")]
 mod winfsp_fs;
 
-#[cfg(windows)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nusadisk_core::telegram::TelegramError;
@@ -46,17 +44,44 @@ pub enum MountState {
     Unmounted,
     Mounting,
     Mounted {
-        drive_letter: char,
+        root: PathBuf,
         volume_label: String,
         read_only: bool,
     },
     Error(String),
 }
 
-/// Konfigurasi tervalidasi untuk mount virtual drive Windows.
+/// Folder akar drive: `Z:\\` di Windows, `~/NusaDisk` di Linux. `letter` hanya
+/// berlaku di Windows.
+pub fn default_root(letter: char) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = letter;
+        std::env::home_dir()
+            .expect("no home directory")
+            .join("NusaDisk")
+    }
+    #[cfg(not(target_os = "linux"))]
+    PathBuf::from(format!("{letter}:\\"))
+}
+
+/// Nama singkat drive untuk ditampilkan: `Z:` atau `~/NusaDisk`.
+pub fn drive_label(root: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(rest) = std::env::home_dir()
+        .as_deref()
+        .and_then(|home| root.strip_prefix(home).ok())
+    {
+        return Path::new("~").join(rest).display().to_string();
+    }
+    root.display().to_string().trim_end_matches('\\').to_owned()
+}
+
+/// Konfigurasi tervalidasi untuk memasang drive virtual.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountConfig {
     drive_letter: char,
+    root: PathBuf,
     volume_label: String,
     readonly: bool,
 }
@@ -65,6 +90,7 @@ impl Default for MountConfig {
     fn default() -> Self {
         Self {
             drive_letter: DEFAULT_DRIVE_LETTER,
+            root: default_root(DEFAULT_DRIVE_LETTER),
             volume_label: DEFAULT_VOLUME_LABEL.to_string(),
             readonly: false,
         }
@@ -86,6 +112,7 @@ impl MountConfig {
 
         Ok(Self {
             drive_letter: normalized,
+            root: default_root(normalized),
             volume_label: label,
             readonly: false,
         })
@@ -98,6 +125,10 @@ impl MountConfig {
 
     pub fn drive_letter(&self) -> char {
         self.drive_letter
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn volume_label(&self) -> &str {
@@ -143,8 +174,8 @@ impl From<TelegramError> for VfsError {
     }
 }
 
-/// Memeriksa apakah driver WinFsp terpasang pada lokasi standar Windows.
-pub fn is_winfsp_installed() -> bool {
+/// Memeriksa apakah drive bisa dipasang di sistem ini (driver WinFsp di Windows).
+pub fn is_drive_available() -> bool {
     #[cfg(target_os = "windows")]
     {
         Path::new(r"C:\Program Files (x86)\WinFsp").exists()
@@ -202,9 +233,10 @@ impl VfsController {
         &self.state
     }
 
-    pub fn mounted_drive_letter(&self) -> Option<char> {
+    /// Folder akar drive selama terpasang.
+    pub fn mounted_root(&self) -> Option<PathBuf> {
         match &self.state {
-            MountState::Mounted { drive_letter, .. } => Some(*drive_letter),
+            MountState::Mounted { root, .. } => Some(root.clone()),
             _ => None,
         }
     }
@@ -239,7 +271,7 @@ impl VfsController {
         config: &MountConfig,
         read_handle: VaultReadHandle,
     ) -> Result<(), VfsError> {
-        if !is_winfsp_installed() {
+        if !is_drive_available() {
             self.state = MountState::Error(VfsError::DriverMissing.to_string());
             return Err(VfsError::DriverMissing);
         }
@@ -260,7 +292,7 @@ impl VfsController {
                 Ok(host) => {
                     self.host = Some(host);
                     self.state = MountState::Mounted {
-                        drive_letter: config.drive_letter(),
+                        root: config.root().to_owned(),
                         volume_label: config.volume_label().to_owned(),
                         read_only: config.is_readonly(),
                     };

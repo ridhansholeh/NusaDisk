@@ -1,5 +1,7 @@
 //! Sidebar: filter, ringkasan vault, dan status drive.
 
+use std::path::MAIN_SEPARATOR;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
@@ -112,18 +114,19 @@ impl NusaDiskShell {
                 ..
             }
         );
-        let can_mount = self.winfsp_available && has_channel;
-        let drive_letter = match &mount_state {
-            MountState::Mounted { drive_letter, .. } => *drive_letter,
-            _ => self.vfs_settings.drive_letter,
+        let can_mount = self.drive_available && has_channel;
+        let drive_root = match &mount_state {
+            MountState::Mounted { root, .. } => root.clone(),
+            _ => default_root(self.vfs_settings.drive_letter),
         };
+        let drive_name = drive_label(&drive_root);
         let drive_state_label = match &mount_state {
             MountState::Mounted { .. } => tr(cx, TextKey::DriveStatusMounted).to_owned(),
             MountState::Mounting => tr(cx, TextKey::DriveStatusMounting).to_owned(),
             MountState::Unmounted => tr(cx, TextKey::DriveStatusUnmounted).to_owned(),
             MountState::Error(msg) => msg.clone(),
         };
-        let driver_label = if self.winfsp_available {
+        let driver_label = if self.drive_available {
             tr(cx, TextKey::DriveStatusReady)
         } else {
             tr(cx, TextKey::DriveStatusDriverMissing)
@@ -138,7 +141,7 @@ impl NusaDiskShell {
                     .max(self.vfs_settings.cache_limit_bytes)
             ),
         );
-        let mount_note = if !self.winfsp_available {
+        let mount_note = if !self.drive_available {
             tr(cx, TextKey::DriveDriverInstallHint)
         } else if !has_channel {
             tr(cx, TextKey::DriveNeedsUnlockNote)
@@ -250,7 +253,7 @@ impl NusaDiskShell {
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().primary)
-                                    .child(format!("{drive_letter}:")),
+                                    .child(drive_name.clone()),
                             ),
                     )
                     .child(
@@ -263,14 +266,14 @@ impl NusaDiskShell {
                         h_flex()
                             .gap_1p5()
                             .child(
-                                Icon::new(if self.winfsp_available {
+                                Icon::new(if self.drive_available {
                                     LucideIcon::Check
                                 } else {
                                     LucideIcon::Info
                                 })
                                 .xsmall()
                                 .text_color(
-                                    if self.winfsp_available {
+                                    if self.drive_available {
                                         cx.theme().success
                                     } else {
                                         cx.theme().warning
@@ -317,11 +320,11 @@ impl NusaDiskShell {
                                 .cursor_pointer()
                                 .icon(LucideIcon::ExternalLink)
                                 .label(format!(
-                                    "{} {drive_letter}:\\",
+                                    "{} {drive_name}{MAIN_SEPARATOR}",
                                     tr(cx, TextKey::ActionOpenDrive)
                                 ))
                                 .on_click(move |_, _, _| {
-                                    open_path(&PathBuf::from(format!("{drive_letter}:\\")));
+                                    open_path(&drive_root);
                                 }),
                         )
                     })

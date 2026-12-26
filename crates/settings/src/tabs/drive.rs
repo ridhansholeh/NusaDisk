@@ -3,7 +3,7 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use nusadisk_shared::format_bytes;
-use nusadisk_vfs::is_winfsp_installed;
+use nusadisk_vfs::is_drive_available;
 
 use crate::*;
 
@@ -18,8 +18,8 @@ impl SettingsDialogView {
     }
 
     pub(crate) fn render_drive_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let winfsp_ready = is_winfsp_installed();
-        let driver_status = if winfsp_ready {
+        let drive_ready = is_drive_available();
+        let driver_status = if drive_ready {
             tr(cx, TextKey::DriveStatusReady)
         } else {
             tr(cx, TextKey::DriveStatusDriverMissing)
@@ -76,13 +76,13 @@ impl SettingsDialogView {
                 h_flex()
                     .gap_2()
                     .child(
-                        Icon::new(if winfsp_ready {
+                        Icon::new(if drive_ready {
                             LucideIcon::Check
                         } else {
                             LucideIcon::Info
                         })
                         .small()
-                        .text_color(if winfsp_ready {
+                        .text_color(if drive_ready {
                             cx.theme().success
                         } else {
                             cx.theme().warning
@@ -96,11 +96,13 @@ impl SettingsDialogView {
                     ),
                 cx,
             ))
-            .child(settings_row(
-                tr(cx, TextKey::SettingsDriveLetterLabel),
-                letter_row,
-                cx,
-            ))
+            .when(cfg!(windows), |this| {
+                this.child(settings_row(
+                    tr(cx, TextKey::SettingsDriveLetterLabel),
+                    letter_row,
+                    cx,
+                ))
+            })
             .child(settings_row(
                 tr(cx, TextKey::SettingsVolumeLabel),
                 div()

@@ -19,6 +19,7 @@ mod table;
 mod trash;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -91,7 +92,7 @@ pub struct ExplorerPanel {
     search_input: Entity<InputState>,
     search_query: String,
     telegram_connected: bool,
-    mounted_drive: Option<char>,
+    mounted_drive: Option<PathBuf>,
     drop_target: Option<DropTarget>,
     self_drive_warning: bool,
     move_notice: Option<MoveNotice>,
@@ -172,7 +173,7 @@ impl ExplorerPanel {
         window.close_all_dialogs(cx);
     }
 
-    pub fn set_mounted_drive(&mut self, drive: Option<char>, cx: &mut Context<Self>) {
+    pub fn set_mounted_drive(&mut self, drive: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.mounted_drive != drive {
             self.mounted_drive = drive;
             cx.notify();
