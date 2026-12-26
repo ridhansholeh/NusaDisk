@@ -446,8 +446,10 @@ impl NusaDiskShell {
         let quitting = self.quitting_flag.load(Ordering::Acquire);
         let tray_available = self.tray.as_ref().is_some_and(TrayController::is_available);
         let to_tray = self.vfs_settings.minimize_to_tray;
-        // Sway dan sejenisnya tidak mengenal jendela yang diminimalkan.
-        let can_hide = self.window_hwnd.is_some() || window.window_controls().minimize;
+        // Sway dan sejenisnya tidak mengenal jendela yang diminimalkan. Sway sebelum
+        // 1.10 tidak memberitahukannya, jadi dikenali dari variabelnya.
+        let can_hide = self.window_hwnd.is_some()
+            || (window.window_controls().minimize && std::env::var_os("SWAYSOCK").is_none());
         if close_action(quitting, to_tray, tray_available, can_hide) == CloseAction::ToTray {
             if let Some(hwnd) = self.window_hwnd {
                 self.window_was_maximized
@@ -755,7 +757,14 @@ impl NusaDiskShell {
                 });
             }
             EngineEvent::UpdateStateChanged(state) => {
-                if matches!(state, UpdateState::Available(_)) {
+                if matches!(
+                    state,
+                    UpdateState::Available(_)
+                        | UpdateState::Error {
+                            release: Some(_),
+                            ..
+                        }
+                ) {
                     self.update_banner_dismissed = false;
                 }
                 self.update_state = state.clone();

@@ -158,7 +158,7 @@ jobs:
           if ($licenseFile) {
             Copy-Item $licenseFile.FullName -Destination (Join-Path $staging "FFMPEG-LICENSE.txt") -Force
           }
-          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "README.md", "README.id.md" -Destination $staging -Force
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "README.md", "README.id.md", "installer/GPL-3.txt" -Destination $staging -Force
 
       - name: Create Portable ZIP
         shell: pwsh

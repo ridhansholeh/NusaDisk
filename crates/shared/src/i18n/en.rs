@@ -465,6 +465,21 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::UpdateBannerViewDetails => "Details",
         TextKey::UpdateDismissAction => "Dismiss",
         TextKey::UpdateErrorPrefix => "Update check/install failed",
+        TextKey::UpdateFailureNetwork => {
+            "GitHub could not be reached. Check your internet connection, then try again."
+        }
+        TextKey::UpdateFailureIncompleteRelease => {
+            "The release on GitHub is incomplete or could not be read. Try again later."
+        }
+        TextKey::UpdateFailureUnverified => {
+            "The package did not pass the security check, so it was not installed."
+        }
+        TextKey::UpdateFailureStorage => {
+            "The update file could not be saved or opened. Check your free disk space and folder permissions."
+        }
+        TextKey::UpdateFailureUnsupported => {
+            "This copy of NusaDisk cannot install updates by itself. Download it from the release page."
+        }
         TextKey::UpdateNoReleaseNotes => "No additional release notes.",
     }
 }

@@ -115,6 +115,16 @@ fn mounted_drive_manages_folders_and_names() {
     fs::rename(a.join("satu.txt"), sub.join("dua.txt")).unwrap();
     fs::rename(sub.join("dua.txt"), sub.join("DUA.txt")).unwrap();
     assert_eq!(db.get_node(&one).unwrap().unwrap().name, "DUA.txt");
+    // Juga menjadi huruf besar semua, dan lewat nama yang diketik berbeda.
+    for name in ["DUA.TXT", "DUA.txt"] {
+        fs::rename(sub.join("dua.txt"), sub.join(name)).unwrap();
+        assert_eq!(db.get_node(&one).unwrap().unwrap().name, name);
+    }
+    for name in ["SUB", "Sub"] {
+        fs::rename(a.join("sub"), a.join(name)).unwrap();
+        let mut folders = fs::read_dir(&a).unwrap().map(|e| e.unwrap().file_name());
+        assert!(folders.any(|folder| folder == name), "{name}");
+    }
     let two = add_file(&db, &a, "pengganti.txt", 2);
     fs::rename(a.join("pengganti.txt"), sub.join("DUA.txt")).unwrap();
     assert!(db.get_node(&one).unwrap().is_none(), "yang lama di Sampah");
@@ -417,6 +427,11 @@ fn mounted_drive_stores_new_files() {
         Some(ResolvedNode::Entry(entry)) => Some(entry.node),
         _ => None,
     };
+
+    // File yang isinya tidak tercatat: galat, bukan pembacaan yang tidak pernah selesai.
+    db.create_file_node(None, "rusak.bin", 8, None, &[1; 32], 1)
+        .unwrap();
+    fs::read(root.join("rusak.bin")).unwrap_err();
     let queued = |name: &str| {
         db_jobs(&handle)
             .iter()

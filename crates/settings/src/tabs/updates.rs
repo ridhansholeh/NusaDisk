@@ -48,6 +48,7 @@ impl SettingsDialogView {
     fn render_updates_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let auto_check = self.vfs_settings.auto_check_updates;
         let is_checking = matches!(self.update_state, UpdateState::Checking);
+        let is_busy = self.update_state.is_busy();
         let send_check = self.send_command.clone();
 
         let mut card = v_flex()
@@ -75,8 +76,8 @@ impl SettingsDialogView {
                             .xsmall()
                             .outline()
                             .loading(is_checking)
-                            .disabled(is_checking)
-                            .when(!is_checking, |b| b.cursor_pointer())
+                            .disabled(is_busy)
+                            .when(!is_busy, |b| b.cursor_pointer())
                             .icon(LucideIcon::RefreshCw)
                             .label(tr(cx, TextKey::UpdateCheckNowAction))
                             .on_click(move |_, _, _| {
@@ -279,12 +280,26 @@ impl SettingsDialogView {
                         ),
                 );
             }
-            UpdateState::Error { message } => {
-                card = card.child(settings_feedback_box(
-                    false,
-                    format!("{}: {message}", tr(cx, TextKey::UpdateErrorPrefix)),
-                    cx,
-                ));
+            UpdateState::Error { failure, release } => {
+                let text = update_failure_text(current_locale(cx), *failure);
+                card = card.child(settings_feedback_box(false, text, cx));
+                if let Some(release) = release.clone() {
+                    let send = self.send_command.clone();
+                    card = card.child(
+                        h_flex().child(
+                            Button::new("settings-update-retry")
+                                .xsmall()
+                                .primary()
+                                .cursor_pointer()
+                                .label(tr(cx, TextKey::ActionRetryUploads))
+                                .on_click(move |_, _, _| {
+                                    (send)(EngineCommand::DownloadAndVerifyUpdate {
+                                        release: release.clone(),
+                                    });
+                                }),
+                        ),
+                    );
+                }
             }
         }
 

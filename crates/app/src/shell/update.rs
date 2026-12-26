@@ -7,7 +7,8 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{FontWeight, div};
 use nusadisk_core::{InstallMode, launch_verified_update};
-use nusadisk_settings::open_settings_dialog;
+use nusadisk_settings::{open_settings_dialog, update_failure_text};
+use nusadisk_shared::current_locale;
 
 use super::*;
 
@@ -47,10 +48,12 @@ impl NusaDiskShell {
             }
             Err(err) => {
                 error!(?err, "failed to launch verified update");
-                let message = format!("{}: {err}", tr(cx, TextKey::UpdateErrorPrefix));
+                let failure = err.failure();
+                let message = update_failure_text(current_locale(cx), failure);
                 window.push_notification(Notification::error(message).autohide(false), cx);
                 let err_state = UpdateState::Error {
-                    message: err.to_string(),
+                    failure,
+                    release: None,
                 };
                 self.update_state = err_state.clone();
                 self.settings_view.update(cx, |view, cx| {
@@ -245,6 +248,66 @@ impl NusaDiskShell {
                                 )
                                 .child(
                                     Button::new("banner-update-dismiss")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label(tr(cx, TextKey::UpdateDismissAction))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_banner_dismissed = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            // Tanpa rilis berarti pemeriksaan otomatis yang gagal; itu tidak perlu
+            // mengganggu dan cukup tampil di Pengaturan.
+            UpdateState::Error {
+                failure,
+                release: Some(release),
+            } => {
+                let release = release.clone();
+                Some(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().danger)
+                                .child(update_failure_text(current_locale(cx), *failure)),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("banner-update-retry")
+                                        .xsmall()
+                                        .primary()
+                                        .cursor_pointer()
+                                        .label(tr(cx, TextKey::ActionRetryUploads))
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.engine.send(
+                                                EngineCommand::DownloadAndVerifyUpdate {
+                                                    release: release.clone(),
+                                                },
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("banner-update-error-dismiss")
                                         .xsmall()
                                         .ghost()
                                         .cursor_pointer()

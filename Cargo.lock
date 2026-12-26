@@ -6017,6 +6017,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "cpal",
+ "futures-util",
  "gpui-kit",
  "hayro",
  "image",
