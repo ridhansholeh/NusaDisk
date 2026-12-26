@@ -17,6 +17,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # BtbN hanya menyimpan build terakhir tiap bulan (selama dua tahun), jadi pilih
+  # salah satunya saat memperbarui, beserta kedua SHA-256 di bawah.
+  FFMPEG_BUILD_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45
 
 jobs:
   version:
@@ -29,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve release version
         id: ver
@@ -69,12 +72,14 @@ jobs:
     runs-on: windows-latest
     env:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
-      FFMPEG_LGPL_FALLBACK_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip
+      WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+      WINFSP_MSI_SHA256: 36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19
+      FFMPEG_ARCHIVE: ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip
+      FFMPEG_SHA256: b6542fbb6d391bab3c52f77210e2403b3804b90241c3099f8497d8f4ca772536
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Exclude Cargo and workspace from Windows Defender
         shell: pwsh
@@ -86,6 +91,10 @@ jobs:
         run: |
           $msi = Join-Path $env:RUNNER_TEMP "winfsp.msi"
           Invoke-WebRequest -Uri $env:WINFSP_MSI_URL -OutFile $msi
+          $hash = (Get-FileHash -Path $msi -Algorithm SHA256).Hash
+          if ($hash -ne $env:WINFSP_MSI_SHA256) {
+            throw "WinFsp MSI SHA-256 mismatch: $hash"
+          }
           Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -NoNewWindow
 
       - name: Ensure LLVM libclang is available
@@ -96,10 +105,12 @@ jobs:
           }
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build release binary
         env:
@@ -108,41 +119,14 @@ jobs:
 
       - name: Download & extract LGPL ffmpeg.exe sidecar
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ffmpegUrl = $env:FFMPEG_LGPL_FALLBACK_URL
-          try {
-            $headers = @{
-              "Accept"     = "application/vnd.github+json"
-              "User-Agent" = "NusaDisk-Release"
-            }
-            if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
-              $headers["Authorization"] = "Bearer $env:GH_TOKEN"
-            }
-            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers $headers
-            $matched = $release.assets |
-              ForEach-Object {
-                if ($_.name -match '^ffmpeg-n(\d+\.\d+)-latest-win64-lgpl-\1\.zip$') {
-                  [pscustomobject]@{
-                    Version = [version]$Matches[1]
-                    Url     = $_.browser_download_url
-                  }
-                }
-              } |
-              Sort-Object Version -Descending |
-              Select-Object -First 1
-            if ($matched -and $matched.Url) {
-              $ffmpegUrl = $matched.Url
-            }
-          } catch {
-            Write-Warning "Gagal membaca daftar aset BtbN FFmpeg via API ($_); memakai URL fallback."
-          }
-
-          Write-Host "Downloading FFmpeg LGPL from: $ffmpegUrl"
           $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl.zip"
           $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl"
-          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath
+          Invoke-WebRequest -Uri "$env:FFMPEG_BUILD_URL/$env:FFMPEG_ARCHIVE" -OutFile $zipPath
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+          if ($hash -ne $env:FFMPEG_SHA256) {
+            throw "SHA-256 $env:FFMPEG_ARCHIVE tidak cocok: $hash"
+          }
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
           $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
@@ -190,7 +174,7 @@ jobs:
           }
 
       - name: Upload Windows packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: package-windows
           path: |
@@ -206,7 +190,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install system libraries
         run: |
@@ -216,10 +200,12 @@ jobs:
             libasound2-dev file
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build release binary
         env:
@@ -228,16 +214,14 @@ jobs:
 
       - name: Download LGPL ffmpeg
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FFMPEG_ARCHIVE: ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1.tar.xz
+          FFMPEG_SHA256: bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6
         run: |
-          asset=$(gh release view latest --repo BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' |
-            grep -E '^ffmpeg-n([0-9]+\.[0-9]+)-latest-linux64-lgpl-\1\.tar\.xz$' | sort -V | tail -n 1 || true)
-          asset=${asset:-ffmpeg-master-latest-linux64-lgpl.tar.xz}
-          echo "Downloading FFmpeg LGPL: $asset"
+          archive="$RUNNER_TEMP/$FFMPEG_ARCHIVE"
+          curl -fsSL --retry 5 --retry-all-errors -o "$archive" "$FFMPEG_BUILD_URL/$FFMPEG_ARCHIVE"
+          echo "$FFMPEG_SHA256  $archive" | sha256sum --check --quiet
           mkdir -p "$RUNNER_TEMP/ffmpeg"
-          curl -fsSL --retry 5 --retry-all-errors \
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$asset" |
-            tar -xJ -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
+          tar -xJf "$archive" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
 
       - name: Build AppImage
         env:
@@ -247,7 +231,7 @@ jobs:
             "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" "$RUNNER_TEMP/ffmpeg/LICENSE.txt" dist
 
       - name: Upload AppImage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: package-linux
           path: dist/*.AppImage
@@ -262,10 +246,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: package-*
           path: dist
@@ -398,7 +382,7 @@ jobs:
 
       - name: Upload release artifacts (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nusadisk-release
           path: |
@@ -412,7 +396,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: NusaDisk ${{ needs.version.outputs.tag }}
