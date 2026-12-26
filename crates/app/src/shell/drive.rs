@@ -21,7 +21,8 @@ pub(super) fn mount_error_text(locale: Locale, err: &VfsError) -> String {
         VfsError::MountPointBusy(path) => {
             format!("{}: {}", path.display(), text(TextKey::DriveErrorBusy))
         }
-        VfsError::MountFailed(reason) => {
+        // Galat I/O biasa, misalnya `~/NusaDisk` tidak bisa dibuat.
+        VfsError::MountFailed(reason) | VfsError::Io(reason) => {
             format!("{} {reason}", text(TextKey::DriveErrorMountFailed))
         }
         err => err.to_string(),

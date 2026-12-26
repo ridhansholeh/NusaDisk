@@ -26,6 +26,7 @@ fn mount_errors_are_translated() {
     let busy = VfsError::MountPointBusy(folder.clone());
     let full = VfsError::MountPointNotEmpty(folder);
     let failed = VfsError::MountFailed("Permission denied".into());
+    let io = VfsError::Io("Permission denied".into());
 
     assert_eq!(
         text(Locale::Id, &full),
@@ -39,10 +40,12 @@ fn mount_errors_are_translated() {
         text(Locale::Id, &busy),
         "/home/u/NusaDisk: sudah dipakai NusaDisk atau drive lain"
     );
-    assert_eq!(
-        text(Locale::Id, &failed),
-        "Drive gagal dipasang: Permission denied"
-    );
+    for err in [&failed, &io] {
+        assert_eq!(
+            text(Locale::Id, err),
+            "Drive gagal dipasang: Permission denied"
+        );
+    }
     // Cara memasangnya sudah tertulis tepat di bawahnya.
     assert_eq!(
         text(Locale::Id, &VfsError::DriverMissing),

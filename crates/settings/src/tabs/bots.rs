@@ -182,6 +182,7 @@ impl SettingsDialogView {
                         tr(cx, TextKey::SettingsBotStatusFloodWait).to_owned(),
                     )
                 } else if let Some(ref err) = bot.last_error {
+                    let err = localized_error(current_locale(cx), err.clone());
                     (
                         cx.theme().danger,
                         cx.theme().danger,
