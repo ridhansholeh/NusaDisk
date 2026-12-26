@@ -25,16 +25,25 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Window, div, px,
 };
+use nusadisk_core::security::SECRET_STORE_UNAVAILABLE;
 use nusadisk_core::{
     BotWorkerView, EngineCommand, InstallMode, UpdateState, VfsSettings, Zeroizing,
     detect_install_mode,
 };
-use nusadisk_shared::{TextKey, tr, with_placeholder};
+use nusadisk_shared::{Locale, TextKey, current_locale, t, tr, with_placeholder};
 use nusadisk_vfs::available_drive_letters;
 
 const MAX_BOT_WORKERS: usize = 8;
 const CACHE_PRESETS_GIB: &[u64] = &[1, 2, 5, 10, 20];
 const UPLOAD_CONN_PRESETS: &[usize] = &[1, 2, 3, 4, 6];
+
+/// Menerjemahkan galat engine yang harus ditindaklanjuti pengguna; lainnya apa adanya.
+fn localized_error(locale: Locale, message: String) -> String {
+    if message.contains(SECRET_STORE_UNAVAILABLE) {
+        return t(locale, TextKey::ErrorSecretStoreUnavailable).to_owned();
+    }
+    message
+}
 
 type InstallUpdateCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -89,6 +98,9 @@ pub struct SettingsDialogView {
     on_save_vfs: Rc<dyn Fn(VfsSettings)>,
     on_open_url: Rc<dyn Fn(String)>,
     on_install_ready_update: InstallUpdateCallback,
+    /// Hanya di Linux: tanpa penginstal, menunya ditambahkan dari sini.
+    on_add_to_app_menu: Option<fn() -> Result<(), String>>,
+    app_menu_result: Option<Result<(), String>>,
 }
 
 impl SettingsDialogView {
@@ -159,7 +171,14 @@ impl SettingsDialogView {
             on_save_vfs,
             on_open_url,
             on_install_ready_update,
+            on_add_to_app_menu: None,
+            app_menu_result: None,
         }
+    }
+
+    pub fn on_add_to_app_menu(mut self, handler: fn() -> Result<(), String>) -> Self {
+        self.on_add_to_app_menu = Some(handler);
+        self
     }
 
     pub fn set_vfs_settings(&mut self, settings: VfsSettings, cx: &mut Context<Self>) {

@@ -60,7 +60,7 @@ pub enum MountState {
         volume_label: String,
         read_only: bool,
     },
-    Error(String),
+    Error(VfsError),
 }
 
 /// Folder akar drive: `Z:\\` di Windows, `~/NusaDisk` di Linux. `letter` hanya
@@ -160,7 +160,7 @@ impl MountConfig {
 }
 
 /// Error yang dihasilkan oleh lapisan virtual filesystem.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VfsError {
     #[error("invalid Windows drive letter '{0}': expected A-Z")]
     InvalidDriveLetter(char),
@@ -308,7 +308,7 @@ impl VfsController {
         read_handle: VaultReadHandle,
     ) -> Result<(), VfsError> {
         if !is_drive_available() {
-            self.state = MountState::Error(VfsError::DriverMissing.to_string());
+            self.state = MountState::Error(VfsError::DriverMissing);
             return Err(VfsError::DriverMissing);
         }
         let Some(session) = read_handle.session() else {
@@ -340,7 +340,7 @@ impl VfsController {
                     Ok(())
                 }
                 Err(err) => {
-                    self.state = MountState::Error(err.to_string());
+                    self.state = MountState::Error(err.clone());
                     Err(err)
                 }
             }
@@ -348,7 +348,7 @@ impl VfsController {
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = config;
-            self.state = MountState::Error(VfsError::UnsupportedPlatform.to_string());
+            self.state = MountState::Error(VfsError::UnsupportedPlatform);
             Err(VfsError::UnsupportedPlatform)
         }
     }

@@ -21,7 +21,9 @@ use gpui_kit::{
     px,
 };
 use nusadisk_core::EngineCommand;
-use nusadisk_shared::{TextKey, tr};
+use nusadisk_shared::{TextKey, current_locale, tr};
+
+use crate::localized_error;
 
 const BRAND_MARK_DARK: &str = "brand/nusadisk-mark-dark.svg";
 const BRAND_MARK_LIGHT: &str = "brand/nusadisk-mark-light.svg";
@@ -74,7 +76,7 @@ impl UnlockView {
 
     pub fn on_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.is_unlocking = false;
-        self.error_message = Some(message);
+        self.error_message = Some(localized_error(current_locale(cx), message));
         cx.notify();
     }
 

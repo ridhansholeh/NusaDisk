@@ -110,3 +110,19 @@ fn truncates_release_notes_with_unicode_ellipsis() {
     assert!(truncated.ends_with('…'));
     assert!(!truncated.contains("..."));
 }
+
+#[test]
+fn password_manager_error_is_translated_wherever_it_is_wrapped() {
+    use nusadisk_core::security::SecurityError;
+    use nusadisk_core::telegram::TelegramError;
+
+    let error = SecurityError::SecretStoreUnavailable("no bus".into());
+    let wrapped = TelegramError::Security(error.clone());
+    for message in [error.to_string(), wrapped.to_string()] {
+        assert_eq!(
+            localized_error(Locale::Id, message),
+            t(Locale::Id, TextKey::ErrorSecretStoreUnavailable)
+        );
+    }
+    assert_eq!(localized_error(Locale::Id, "lain".into()), "lain");
+}

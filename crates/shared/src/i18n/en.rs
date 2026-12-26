@@ -280,6 +280,16 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         }
         TextKey::SettingsMinimizeToTrayLabel => "Minimize to System Tray on close",
         TextKey::SettingsLaunchAtStartupLabel => "Launch at Windows startup",
+        TextKey::SettingsAppMenuLabel => "App menu",
+        TextKey::ActionAddToAppMenu => "Add to app menu",
+        TextKey::SettingsAppMenuAdded => "Added",
+        TextKey::SettingsAppMenuFailed => "Could not add to the app menu:",
+        TextKey::ErrorSecretStoreUnavailable => {
+            "No password manager is available. Install and unlock GNOME Keyring, KWallet, or KeePassXC."
+        }
+        TextKey::DriveErrorNotEmpty => "this folder already exists and is not empty",
+        TextKey::DriveErrorBusy => "in use by another NusaDisk",
+        TextKey::DriveErrorMountFailed => "The drive could not be mounted:",
         TextKey::SettingsBotsHint => {
             "Add 1–8 bots from @BotFather as read-only admins in the same Private Channel to speed up parallel downloads."
         }

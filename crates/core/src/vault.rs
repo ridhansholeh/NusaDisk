@@ -141,18 +141,20 @@ pub enum VaultError {
 /// `~/.local/share/NusaDisk`).
 #[cfg(target_os = "linux")]
 pub fn default_data_dir() -> PathBuf {
-    linux_dir("XDG_DATA_HOME", ".local/share")
+    xdg_home("XDG_DATA_HOME", ".local/share").join("NusaDisk")
 }
 
 /// Direktori cache default (`~/.cache/NusaDisk`).
 #[cfg(target_os = "linux")]
 pub fn default_cache_dir() -> PathBuf {
-    linux_dir("XDG_CACHE_HOME", ".cache")
+    xdg_home("XDG_CACHE_HOME", ".cache").join("NusaDisk")
 }
 
+/// Folder dasar XDG milik pengguna, misalnya `~/.local/share`.
+///
 /// Tanpa folder rumah, aplikasi berhenti: folder sementara dapat dibaca pengguna lain.
 #[cfg(target_os = "linux")]
-fn linux_dir(variable: &str, fallback: &str) -> PathBuf {
+pub fn xdg_home(variable: &str, fallback: &str) -> PathBuf {
     let home = std::env::home_dir().expect("no home directory");
     xdg_dir(std::env::var_os(variable), &home, fallback)
 }
@@ -164,7 +166,6 @@ fn xdg_dir(value: Option<OsString>, home: &Path, fallback: &str) -> PathBuf {
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| home.join(fallback))
-        .join("NusaDisk")
 }
 
 /// Direktori cache default (`%LOCALAPPDATA%\NusaDisk\cache`).

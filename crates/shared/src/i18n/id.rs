@@ -284,6 +284,16 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         }
         TextKey::SettingsMinimizeToTrayLabel => "Sembunyikan ke System Tray saat ditutup",
         TextKey::SettingsLaunchAtStartupLabel => "Jalankan bersama Windows",
+        TextKey::SettingsAppMenuLabel => "Menu aplikasi",
+        TextKey::ActionAddToAppMenu => "Tambahkan ke menu aplikasi",
+        TextKey::SettingsAppMenuAdded => "Sudah ditambahkan",
+        TextKey::SettingsAppMenuFailed => "Gagal menambahkan ke menu aplikasi:",
+        TextKey::ErrorSecretStoreUnavailable => {
+            "Tidak ada pengelola sandi yang bisa dipakai. Pasang dan buka GNOME Keyring, KWallet, atau KeePassXC."
+        }
+        TextKey::DriveErrorNotEmpty => "folder ini sudah ada dan tidak kosong",
+        TextKey::DriveErrorBusy => "sedang dipakai NusaDisk lain",
+        TextKey::DriveErrorMountFailed => "Drive gagal dipasang:",
         TextKey::SettingsBotsHint => {
             "Tambahkan 1–8 bot dari @BotFather sebagai admin hanya-baca di Private Channel yang sama untuk mempercepat unduhan paralel."
         }

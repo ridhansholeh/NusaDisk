@@ -45,9 +45,47 @@ fn request(on: bool) {
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | needed) };
 }
 
-/// ponytail: baru Windows; tambahkan IOKit (macOS) dan D-Bus (Linux) saat aplikasi
-/// dibangun untuk keduanya.
-#[cfg(not(target_os = "windows"))]
+/// Dikirim ke satu thread, supaya permintaan dan pembatalannya tidak saling mendahului.
+#[cfg(target_os = "linux")]
+fn request(on: bool) {
+    use std::sync::LazyLock;
+
+    use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
+    use async_channel::{Sender, unbounded};
+
+    static REQUESTS: LazyLock<Sender<bool>> = LazyLock::new(|| {
+        let (sender, receiver) = unbounded();
+        std::thread::spawn(move || {
+            async_io::block_on(async move {
+                let mut held = None;
+                while let Ok(on) = receiver.recv().await {
+                    let result = match (on, held.take()) {
+                        (true, None) => async {
+                            let options = InhibitOptions::default().set_reason("NusaDisk");
+                            let portal = InhibitProxy::new().await?;
+                            portal.inhibit(None, InhibitFlags::IDLE, options).await
+                        }
+                        .await
+                        .map(|request| held = Some(request)),
+                        (false, Some(request)) => request.close().await,
+                        (_, unchanged) => {
+                            held = unchanged;
+                            Ok(())
+                        }
+                    };
+                    if let Err(err) = result {
+                        tracing::warn!(%err, on, "failed to change the screen inhibitor");
+                    }
+                }
+            });
+        });
+        sender
+    });
+    let _ = REQUESTS.try_send(on);
+}
+
+/// ponytail: tambahkan IOKit saat aplikasi dibangun untuk macOS.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn request(_: bool) {}
 
 #[cfg(test)]

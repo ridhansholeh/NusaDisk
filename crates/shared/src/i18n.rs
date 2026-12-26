@@ -6,6 +6,8 @@
 
 mod en;
 mod id;
+#[cfg(target_os = "linux")]
+mod linux;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Context, Global, Window};
@@ -305,6 +307,14 @@ pub enum TextKey {
     SettingsReadOnlyMountHint,
     SettingsMinimizeToTrayLabel,
     SettingsLaunchAtStartupLabel,
+    SettingsAppMenuLabel,
+    ActionAddToAppMenu,
+    SettingsAppMenuAdded,
+    SettingsAppMenuFailed,
+    ErrorSecretStoreUnavailable,
+    DriveErrorNotEmpty,
+    DriveErrorBusy,
+    DriveErrorMountFailed,
     SettingsBotsHint,
     SettingsBotNamePlaceholder,
     SettingsBotTokenPlaceholder,
@@ -671,6 +681,14 @@ impl TextKey {
         Self::SettingsReadOnlyMountHint,
         Self::SettingsMinimizeToTrayLabel,
         Self::SettingsLaunchAtStartupLabel,
+        Self::SettingsAppMenuLabel,
+        Self::ActionAddToAppMenu,
+        Self::SettingsAppMenuAdded,
+        Self::SettingsAppMenuFailed,
+        Self::ErrorSecretStoreUnavailable,
+        Self::DriveErrorNotEmpty,
+        Self::DriveErrorBusy,
+        Self::DriveErrorMountFailed,
         Self::SettingsBotsHint,
         Self::SettingsBotNamePlaceholder,
         Self::SettingsBotTokenPlaceholder,
@@ -818,6 +836,10 @@ impl TextKey {
 
 /// Mengembalikan teks terlokalisasi untuk kombinasi `locale` dan `key`.
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
+    #[cfg(target_os = "linux")]
+    if let Some(text) = linux::linux_text(locale, key) {
+        return text;
+    }
     match locale {
         Locale::Id => translate_id(key),
         Locale::En => translate_en(key),

@@ -5070,6 +5070,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9099ded0b0743cfa2f5a3ac0794528a51f0f22fb340b74e0c1df2e33202c76e0"
+dependencies = [
+ "crossbeam-queue",
+ "futures-channel",
+ "futures-util",
+ "pastey 0.2.3",
+ "rustc-hash 2.1.5",
+ "serde",
+ "task-local",
+ "zbus 6.8.0",
+ "zruntime",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5933,6 +5950,7 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "image",
+ "ksni",
  "nusadisk-core",
  "nusadisk-explorer",
  "nusadisk-settings",
@@ -5943,8 +5961,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
  "winfsp",
+ "x11rb",
 ]
 
 [[package]]
@@ -5990,7 +6011,9 @@ dependencies = [
 name = "nusadisk-explorer"
 version = "0.1.1"
 dependencies = [
+ "ashpd 0.14.3",
  "async-channel",
+ "async-io",
  "cpal",
  "gpui-kit",
  "hayro",
@@ -5998,6 +6021,7 @@ dependencies = [
  "nusadisk-core",
  "nusadisk-shared",
  "rfd",
+ "tracing",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -8798,6 +8822,15 @@ name = "target-lexicon"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
+
+[[package]]
+name = "task-local"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2972044a9e5e448a506a7ff6f0d03b566d8ef4cd6918a58fc59835a0f8666626"
+dependencies = [
+ "pin-project-lite",
+]
 
 [[package]]
 name = "tauri-winrt-notification"

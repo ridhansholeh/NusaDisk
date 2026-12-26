@@ -14,6 +14,10 @@ use chacha20poly1305::{
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+/// Dikenali UI untuk diterjemahkan, karena galat engine tiba di sana sebagai teks.
+pub const SECRET_STORE_UNAVAILABLE: &str =
+    "no password manager is available; install and unlock GNOME Keyring, KWallet, or KeePassXC";
+
 /// Error yang dihasilkan saat memproteksi atau membuka rahasia via DPAPI.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SecurityError {
@@ -25,9 +29,7 @@ pub enum SecurityError {
     InvalidInput(String),
     #[error("DPAPI is only supported on Windows")]
     UnsupportedPlatform,
-    #[error(
-        "no password manager is available; install and unlock GNOME Keyring, KWallet, or KeePassXC"
-    )]
+    #[error("{}", SECRET_STORE_UNAVAILABLE)]
     SecretStoreUnavailable(String),
     #[error("the NusaDisk key is no longer in the password manager")]
     SecretKeyMissing,

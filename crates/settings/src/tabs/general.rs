@@ -7,6 +7,42 @@ use nusadisk_shared::{Locale, apply_nusadisk_theme, current_locale, set_locale};
 use crate::*;
 
 impl SettingsDialogView {
+    fn render_app_menu_row(
+        &self,
+        add: fn() -> Result<(), String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let added = matches!(self.app_menu_result, Some(Ok(())));
+        let label = if added {
+            TextKey::SettingsAppMenuAdded
+        } else {
+            TextKey::ActionAddToAppMenu
+        };
+        let error = self.app_menu_result.clone().and_then(Result::err);
+        v_flex()
+            .gap_1p5()
+            .child(settings_row(
+                tr(cx, TextKey::SettingsAppMenuLabel),
+                Button::new("settings-add-to-app-menu")
+                    .small()
+                    .outline()
+                    .cursor_pointer()
+                    .disabled(added)
+                    .label(tr(cx, label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.app_menu_result = Some(add());
+                        cx.notify();
+                    })),
+                cx,
+            ))
+            .children(error.map(|error| {
+                div().text_xs().text_color(cx.theme().danger).child(format!(
+                    "{} {error}",
+                    tr(cx, TextKey::SettingsAppMenuFailed)
+                ))
+            }))
+    }
+
     pub(crate) fn render_general_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = current_locale(cx);
         let is_dark = cx.theme().is_dark();
@@ -111,6 +147,10 @@ impl SettingsDialogView {
                             })),
                         cx,
                     ))
+                    .when_some(self.on_add_to_app_menu, |this, add| {
+                        this.child(settings_divider(cx))
+                            .child(self.render_app_menu_row(add, cx))
+                    })
                     .child(settings_divider(cx))
                     .child(
                         v_flex()

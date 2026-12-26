@@ -5,9 +5,28 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::div;
-use nusadisk_vfs::MountConfig;
+use nusadisk_shared::{Locale, t};
+use nusadisk_vfs::{MountConfig, VfsError};
 
 use super::*;
+
+/// Alasan drive gagal dipasang, dalam bahasa pengguna.
+pub(super) fn mount_error_text(locale: Locale, err: &VfsError) -> String {
+    let text = |key| t(locale, key);
+    match err {
+        VfsError::DriverMissing => text(TextKey::DriveStatusDriverMissing).to_owned(),
+        VfsError::MountPointNotEmpty(path) => {
+            format!("{}: {}", path.display(), text(TextKey::DriveErrorNotEmpty))
+        }
+        VfsError::MountPointBusy(path) => {
+            format!("{}: {}", path.display(), text(TextKey::DriveErrorBusy))
+        }
+        VfsError::MountFailed(reason) => {
+            format!("{} {reason}", text(TextKey::DriveErrorMountFailed))
+        }
+        err => err.to_string(),
+    }
+}
 
 impl NusaDiskShell {
     pub(super) fn is_drive_mounted(&self) -> bool {
