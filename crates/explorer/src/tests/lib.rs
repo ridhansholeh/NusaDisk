@@ -48,14 +48,18 @@ fn dropped_paths_from_own_drive_or_missing_are_filtered() {
     assert_eq!(mixed.valid_paths, vec![file.clone(), dir.clone()]);
     assert_eq!(mixed.rejected_self_drive_count, 0);
 
-    let own: Vec<PathBuf> = [r"Z:\a.txt", "z:/a.txt", r"\\?\Z:\a.txt", r"Z:\"]
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    for drive in ['Z', 'z'] {
-        let filtered = filter_dropped_paths(&own, Some(drive));
-        assert_eq!(filtered.valid_paths, Vec::<PathBuf>::new());
-        assert_eq!(filtered.rejected_self_drive_count, own.len());
+    // Huruf drive hanya dikenal di Windows.
+    #[cfg(windows)]
+    {
+        let own: Vec<PathBuf> = [r"Z:\a.txt", "z:/a.txt", r"\\?\Z:\a.txt", r"Z:\"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        for drive in ['Z', 'z'] {
+            let filtered = filter_dropped_paths(&own, Some(drive));
+            assert_eq!(filtered.valid_paths, Vec::<PathBuf>::new());
+            assert_eq!(filtered.rejected_self_drive_count, own.len());
+        }
     }
 
     assert_eq!(filter_dropped_paths(&[], None).valid_paths.len(), 0);
@@ -1063,13 +1067,16 @@ fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::T
     assert!(panel.read_with(cx, |p, _| p.drop_target.is_none()));
 
     // Drive virtual sendiri: ditolak dengan peringatan.
-    let own_drive = std::env::temp_dir().to_string_lossy().chars().next();
-    panel.update(cx, |p, cx| p.set_mounted_drive(own_drive, cx));
-    assert_eq!(drop_on(cx, "drop-sub").1, Vec::new());
-    assert!(panel.read_with(cx, |p, _| p.self_drive_warning));
-    panel.update(cx, |p, cx| p.set_mounted_drive(None, cx));
-    assert_eq!(drop_on(cx, "drop-sub").1, vec![id("sub")]);
-    assert!(!panel.read_with(cx, |p, _| p.self_drive_warning));
+    #[cfg(windows)]
+    {
+        let own_drive = std::env::temp_dir().to_string_lossy().chars().next();
+        panel.update(cx, |p, cx| p.set_mounted_drive(own_drive, cx));
+        assert_eq!(drop_on(cx, "drop-sub").1, Vec::new());
+        assert!(panel.read_with(cx, |p, _| p.self_drive_warning));
+        panel.update(cx, |p, cx| p.set_mounted_drive(None, cx));
+        assert_eq!(drop_on(cx, "drop-sub").1, vec![id("sub")]);
+        assert!(!panel.read_with(cx, |p, _| p.self_drive_warning));
+    }
 
     // Offline dan Sampah: tidak ada yang diantrekan.
     panel.update(cx, |p, cx| p.set_telegram_connected(false, cx));

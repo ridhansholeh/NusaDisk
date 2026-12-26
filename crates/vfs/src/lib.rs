@@ -11,12 +11,15 @@ mod read_file;
 #[cfg(target_os = "windows")]
 mod winfsp_fs;
 
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use nusadisk_core::telegram::TelegramError;
 use nusadisk_core::{DEFAULT_CACHE_LIMIT_BYTES, VaultReadHandle};
 use thiserror::Error;
+#[cfg(windows)]
 use tracing::info;
 
 pub use cache::{CacheStats, CachedBlockReader, DEFAULT_PREFETCH_BLOCKS};

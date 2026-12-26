@@ -2,7 +2,10 @@
 //! Entry point aplikasi desktop native **NusaDisk**.
 
 mod assets;
+#[cfg(target_os = "linux")]
+mod linux;
 mod shell;
+#[cfg(target_os = "windows")]
 mod tray;
 
 use gpui_kit::{
@@ -12,7 +15,11 @@ use gpui_kit::{
 use nusadisk_shared::{AppLocale, Locale, TextKey, apply_nusadisk_theme, t};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(target_os = "linux")]
+use crate::linux as platform;
 use crate::shell::NusaDiskShell;
+#[cfg(target_os = "windows")]
+use crate::tray as platform;
 
 fn main() {
     tracing_subscriber::fmt()
