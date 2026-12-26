@@ -1,6 +1,10 @@
 //! Manajemen siklus hidup vault NusaDisk (onboarding, lock/unlock via Master
 //! Passphrase atau Recovery Key, serta penyimpanan metadata di `vault_meta`).
 
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -133,7 +137,44 @@ pub enum VaultError {
     WrongRecoveryKey,
 }
 
+/// Direktori data lokal default NusaDisk (`%LOCALAPPDATA%\NusaDisk`, di Linux
+/// `~/.local/share/NusaDisk`).
+#[cfg(target_os = "linux")]
+pub fn default_data_dir() -> PathBuf {
+    linux_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// Direktori cache default (`~/.cache/NusaDisk`).
+#[cfg(target_os = "linux")]
+pub fn default_cache_dir() -> PathBuf {
+    linux_dir("XDG_CACHE_HOME", ".cache")
+}
+
+/// Tanpa folder rumah, aplikasi berhenti: folder sementara dapat dibaca pengguna lain.
+#[cfg(target_os = "linux")]
+fn linux_dir(variable: &str, fallback: &str) -> PathBuf {
+    let home = std::env::home_dir().expect("no home directory");
+    xdg_dir(std::env::var_os(variable), &home, fallback)
+}
+
+/// Aturan XDG: nilai kosong atau relatif dianggap tidak ada.
+#[cfg(target_os = "linux")]
+fn xdg_dir(value: Option<OsString>, home: &Path, fallback: &str) -> PathBuf {
+    value
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
+        .join("NusaDisk")
+}
+
+/// Direktori cache default (`%LOCALAPPDATA%\NusaDisk\cache`).
+#[cfg(not(target_os = "linux"))]
+pub fn default_cache_dir() -> PathBuf {
+    default_data_dir().join("cache")
+}
+
 /// Direktori data lokal default NusaDisk (`%LOCALAPPDATA%\NusaDisk`).
+#[cfg(not(target_os = "linux"))]
 pub fn default_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

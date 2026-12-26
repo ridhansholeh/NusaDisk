@@ -363,3 +363,23 @@ fn ewma_speed_calculation_smooths_samples() {
     // Durasi nol tidak membagi dengan nol.
     assert_eq!(compute_ewma_speed_bps(second, 1024, Duration::ZERO), second);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn data_folder_is_private_on_linux() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = std::env::temp_dir().join(format!("nusadisk-engine-mode-{}", Uuid::now_v7()));
+    let new = parent.join("baru");
+    let old = parent.join("lama");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for dir in [new, old] {
+        let mut engine = EngineHandle::start_with_data_dir(dir.clone()).expect("engine starts");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", dir.display());
+        engine.shutdown();
+    }
+    let _ = std::fs::remove_dir_all(&parent);
+}

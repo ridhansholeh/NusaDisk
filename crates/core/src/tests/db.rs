@@ -1015,3 +1015,16 @@ fn vault_stats_partially_purged_packfile_does_not_underflow() {
         }
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn database_copy_in_the_shared_temp_folder_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dest = std::env::temp_dir().join(format!("nusadisk-vacuum-{}.db", uuid::Uuid::now_v7()));
+    let db = VaultDb::open_in_memory().unwrap();
+    db.vacuum_into(&dest).unwrap();
+    let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    std::fs::remove_file(&dest).unwrap();
+    assert_eq!(mode, 0o600);
+}

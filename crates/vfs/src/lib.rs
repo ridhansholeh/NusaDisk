@@ -36,10 +36,8 @@ pub const DEFAULT_VOLUME_LABEL: &str = "NusaDisk — Telegram Vault";
 /// Huruf drive default di Windows.
 pub const DEFAULT_DRIVE_LETTER: char = 'Z';
 
-/// Direktori default cache LRU terenkripsi (`%LOCALAPPDATA%\NusaDisk\cache`).
-pub fn default_cache_dir() -> PathBuf {
-    nusadisk_core::vault::default_data_dir().join("cache")
-}
+/// Direktori default cache LRU terenkripsi.
+pub use nusadisk_core::vault::default_cache_dir;
 
 /// Status siklus hidup virtual drive.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

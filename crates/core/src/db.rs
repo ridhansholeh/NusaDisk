@@ -595,6 +595,17 @@ impl VaultDb {
         if dest_path.exists() {
             let _ = std::fs::remove_file(dest_path);
         }
+        // `/tmp` dipakai bersama; SQLite mempertahankan izin file kosong ini.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dest_path)
+                .map_err(|_| DbError::InvalidData("vacuum_into path"))?;
+        }
         let path_str = dest_path
             .to_str()
             .ok_or(DbError::InvalidData("vacuum_into path"))?;
