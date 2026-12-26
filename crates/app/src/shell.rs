@@ -41,10 +41,23 @@ use nusadisk_vfs::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::tray::{
-    TrayAction, TrayController, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
-    open_https_url_in_browser, open_path_in_windows, show_window_hwnd,
+use crate::platform::{
+    TrayController, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
+    open_https_url_in_browser, open_path, show_window_hwnd,
 };
+
+/// Aksi yang dikirim dari ikon/menu System Tray ke shell GPUI.
+#[cfg_attr(
+    target_os = "linux",
+    expect(dead_code, reason = "tray belum ada di Linux")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    ShowWindow,
+    ToggleMount,
+    ToggleTransfers,
+    Quit,
+}
 
 /// Tindakan yang memutus drive virtual.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,7 +138,7 @@ impl NusaDiskShell {
                 if let Ok(db) = VaultDb::open(read_handle.db_path())
                     && let Ok(Some(rel)) = build_virtual_path_for_node(&db, &node_id)
                 {
-                    open_path_in_windows(&PathBuf::from(format!("{letter}:\\{rel}")));
+                    open_path(&PathBuf::from(format!("{letter}:\\{rel}")));
                 }
             }));
             let read_handle = engine.read_handle();

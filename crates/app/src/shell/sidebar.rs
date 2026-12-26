@@ -321,9 +321,7 @@ impl NusaDiskShell {
                                     tr(cx, TextKey::ActionOpenDrive)
                                 ))
                                 .on_click(move |_, _, _| {
-                                    open_path_in_windows(&PathBuf::from(format!(
-                                        "{drive_letter}:\\"
-                                    )));
+                                    open_path(&PathBuf::from(format!("{drive_letter}:\\")));
                                 }),
                         )
                     })

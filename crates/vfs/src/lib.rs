@@ -11,12 +11,15 @@ mod read_file;
 #[cfg(target_os = "windows")]
 mod winfsp_fs;
 
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use nusadisk_core::telegram::TelegramError;
 use nusadisk_core::{DEFAULT_CACHE_LIMIT_BYTES, VaultReadHandle};
 use thiserror::Error;
+#[cfg(windows)]
 use tracing::info;
 
 pub use cache::{CacheStats, CachedBlockReader, DEFAULT_PREFETCH_BLOCKS};
@@ -33,10 +36,8 @@ pub const DEFAULT_VOLUME_LABEL: &str = "NusaDisk — Telegram Vault";
 /// Huruf drive default di Windows.
 pub const DEFAULT_DRIVE_LETTER: char = 'Z';
 
-/// Direktori default cache LRU terenkripsi (`%LOCALAPPDATA%\NusaDisk\cache`).
-pub fn default_cache_dir() -> PathBuf {
-    nusadisk_core::vault::default_data_dir().join("cache")
-}
+/// Direktori default cache LRU terenkripsi.
+pub use nusadisk_core::vault::default_cache_dir;
 
 /// Status siklus hidup virtual drive.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

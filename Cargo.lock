@@ -5925,6 +5925,7 @@ version = "0.1.1"
 dependencies = [
  "argon2",
  "async-channel",
+ "async-io",
  "base64 0.23.1",
  "blake2",
  "blake3",
@@ -5938,6 +5939,7 @@ dependencies = [
  "image",
  "md5",
  "mime_guess",
+ "oo7",
  "rand 0.9.5",
  "reqwest",
  "ring",

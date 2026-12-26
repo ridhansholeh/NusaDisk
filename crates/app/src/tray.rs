@@ -8,16 +8,9 @@ use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/nusadisk-256.png");
+use crate::shell::TrayAction;
 
-/// Aksi yang dikirim dari ikon/menu System Tray ke shell GPUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    ShowWindow,
-    ToggleMount,
-    ToggleTransfers,
-    Quit,
-}
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/nusadisk-256.png");
 
 /// Pengontrol ikon dan menu konteks System Tray Windows.
 pub struct TrayController {
@@ -134,7 +127,6 @@ fn load_tray_icon() -> Result<Icon, String> {
 }
 
 /// Mengambil HWND native dari `gpui_kit::Window` di Windows.
-#[cfg(target_os = "windows")]
 pub fn extract_hwnd(window: &gpui_kit::Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -144,16 +136,10 @@ pub fn extract_hwnd(window: &gpui_kit::Window) -> Option<isize> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn extract_hwnd(_window: &gpui_kit::Window) -> Option<isize> {
-    None
-}
-
 /// Menyembunyikan jendela ke System Tray tanpa menutup proses.
 ///
 /// Mengembalikan `true` apabila jendela sedang dalam keadaan *maximized*
 /// sebelum disembunyikan agar dapat dipulihkan dengan ukuran semula.
-#[cfg(target_os = "windows")]
 pub fn hide_window_hwnd(hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_HIDE, ShowWindowAsync};
     let raw = hwnd as *mut core::ffi::c_void;
@@ -166,18 +152,12 @@ pub fn hide_window_hwnd(hwnd: isize) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn hide_window_hwnd(_hwnd: isize) -> bool {
-    false
-}
-
 /// Menampilkan kembali jendela yang disembunyikan ke System Tray dan memfokuskannya,
 /// sambil mempertahankan status *maximized* apabila sebelumnya dimaksimalkan.
 ///
 /// **Penting**: harus dipanggil di luar borrow aktif GPUI `App` karena
 /// `ShowWindow` dan `SetForegroundWindow` memicu dispatch `WndProc` sinkron
 /// yang dapat menyebabkan error `RefCell already borrowed`.
-#[cfg(target_os = "windows")]
 pub fn show_window_hwnd(hwnd: isize, was_maximized: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsIconic, IsZoomed, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, ShowWindow,
@@ -195,12 +175,8 @@ pub fn show_window_hwnd(hwnd: isize, was_maximized: bool) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn show_window_hwnd(_hwnd: isize, _was_maximized: bool) {}
-
 /// Membuka folder drive (`Z:\`) atau file di aplikasi default Windows (VLC/MPV/dll.).
-#[cfg(target_os = "windows")]
-pub fn open_path_in_windows(path: &Path) {
+pub fn open_path(path: &Path) {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let target = path.to_string_lossy().into_owned();
@@ -210,11 +186,7 @@ pub fn open_path_in_windows(path: &Path) {
         .spawn();
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn open_path_in_windows(_path: &Path) {}
-
 /// Membuka URL HTTPS di browser default Windows (divalidasi skema `https://`).
-#[cfg(target_os = "windows")]
 pub fn open_https_url_in_browser(url: &str) {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -227,11 +199,7 @@ pub fn open_https_url_in_browser(url: &str) {
         .spawn();
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn open_https_url_in_browser(_url: &str) {}
-
 /// Menulis atau menghapus entri auto-start `NusaDisk` di `HKCU\...\Run`.
-#[cfg(target_os = "windows")]
 pub fn apply_launch_at_startup(enabled: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -290,9 +258,4 @@ pub fn apply_launch_at_startup(enabled: bool) -> Result<(), String> {
         RegCloseKey(hkey);
     }
     result
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn apply_launch_at_startup(_enabled: bool) -> Result<(), String> {
-    Ok(())
 }

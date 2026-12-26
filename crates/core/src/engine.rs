@@ -97,6 +97,18 @@ pub struct EngineHandle {
     worker_thread: Option<JoinHandle<()>>,
 }
 
+/// Nama file di `vault.db` tidak terenkripsi, jadi foldernya hanya untuk pemiliknya.
+#[cfg(target_os = "linux")]
+fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
 impl EngineHandle {
     /// Menjalankan runtime Tokio multi-thread di thread khusus bernama
     /// `nusadisk-core-rt` menggunakan direktori data default `%LOCALAPPDATA%\NusaDisk`.
@@ -113,6 +125,8 @@ impl EngineHandle {
         data_dir: PathBuf,
         kdf_params: KdfParams,
     ) -> Result<Self, EngineError> {
+        #[cfg(target_os = "linux")]
+        make_private_dir(&data_dir).map_err(EngineError::RuntimeInit)?;
         let (command_tx, command_rx) = bounded(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = unbounded();
 

@@ -17,13 +17,14 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  LIBCLANG_PATH: C:\Program Files\LLVM\bin
-  WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
 
 jobs:
   windows-check:
     name: Build & Test (Windows)
     runs-on: windows-latest
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      WINFSP_MSI_URL: https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi
 
     steps:
       - name: Checkout repository
@@ -50,6 +51,40 @@ jobs:
           if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) {
             choco install llvm -y --no-progress
           }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        shell: bash
+        run: cargo clippy --config 'profile.dev.package."*".opt-level=0' --workspace --all-targets --no-deps -- -D warnings
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --config 'profile.dev.package."*".opt-level=0' --workspace
+
+  linux-check:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ clang pkg-config \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libasound2-dev libvulkan1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

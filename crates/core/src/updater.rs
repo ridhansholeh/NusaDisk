@@ -58,7 +58,9 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
 
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.minisig";
+#[cfg(windows)]
 const INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E9A3F64-4F2B-4E1A-9D8C-7B2C1F5A0E31}_is1";
+#[cfg(windows)]
 const INSTALLER_MARKER_FILE: &str = ".installed";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
