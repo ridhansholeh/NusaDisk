@@ -586,6 +586,20 @@ impl FuseFs {
     }
 }
 
+/// `true` bila `command_line` (isi `/proc/<pid>/cmdline`) milik pembuat thumbnail
+/// manajer file. Dilihat dari nama programnya, bukan dari nama file yang dibuka.
+fn is_thumbnailer(command_line: &[u8]) -> bool {
+    let mut args = command_line.split(|byte| *byte == 0).map(|arg| {
+        let name = arg.rsplit(|byte| *byte == b'/').next();
+        String::from_utf8_lossy(name.unwrap_or_default())
+    });
+    let program = args.next().unwrap_or_default();
+    // KDE menjalankannya sebagai plugin: `kioslave5 …/kio/thumbnail.so`.
+    program.contains("thumb")
+        || program == "tumblerd"
+        || args.next().is_some_and(|plugin| plugin == "thumbnail.so")
+}
+
 fn answer(result: DriveResult<()>, reply: ReplyEmpty) {
     match result {
         Ok(()) => reply.ok(),
@@ -688,12 +702,19 @@ impl Filesystem for FuseFs {
 
     fn open(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        // Setiap thumbnail mengunduh seluruh filenya, dan salinannya disimpan manajer
+        // file tanpa enkripsi.
+        if std::fs::read(format!("/proc/{}/cmdline", req.pid()))
+            .is_ok_and(|command_line| is_thumbnailer(&command_line))
+        {
+            return reply.error(Errno::EACCES);
+        }
         let opened = if OFlags::from_bits_retain(flags.0 as u32).contains(OFlags::TRUNC) {
             self.open_emptied(ino)
         } else {

@@ -46,6 +46,31 @@ fn drive_errors_become_linux_errors() {
     }
 }
 
+#[test]
+fn recognizes_thumbnailers_by_their_program() {
+    let is = |args: &[&str]| is_thumbnailer((args.join("\0") + "\0").as_bytes());
+    let plugin = "/usr/lib/x86_64-linux-gnu/qt5/plugins/kf5/kio/thumbnail.so";
+    for args in [
+        &["/usr/bin/gdk-pixbuf-thumbnailer", "-s", "256"][..],
+        &["/usr/libexec/kf5/kioslave5", plugin, "thumbnail"],
+        &["/usr/lib/tumbler-1/tumblerd"],
+    ] {
+        assert!(is(args), "{args:?}");
+    }
+    for args in [
+        &["/usr/bin/eog", "/home/u/NusaDisk/thumb.jpg"][..],
+        &["cat", "/home/u/NusaDisk/thumbnail.so.txt"],
+        &[
+            "/usr/libexec/kf5/kioslave5",
+            "/usr/plugins/kio/file.so",
+            "file",
+        ],
+        &[],
+    ] {
+        assert!(!is(args), "{args:?}");
+    }
+}
+
 /// Vault sementara beserta drive-nya, dipakai lewat API file Linux biasa.
 struct Rig {
     dir: PathBuf,
@@ -902,6 +927,25 @@ fn the_app_notices_a_drive_released_by_another_program() {
 
     vfs.mount(&config, rig.engine.read_handle()).unwrap();
     vfs.unmount();
+    rig.finish();
+}
+
+#[test]
+#[ignore = "butuh /dev/fuse: cargo test -p nusadisk-vfs -- --ignored"]
+fn thumbnailers_cannot_read_files() {
+    let (rig, telegram) = Rig::unlocked("thumbnail");
+    let host = rig.mount(false, u64::MAX);
+    let photo = rig.root.join("thumb.jpg");
+    fs::write(&photo, b"isi foto").unwrap();
+    rig.settle(&telegram);
+
+    let thumbnailer = rig.dir.join("uji-thumbnailer");
+    fs::copy("/bin/cat", &thumbnailer).unwrap();
+    let read_with = |program: &Path| Command::new(program).arg(&photo).output().unwrap();
+    assert_eq!(read_with(Path::new("/bin/cat")).stdout, b"isi foto");
+    let refused = read_with(&thumbnailer);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    host.unmount();
     rig.finish();
 }
 
