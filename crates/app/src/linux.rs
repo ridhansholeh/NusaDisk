@@ -11,6 +11,7 @@ use async_channel::{Receiver, Sender, unbounded};
 use ksni::blocking::TrayMethods as _;
 use ksni::menu::StandardItem;
 use nusadisk_core::vault::xdg_home;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
 
 use crate::shell::TrayAction;
@@ -178,9 +179,33 @@ fn activation_token() -> std::sync::MutexGuard<'static, Option<String>> {
 /// Memunculkan jendela di depan, termasuk yang sedang diminimalkan.
 pub fn activate_window(window: &gpui_kit::Window) {
     let token = activation_token().take();
-    if token.is_none_or(|token| wayland::activate(window, token).is_none()) {
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Xcb(handle) = handle.as_raw()
+    {
+        if let Err(err) = activate_x11(handle.window.get()) {
+            warn!(%err, "failed to show the window");
+        }
+    } else if token.is_none_or(|token| wayland::activate(window, token).is_none()) {
         window.activate_window();
     }
+}
+
+/// GPUI meminta atas nama aplikasi, yang ditolak KWin selagi jendela lain dipakai.
+fn activate_x11(window: u32) -> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+
+    /// Asal permintaan menurut EWMH: tindakan langsung pengguna.
+    const FROM_USER: u32 = 2;
+
+    let (connection, screen) = x11rb::connect(None)?;
+    let root = connection.setup().roots[screen].root;
+    let active = connection.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
+    let active = active.reply()?.atom;
+    let message = ClientMessageEvent::new(32, window, active, [FROM_USER, 0, 0, 0, 0]);
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    connection.send_event(false, root, mask, message)?.check()?;
+    Ok(())
 }
 
 /// Di Wayland, jendela hanya bisa muncul dengan token milik panel yang diklik.
@@ -213,7 +238,7 @@ mod wayland {
 
     delegate_noop!(State: ignore XdgActivationV1);
 
-    /// `None` di X11, atau bila compositor tidak mendukungnya.
+    /// `None` bila compositor tidak mendukungnya.
     pub fn activate(window: &Window, token: String) -> Option<()> {
         let display = window.display_handle().ok()?;
         let handle = HasWindowHandle::window_handle(window).ok()?;

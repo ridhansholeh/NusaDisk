@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 raw-window-handle.workspace = true
 wayland-client = { version = "0.31", features = ["system"] }
+x11rb = { version = "0.13", default-features = false }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(windows)'.dependencies]
