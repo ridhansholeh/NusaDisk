@@ -758,9 +758,10 @@ fn unmounting_keeps_open_files() {
     for copy in &mut copies {
         copy.write_all(b"separuh").unwrap();
     }
+    // Jendela aplikasi ikut menunggu, jadi file yang masih terbuka tidak ditunggu.
     let started = Instant::now();
     host.unmount();
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!rig.db.is_being_written(&id).unwrap());
     assert!(open.write_all(b"terlambat").is_err());
 
@@ -780,6 +781,39 @@ fn unmounting_keeps_open_files() {
     let expected = [&bytes[..], b" lagi dan lagi"].concat();
     assert!(fs::read(&path).unwrap() == expected);
     assert_eq!(rig.trash(), [version("lama.bin", 8)]);
+    host.unmount();
+    rig.finish();
+}
+
+#[test]
+#[ignore = "butuh /dev/fuse: cargo test -p nusadisk-vfs -- --ignored"]
+fn a_file_replaced_while_being_written_is_kept() {
+    let (rig, _telegram) = Rig::unlocked("timpa");
+    let host = rig.mount(false, u64::MAX);
+    let at = |name: &str| rig.root.join(name);
+    let replace = |name: &str| {
+        fs::write(at("pengganti"), b"pengganti").unwrap();
+        fs::rename(at("pengganti"), at(name)).unwrap();
+    };
+
+    let mut writer = File::create(at("hasil.txt")).unwrap();
+    writer.write_all(b"setengah").unwrap();
+    replace("hasil.txt");
+    writer.write_all(b" lagi").unwrap();
+    drop(writer);
+    assert_eq!(fs::read(at("hasil.txt")).unwrap(), b"pengganti");
+    wait_until("yang ditimpa utuh di Sampah", || {
+        rig.trash() == [version("hasil.txt", 13)]
+    });
+    rig.clear_trash();
+
+    // File yang masih kosong saat ditimpa dibuang begitu ditutup.
+    let mut writer = File::create(at("kosong.txt")).unwrap();
+    replace("kosong.txt");
+    writer.write_all(b"terlambat").unwrap();
+    drop(writer);
+    wait_until("file kosong dibuang", || rig.trash().is_empty());
+    assert_eq!(fs::read(at("kosong.txt")).unwrap(), b"pengganti");
     host.unmount();
     rig.finish();
 }

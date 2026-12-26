@@ -497,7 +497,7 @@ impl VaultDb {
     }
 
     /// Mengambil satu node (aktif maupun di sampah) berdasarkan `node_id`.
-    pub(super) fn get_node_any(&self, node_id: &str) -> Result<Option<NodeRecord>, DbError> {
+    pub fn get_node_any(&self, node_id: &str) -> Result<Option<NodeRecord>, DbError> {
         self.conn
             .query_row(
                 "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at

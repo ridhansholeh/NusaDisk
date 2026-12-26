@@ -38,6 +38,13 @@ fn only_an_empty_folder_becomes_the_drive() {
 }
 
 #[test]
+fn another_mount_is_never_covered() {
+    // `/proc` selalu berupa pemasangan milik sistem.
+    let refused = VfsError::MountPointBusy(PathBuf::from("/proc"));
+    assert_eq!(prepare(Path::new("/proc")).err(), Some(refused));
+}
+
+#[test]
 fn a_covered_drive_is_still_attached() {
     let mounts = concat!(
         "43 22 0:53 / /mnt/dua rw - fuse.nusadisk NusaDisk rw\n",

@@ -305,7 +305,7 @@ impl Drive {
         let fresh = handle
             .node_id
             .as_deref()
-            .and_then(|id| self.db().ok()?.get_node(id).ok()?);
+            .and_then(|id| self.db().ok()?.get_node_any(id).ok()?);
         let (size, created_at, modified_at) = fresh.map_or(
             (handle.size_bytes, handle.created_at, handle.modified_at),
             |n| (n.size_bytes, n.created_at, n.modified_at),
@@ -354,7 +354,8 @@ impl Drive {
         let size = match &staged {
             Some(file) => file.size(),
             None => {
-                let node = self.db()?.get_node(node_id).map_err(io_error)?;
+                // Yang sudah dihapus tetap terbaca utuh sampai handle-nya ditutup.
+                let node = self.db()?.get_node_any(node_id).map_err(io_error)?;
                 node.map_or(handle.size_bytes, |node| node.size_bytes)
             }
         };
@@ -446,7 +447,8 @@ impl Drive {
     }
 
     /// Memindahkan atau mengganti nama item; `replaced` adalah file atau folder
-    /// kosong yang ditimpa.
+    /// kosong yang ditimpa. Mengembalikan ID file tertimpa yang tidak perlu ke
+    /// Sampah, untuk dibuang pemanggil lewat [`Self::discard`].
     pub(crate) fn rename(
         &self,
         db: &mut VaultDb,
@@ -454,13 +456,18 @@ impl Drive {
         parent: Option<String>,
         name: &str,
         replaced: Option<NodeRecord>,
-    ) -> DriveResult<()> {
+    ) -> DriveResult<Option<String>> {
         let replaced = match replaced {
             Some(folder) if folder.kind == NodeKind::Folder => {
                 self.trash(db, true, &folder.id)?;
                 None
             }
             replaced => replaced,
+        };
+        // Misalnya wadah kosong yang dibuat Windows untuk `ReplaceFile`.
+        let disposable = match &replaced {
+            Some(old) if self.is_disposable(db, old)? => Some(old.id.clone()),
+            _ => None,
         };
         // Pindah tanpa ganti nama: pertahankan nama asli seperti "Foto:2026",
         // yang di Windows tampil sebagai "Foto_2026".
@@ -481,23 +488,13 @@ impl Drive {
             DbError::MoveIntoDescendant(_) => DriveError::IntoItself,
             err => io_error(err),
         })?;
-        // Wadah kosong yang dibuat Windows untuk `ReplaceFile` tidak perlu ke Sampah.
-        if let Some(old) = replaced
-            && (old.size_bytes == 0 || is_temp_name(&old.name))
-            && db.awaits_first_upload(&old.id).map_err(io_error)?
-        {
-            self.read_handle
-                .staging()
-                .discard(db, &old.id, unix_now())
-                .map_err(io_error)?;
-        }
         if let Some(before) = before.filter(|node| node.kind != NodeKind::Folder) {
             self.name_taken(db, &(parent, name.to_owned()), node_id)?;
             let mut replacements = self.replacements.lock().map_err(io_error)?;
             replacements.left(&(before.parent_id, before.name), node_id);
         }
         self.read_handle.notify_drive_changed();
-        Ok(())
+        Ok(disposable)
     }
 
     pub(crate) fn delete(&self, handle: &Handle) -> DriveResult<()> {
@@ -861,7 +858,6 @@ impl Drive {
 
     /// Apakah file belum pernah terunggah dan tidak berisi apa pun yang perlu
     /// disimpan.
-    #[cfg(target_os = "linux")]
     pub(crate) fn is_disposable(&self, db: &VaultDb, node: &NodeRecord) -> DriveResult<bool> {
         if !db.awaits_first_upload(&node.id).map_err(io_error)? {
             return Ok(false);
@@ -872,7 +868,6 @@ impl Drive {
     }
 
     /// Membuang file yang belum pernah terunggah, tanpa lewat Sampah.
-    #[cfg(target_os = "linux")]
     pub(crate) fn discard(&self, db: &mut VaultDb, node_id: &str) -> DriveResult<()> {
         self.read_handle
             .staging()

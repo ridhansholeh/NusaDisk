@@ -179,7 +179,7 @@ pub enum VfsError {
     VaultNotReady,
     #[error("{} already exists and is not an empty folder", .0.display())]
     MountPointNotEmpty(PathBuf),
-    #[error("{} is already in use by another NusaDisk process", .0.display())]
+    #[error("{} is already in use by NusaDisk or another drive", .0.display())]
     MountPointBusy(PathBuf),
     #[cfg_attr(target_os = "linux", error("the drive could not be mounted: {0}"))]
     #[cfg_attr(not(target_os = "linux"), error("WinFsp mount failed: {0}"))]

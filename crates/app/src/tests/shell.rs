@@ -37,7 +37,7 @@ fn mount_errors_are_translated() {
     );
     assert_eq!(
         text(Locale::Id, &busy),
-        "/home/u/NusaDisk: sedang dipakai NusaDisk lain"
+        "/home/u/NusaDisk: sudah dipakai NusaDisk atau drive lain"
     );
     assert_eq!(
         text(Locale::Id, &failed),

@@ -12,8 +12,8 @@ use fuser::{
     BackgroundSession, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
     INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL, SetAttr,
-    TimeOrNow, WriteFlags,
+    ReplyOpen, ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL,
+    SessionUnmounter, SetAttr, TimeOrNow, WriteFlags,
 };
 use nusadisk_core::VaultReadHandle;
 use nusadisk_core::db::{NodeKind, NodeRecord, VaultDb};
@@ -563,8 +563,18 @@ impl FuseFs {
                 _ => Some(other),
             },
         };
-        self.drive
-            .rename(&mut db, &node.id, new_parent, new_name, replaced)
+        let disposable = self
+            .drive
+            .rename(&mut db, &node.id, new_parent, new_name, replaced)?;
+        match disposable {
+            Some(id) if self.open_files(&id).is_empty() => self.drive.discard(&mut db, &id),
+            Some(id) => {
+                // Aplikasi masih memakai isinya.
+                lock(&self.discard_on_close).insert(id);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     fn list_folder(&self, ino: INodeNo) -> DriveResult<FileHandle> {
@@ -878,6 +888,7 @@ impl Filesystem for FuseFs {
 pub(crate) struct MountedHost {
     root: PathBuf,
     session: BackgroundSession,
+    unmounter: SessionUnmounter,
     drive: Arc<Drive>,
     gate: Arc<RwLock<()>>,
     files: Arc<OpenFiles>,
@@ -926,8 +937,8 @@ impl MountedHost {
         ];
         options.acl = SessionACL::Owner;
         options.n_threads = Some(THREADS);
-        let session = Session::new(fs, config.root(), &options)
-            .and_then(Session::spawn)
+        let (unmounter, session) = Session::new(fs, config.root(), &options)
+            .and_then(|mut session| Ok((session.unmount_callable(), session.spawn()?)))
             .map_err(|err| VfsError::MountFailed(err.to_string()))?;
         info!(
             root = %config.root().display(),
@@ -937,6 +948,7 @@ impl MountedHost {
         Ok(Self {
             root: config.root().to_owned(),
             session,
+            unmounter,
             drive,
             gate,
             files,
@@ -948,13 +960,20 @@ impl MountedHost {
         mount_point::is_attached(&self.root).unwrap_or(true)
     }
 
-    pub(crate) fn unmount(self) {
+    pub(crate) fn unmount(mut self) {
         self.drive.stop();
-        // Gagal dengan `EBUSY` bila aplikasi lain masih memegang file: drive sudah
-        // lepas, tetapi `FuseFs` baru hilang setelah file itu ditutup.
-        if let Err(err) = self.session.umount_and_join() {
-            warn!(?err, "the drive is still in use after it was released");
+        if let Err(err) = self.unmounter.unmount() {
+            warn!(?err, "the drive could not be released");
         }
+        // Drive sudah lepas, tetapi `FuseFs` baru hilang setelah aplikasi lain menutup
+        // semua filenya. `fuser` menunggunya sampai 5 detik, dan pemanggil di sini
+        // adalah thread UI.
+        let session = self.session;
+        std::thread::spawn(move || {
+            if let Err(err) = session.umount_and_join() {
+                warn!(?err, "the drive is still in use after it was released");
+            }
+        });
         // Menunggu tulisan yang masih berjalan; yang baru sudah ditolak.
         let _idle = self.gate.write();
         // Suntingan pada file lama disimpan, seolah-olah aplikasinya sudah menutup.

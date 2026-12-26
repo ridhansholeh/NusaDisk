@@ -50,6 +50,13 @@ pub(crate) fn prepare(path: &Path) -> Result<Folder, VfsError> {
             _ => return Err(VfsError::MountPointBusy(path.clone())),
         }
     }
+    // Drive di atas pemasangan program lain akan menutupi isinya.
+    if mounts_at(&mountinfo().map_err(io_error)?, path)
+        .next()
+        .is_some()
+    {
+        return Err(VfsError::MountPointBusy(path.clone()));
+    }
     let kind = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata.file_type(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

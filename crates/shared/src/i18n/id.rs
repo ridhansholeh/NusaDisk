@@ -292,7 +292,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
             "Tidak ada pengelola sandi yang bisa dipakai. Pasang dan buka GNOME Keyring, KWallet, atau KeePassXC."
         }
         TextKey::DriveErrorNotEmpty => "folder ini sudah ada dan tidak kosong",
-        TextKey::DriveErrorBusy => "sedang dipakai NusaDisk lain",
+        TextKey::DriveErrorBusy => "sudah dipakai NusaDisk atau drive lain",
         TextKey::DriveErrorMountFailed => "Drive gagal dipasang:",
         TextKey::SettingsBotsHint => {
             "Tambahkan 1–8 bot dari @BotFather sebagai admin hanya-baca di Private Channel yang sama untuk mempercepat unduhan paralel."
