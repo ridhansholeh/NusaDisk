@@ -47,12 +47,12 @@ Download the latest release from the [Releases](https://github.com/ridhansholeh/
 1. Download `NusaDisk-<version>-windows-x64-setup.exe`.
 2. Run the installer (defaults to **per-user** at `%LOCALAPPDATA%\Programs\NusaDisk` — no UAC prompt on auto-update).
 3. LGPL `ffmpeg.exe` is bundled automatically for video thumbnails and in-app playback.
-4. If the **WinFsp** driver is missing, the installer offers an optional checkbox to download and launch the official WinFsp MSI.
+4. If the **WinFsp** driver is missing or older than 2.2, the installer offers an optional checkbox to download and launch the official WinFsp MSI.
 
 ### Option 2 — Portable ZIP
 1. Download `NusaDisk-<version>-windows-x64-portable.zip`.
 2. Extract to any folder (includes `nusadisk.exe`, LGPL `ffmpeg.exe`, and license notices).
-3. Launch `nusadisk.exe`. Install [WinFsp](https://winfsp.dev/rel/) to enable mounting `Z:\`.
+3. Launch `nusadisk.exe`. Install [WinFsp](https://winfsp.dev/rel/) 2.2 or newer to enable mounting `Z:\`; older versions have known security vulnerabilities.
 
 ## Linux Installation
 

@@ -1895,7 +1895,8 @@ pub(super) async fn run_engine_loop(
                 match res {
                     Ok(Ok(())) => {
                         let _ = emit(&event_tx, EngineEvent::PassphraseChanged).await;
-                        ctx.spawn_backup_now(false, &internal_tx, &event_tx).await;
+                        // Cadangan lama masih bisa dibuka dengan passphrase lama.
+                        ctx.spawn_backup_now(true, &internal_tx, &event_tx).await;
                     }
                     Ok(Err(err)) => {
                         let _ = emit(

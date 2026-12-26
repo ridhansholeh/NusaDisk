@@ -1,4 +1,6 @@
 use super::*;
+use image::ImageError;
+use image::error::{LimitError, LimitErrorKind};
 
 #[test]
 fn classifies_files_by_extension_before_mime() {
@@ -55,6 +57,19 @@ fn decodes_to_bgra_rotates_clockwise_and_shrinks_oversized_images() {
     assert_eq!((size.width.0, size.height.0), (MAX_TEXTURE_SIDE as i32, 2));
 
     assert!(decode_image(b"bukan gambar").is_err());
+}
+
+#[test]
+fn refuses_images_that_need_too_much_memory() {
+    // BMP 24 bit 20.000 x 20.000: isinya 1,2 GB, padahal filenya hanya 54 byte.
+    let side = 20_000u32.to_le_bytes();
+    let mut bmp = b"BM\x36\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
+    bmp.extend([side, side].concat());
+    bmp.extend([1, 0, 24, 0]);
+    bmp.resize(54, 0);
+    let too_large = LimitError::from_kind(LimitErrorKind::InsufficientMemory);
+    let expected = ImageError::Limits(too_large).to_string();
+    assert_eq!(decode_image(&bmp).err(), Some(expected));
 }
 
 #[test]

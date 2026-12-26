@@ -40,6 +40,10 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Teks Lisensi GPL-3 di Paket Windows**: Installer dan Portable kini menyertakan `GPL-3.txt`, yang dirujuk oleh lisensi `ffmpeg`.
 
 ### Keamanan
+- **WinFsp 2.2**: Installer kini memasang WinFsp 2.2, yang menutup celah pada driver kernelnya (termasuk CVE-2026-3006 dan CVE-2026-7162), dan memeriksa SHA-256 unduhannya. Bila versi yang terpasang lebih lama, installer dan pembaruan otomatis menawarkan pembaruannya. Pengguna versi portabel perlu memperbarui WinFsp sendiri.
+- **Drive Virtual Hanya untuk Pemiliknya**: Di Windows, akun lain di komputer yang sama tidak bisa lagi membuka isi drive selama drive terpasang.
+- **Pratinjau Gambar Dibatasi Memorinya**: Gambar yang butuh lebih dari 512 MiB memori ditolak dengan pesan galat, bukan menghentikan aplikasi.
+- **Cadangan Lama Dihapus Setelah Ganti Passphrase**: Cadangan indeks yang masih bisa dibuka dengan passphrase lama kini dihapus dari channel begitu cadangan baru terunggah.
 
 ## [0.1.1] — 2026-12-23
 

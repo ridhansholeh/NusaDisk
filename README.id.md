@@ -47,12 +47,12 @@ Unduh rilis terbaru dari halaman [Releases](https://github.com/ridhansholeh/Nusa
 1. Unduh `NusaDisk-<versi>-windows-x64-setup.exe`.
 2. Jalankan installer (default **per-user** di `%LOCALAPPDATA%\Programs\NusaDisk` — bebas UAC saat auto-update).
 3. `ffmpeg.exe` (LGPL) otomatis terpasang bersama NusaDisk untuk thumbnail video dan pemutar di dalam aplikasi.
-4. Jika driver **WinFsp** belum terdeteksi di PC Anda, installer akan menawarkan opsi untuk mengunduh & memasang MSI resmi WinFsp secara opsional.
+4. Jika driver **WinFsp** belum terdeteksi di PC Anda atau versinya di bawah 2.2, installer akan menawarkan opsi untuk mengunduh & memasang MSI resmi WinFsp secara opsional.
 
 ### Opsi 2 — Portable ZIP
 1. Unduh `NusaDisk-<versi>-windows-x64-portable.zip`.
 2. Ekstrak ke folder pilihan Anda (sudah mencakup `nusadisk.exe`, `ffmpeg.exe` LGPL, dan file lisensi).
-3. Jalankan `nusadisk.exe`. Untuk mengaktifkan drive virtual `Z:\`, pasang driver [WinFsp](https://winfsp.dev/rel/).
+3. Jalankan `nusadisk.exe`. Untuk mengaktifkan drive virtual `Z:\`, pasang driver [WinFsp](https://winfsp.dev/rel/) versi 2.2 atau lebih baru; versi sebelumnya punya celah keamanan.
 
 ## Instalasi Linux
 
