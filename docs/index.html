@@ -3,31 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NusaDisk: Encrypted Telegram Cloud Storage for Windows</title>
-<meta name="description" content="Turn a private Telegram channel into encrypted cloud storage on Windows. Client-side encryption, photo gallery, read-only virtual drive. Free, open source.">
+<title>NusaDisk: Encrypted Telegram Cloud Storage for Windows and Linux</title>
+<meta name="description" content="Turn a private Telegram channel into encrypted cloud storage on Windows and Linux. Client-side encryption, photo gallery, virtual drive. Free, open source.">
 <link rel="canonical" href="https://ridhansholeh.github.io/NusaDisk/">
 <link rel="icon" href="images/icon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#14110E">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="NusaDisk">
-<meta property="og:title" content="NusaDisk: Encrypted Telegram Cloud Storage for Windows">
-<meta property="og:description" content="Turn a private Telegram channel into encrypted cloud storage on Windows. Free and open source.">
+<meta property="og:title" content="NusaDisk: Encrypted Telegram Cloud Storage for Windows and Linux">
+<meta property="og:description" content="Turn a private Telegram channel into encrypted cloud storage on Windows and Linux. Free and open source.">
 <meta property="og:url" content="https://ridhansholeh.github.io/NusaDisk/">
 <meta property="og:image" content="https://ridhansholeh.github.io/NusaDisk/images/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="NusaDisk photo gallery next to the text Encrypted Telegram cloud storage for Windows">
+<meta property="og:image:alt" content="NusaDisk photo gallery next to the text Encrypted Telegram cloud storage">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "NusaDisk",
-  "description": "Turns a private Telegram channel into encrypted cloud storage on Windows.",
+  "description": "Turns a private Telegram channel into encrypted cloud storage on Windows and Linux.",
   "url": "https://ridhansholeh.github.io/NusaDisk/",
   "image": "https://ridhansholeh.github.io/NusaDisk/images/gallery-dark.png",
   "applicationCategory": "UtilitiesApplication",
-  "operatingSystem": "Windows",
+  "operatingSystem": "Windows, Linux",
   "inLanguage": ["en", "id"],
   "downloadUrl": "https://github.com/ridhansholeh/NusaDisk/releases/latest",
   "license": "https://github.com/ridhansholeh/NusaDisk/blob/main/LICENSE-APACHE",
@@ -75,21 +75,21 @@ footer a { margin-right: 1.25rem; }
   <a href="https://github.com/ridhansholeh/NusaDisk/blob/main/README.id.md" hreflang="id" lang="id">Bahasa Indonesia</a>
 </header>
 <main>
-  <h1>Encrypted Telegram cloud storage for Windows</h1>
+  <h1>Encrypted Telegram cloud storage for Windows and Linux</h1>
   <p class="lead">NusaDisk turns one private Telegram channel into an archive for your photos, videos, ISO images and large files. Everything is encrypted on your PC before it is uploaded.</p>
   <div class="actions">
-    <a class="button" href="https://github.com/ridhansholeh/NusaDisk/releases/latest">Download for Windows</a>
+    <a class="button" href="https://github.com/ridhansholeh/NusaDisk/releases/latest">Download for Windows or Linux</a>
     <span>Free and open source, MIT or Apache 2.0</span>
   </div>
   <figure>
-    <img src="images/gallery-dark.png" width="1280" height="800" alt="NusaDisk gallery view showing folders, photo thumbnails and archives in a vault">
-    <figcaption>Gallery view with an offline demo vault, in a development build.</figcaption>
+    <img src="images/gallery-dark.png" width="1280" height="851" alt="NusaDisk gallery view showing folders, photo thumbnails and archives in a vault">
+    <figcaption>Gallery view with an offline demo vault.</figcaption>
   </figure>
 
   <h2>What it does</h2>
   <div class="features">
     <section><h3>Encrypts before upload</h3><p>Files use XChaCha20-Poly1305 with keys protected by your master passphrase. There is no plaintext upload mode.</p></section>
-    <section><h3>Mounts as a Windows drive</h3><p>With the WinFsp driver, your archive appears in Windows Explorer as a read-only drive.</p></section>
+    <section><h3>Mounts as a drive</h3><p>Open, edit and save files from Windows Explorer or your Linux file manager. It uses WinFsp on Windows and FUSE on Linux.</p></section>
     <section><h3>Shows a photo gallery</h3><p>Browse photo and video thumbnails without downloading the originals. Thumbnails are encrypted too.</p></section>
     <section><h3>Resumes transfers</h3><p>Uploads run over several connections and continue from the last checkpoint after an interruption.</p></section>
     <section><h3>Recovers on a new PC</h3><p>An encrypted index is pinned in your channel, so you can restore folders and thumbnails elsewhere.</p></section>
@@ -114,9 +114,9 @@ footer a { margin-right: 1.25rem; }
     <dt>Can Telegram read my files?</dt>
     <dd>File contents and thumbnails are encrypted on your PC first, and Telegram does not receive the keys.</dd>
     <dt>Can I save files directly to the virtual drive?</dt>
-    <dd>Not yet. The drive is read-only, so you upload files through the app.</dd>
+    <dd>Yes. New and edited files are encrypted on your PC and then uploaded automatically. You can also switch the drive to read-only.</dd>
     <dt>Does it run on macOS or Linux?</dt>
-    <dd>No. NusaDisk is a Windows app, available as an installer or a portable ZIP.</dd>
+    <dd>It runs on 64-bit Linux as an AppImage, for example on Ubuntu 22.04 or later. On Windows it comes as an installer or a portable ZIP. There is no macOS version yet.</dd>
   </dl>
 </main>
 <footer>

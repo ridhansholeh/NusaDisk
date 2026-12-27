@@ -18,7 +18,7 @@ NusaDisk adalah aplikasi desktop native dan open source untuk Windows dan Linux 
 | :--- | :--- |
 | ![Galeri foto NusaDisk dengan thumbnail terenkripsi, mode gelap](docs/images/gallery-dark.png) | ![Daftar file NusaDisk dengan ukuran dan aksi, mode terang](docs/images/files-light.png) |
 
-<sub>Vault demo offline pada build pengembangan. Sebagian menu baru hadir di rilis berikutnya. Aplikasi tersedia dalam bahasa Indonesia dan Inggris.</sub>
+<sub>Vault demo offline. Aplikasi tersedia dalam bahasa Indonesia dan Inggris.</sub>
 
 > **Peringatan Penting**: Penggunaan Telegram sebagai penyimpanan arsip berada di area abu-abu terhadap Terms of Service (ToS) Telegram. Trafik yang terlalu agresif berisiko memicu pembatasan atau pemblokiran akun. **Jangan gunakan akun Telegram utama**, dan selalu terapkan prinsip backup **3-2-1** (jangan jadikan Telegram satu-satunya salinan data penting).
 

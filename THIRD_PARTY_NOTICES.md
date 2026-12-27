@@ -12,7 +12,7 @@ NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Pak
 
 ## 2. WinFsp (Driver Kernel Windows — Tidak Di-bundle Langsung)
 
-- **Penggunaan**: Driver filesystem user-mode untuk memasang drive virtual `readonly` (`Z:\`) di Windows. NusaDisk menggunakan `winfsp-x64.dll` secara *delay-load*.
+- **Penggunaan**: Driver filesystem user-mode untuk memasang drive virtual (`Z:\`) di Windows. NusaDisk menggunakan `winfsp-x64.dll` secara *delay-load*.
 - **Lisensi**: GPLv3 dengan pengecualian FLOSS (*FLOSS License Exception*).
 - **Sumber Resmi**: [https://winfsp.dev/](https://winfsp.dev/) / [https://github.com/winfsp/winfsp](https://github.com/winfsp/winfsp).
 - Installer NusaDisk hanya menawarkan opsi mengunduh dan menjalankan MSI resmi dari rilis GitHub `winfsp/winfsp` atas persetujuan pengguna.
@@ -28,7 +28,7 @@ Daftar lengkap dependensi crate Rust beserta versinya tercatat di `Cargo.lock`:
 
 - `gpui-kit` / `gpui` (Apache-2.0)
 - `grammers-*` (MIT / Apache-2.0)
-- `winfsp` Rust bindings (GPL-3.0 / MIT — dynamic delay-load ke runtime WinFsp)
+- `winfsp` dan `winfsp-sys` (LGPL-3.0, teksnya di `FFMPEG-LICENSE.txt` dan `GPL-3.txt`) — khusus Windows, *delay-load* ke runtime WinFsp
 - `chacha20poly1305`, `argon2`, `blake2`, `blake3`, `sha2`, `ring`, `zeroize` (MIT / Apache-2.0 / ISC)
 - `reqwest`, `rustls`, `tokio`, `serde`, `semver`, `chrono`, `rusqlite`, `zstd`, `image`, `tray-icon`, `rfd` (MIT / Apache-2.0 / BSD)
 - `hyper`, `hyper-util`, `http-body-util`, `bytes`, `rand` (MIT / Apache-2.0) — server lokal `127.0.0.1` untuk pemutar
