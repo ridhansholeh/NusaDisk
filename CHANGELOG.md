@@ -9,6 +9,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ### Diubah
 
 ### Diperbaiki
+- **Aplikasi Terbuka Lagi Setelah Pembaruan di Windows**: NusaDisk versi Installer kini terbuka sendiri setelah pembaruan otomatis selesai dipasang.
 
 ### Keamanan
 
