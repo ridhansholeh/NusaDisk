@@ -691,7 +691,10 @@ fn mounted_drive_follows_linux_rules() {
     // Salinan separuh jadi yang dihapus bisa diselamatkan dari Sampah.
     fs::write(at("separuh.bin"), b"setengah").unwrap();
     fs::remove_file(at("separuh.bin")).unwrap();
-    assert_eq!(rig.trash(), [version("separuh.bin", 8)]);
+    // Ukurannya tercatat saat `release`, yang bisa datang setelah penghapusan.
+    wait_until("salinan separuh utuh di Sampah", || {
+        rig.trash() == [version("separuh.bin", 8)]
+    });
 
     // `truncate` lewat path, memperbesar maupun mengecilkan.
     let sized = |size: &str| {
