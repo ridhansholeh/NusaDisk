@@ -5944,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -5971,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "async-channel",
@@ -6011,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk-explorer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ashpd 0.14.3",
  "async-channel",
@@ -6031,7 +6031,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk-settings"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gpui-kit",
  "nusadisk-core",
@@ -6042,7 +6042,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk-shared"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -6051,7 +6051,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk-transfers"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gpui-kit",
  "nusadisk-core",
@@ -6060,7 +6060,7 @@ dependencies = [
 
 [[package]]
 name = "nusadisk-vfs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
