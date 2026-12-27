@@ -10,8 +10,10 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 
 ### Diperbaiki
 - **Aplikasi Terbuka Lagi Setelah Pembaruan di Windows**: NusaDisk versi Installer kini terbuka sendiri setelah pembaruan otomatis selesai dipasang.
+- **Sesi Tetap Tersambung Setelah Keyring Linux Diganti**: NusaDisk kini juga mencari kuncinya di keyring selain yang bawaan, sehingga mengganti keyring bawaan tidak lagi meminta login ulang Telegram dan menambahkan bot lagi. Bila kuncinya tetap tidak ditemukan, spanduk sesi punya tombol **Coba Sambung Ulang**, jadi aplikasi tidak perlu dibuka ulang.
 
 ### Keamanan
+- **Video yang Diputar Tidak Bisa Dibaca Akun Lain di Linux**: Pemutar video dan audio kini hanya melayani proses milik akun Anda. Sebelumnya, akun lain di komputer yang sama bisa membaca file yang sedang diputar.
 
 ## [0.2.0] — 2026-12-26
 
