@@ -99,6 +99,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; Pembaruan otomatis berjalan dengan /SILENT dan aplikasinya sudah menutup diri. Tanpa
+; runasoriginaluser, pemasangan untuk semua pengguna membukanya sebagai Administrator.
+Filename: "{app}\{#AppExeName}"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallDelete]
 Type: files; Name: "{app}\.installed"
