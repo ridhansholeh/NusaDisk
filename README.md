@@ -18,7 +18,7 @@ NusaDisk is a native, open-source desktop app for Windows and Linux that turns *
 | :--- | :--- |
 | ![NusaDisk photo gallery with encrypted thumbnails, dark mode](docs/images/gallery-dark.png) | ![NusaDisk file list with sizes and actions, light mode](docs/images/files-light.png) |
 
-<sub>Offline demo vault in a development build. Some items shown arrive in the next release.</sub>
+<sub>Offline demo vault.</sub>
 
 > **Important Disclaimer**: Using Telegram as cold archive storage operates in a grey area of Telegram's Terms of Service (ToS). Aggressive traffic may trigger account limits or bans. **Do not use your primary Telegram account**, and always follow the **3-2-1 backup rule** (never rely on Telegram as the sole copy of important data).
 
