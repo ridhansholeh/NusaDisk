@@ -132,24 +132,66 @@ fn device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityError> {
 }
 
 #[cfg(all(not(test), target_os = "linux"))]
-async fn fetch_device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityError> {
-    use oo7::dbus::{Error, Service};
+const KEY_ATTRIBUTES: [(&str, &str); 2] = [("application", "nusadisk"), ("purpose", "device-key")];
 
-    let unavailable = |err: Error| SecurityError::SecretStoreUnavailable(err.to_string());
-    let attributes = [("application", "nusadisk"), ("purpose", "device-key")];
+#[cfg(all(not(test), target_os = "linux"))]
+fn unavailable(err: oo7::dbus::Error) -> SecurityError {
+    SecurityError::SecretStoreUnavailable(err.to_string())
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+async fn fetch_device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityError> {
+    use oo7::dbus::Service;
 
     let service = Service::new().await.map_err(unavailable)?;
     // Penyimpanan baru hanya boleh ditawarkan saat login. Saat membuka sesi
     // lama, penyimpanan kosong akan terbaca sebagai kunci yang hilang.
-    let collection = if create {
-        service.default_collection().await.map_err(unavailable)?
+    let default = if create {
+        Some(service.default_collection().await.map_err(unavailable)?)
     } else {
         service
             .with_alias(Service::DEFAULT_COLLECTION)
             .await
             .map_err(unavailable)?
-            .ok_or_else(|| SecurityError::SecretStoreUnavailable("no open keyring".into()))?
     };
+    if let Some(collection) = &default
+        && let Some(key) = stored_key(collection).await?
+    {
+        return Ok(key);
+    }
+    // Setelah keyring bawaan diganti, kuncinya tertinggal di keyring lama. Hanya
+    // keyring yang memuat kunci NusaDisk yang boleh meminta dibuka.
+    for collection in service.collections().await.map_err(unavailable)? {
+        let items = collection.search_items(&KEY_ATTRIBUTES).await;
+        if !items.is_ok_and(|items| !items.is_empty()) {
+            continue;
+        }
+        match stored_key(&collection).await {
+            Ok(Some(key)) => return Ok(key),
+            // Sandi keyring lama yang terlupa tidak boleh menghalangi login baru.
+            Err(err) if !create => return Err(err),
+            _ => {}
+        }
+    }
+    let collection =
+        default.ok_or_else(|| SecurityError::SecretStoreUnavailable("no open keyring".into()))?;
+    if !create {
+        return Err(SecurityError::SecretKeyMissing);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand::fill(&mut key[..]);
+    collection
+        .create_item("NusaDisk", &KEY_ATTRIBUTES, &key[..], true, None)
+        .await
+        .map_err(unavailable)?;
+    Ok(key)
+}
+
+/// Membuka satu keyring dan mengambil kunci NusaDisk di dalamnya, bila ada.
+#[cfg(all(not(test), target_os = "linux"))]
+async fn stored_key(
+    collection: &oo7::dbus::Collection,
+) -> Result<Option<Zeroizing<[u8; 32]>>, SecurityError> {
     collection.unlock(None).await.map_err(unavailable)?;
     if collection.is_locked().await.map_err(unavailable)? {
         return Err(SecurityError::SecretStoreUnavailable(
@@ -157,7 +199,7 @@ async fn fetch_device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityE
         ));
     }
     for item in collection
-        .search_items(&attributes)
+        .search_items(&KEY_ATTRIBUTES)
         .await
         .map_err(unavailable)?
     {
@@ -165,19 +207,10 @@ async fn fetch_device_key(create: bool) -> Result<Zeroizing<[u8; 32]>, SecurityE
         item.unlock(None).await.map_err(unavailable)?;
         let secret = item.secret().await.map_err(unavailable)?;
         if let Ok(key) = <[u8; 32]>::try_from(secret.as_bytes()) {
-            return Ok(Zeroizing::new(key));
+            return Ok(Some(Zeroizing::new(key)));
         }
     }
-    if !create {
-        return Err(SecurityError::SecretKeyMissing);
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    rand::fill(&mut key[..]);
-    collection
-        .create_item("NusaDisk", &attributes, &key[..], true, None)
-        .await
-        .map_err(unavailable)?;
-    Ok(key)
+    Ok(None)
 }
 
 /// Memastikan rahasia bisa disimpan sebelum pengguna mulai login.

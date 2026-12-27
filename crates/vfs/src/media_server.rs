@@ -1,10 +1,13 @@
 //! Server HTTP lokal yang menyajikan satu file vault ke proses `ffmpeg` milik
 //! aplikasi, lengkap dengan `Range` agar bisa melompat. Hanya mendengarkan di
 //! `127.0.0.1`, hanya menjawab alamat rahasia, dan berhenti bersama [`MediaStream`].
+//! Di Linux hanya melayani proses milik akun yang sama.
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::Ipv4Addr;
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -84,8 +87,6 @@ async fn serve(
         .map_err(io_error)?;
     let mut token = [0u8; 32];
     rand::fill(&mut token);
-    // ponytail: alamat ini terlihat di baris perintah ffmpeg, yang di Linux bisa dibaca
-    // pengguna lain di mesin yang sama; pakai Unix socket bila itu jadi masalah.
     let path = format!("/{}", blake3::Hash::from_bytes(token).to_hex());
     let addr = listener.local_addr().map_err(io_error)?;
     let error = Arc::new(Mutex::new(None));
@@ -110,7 +111,12 @@ async fn serve(
         loop {
             tokio::select! {
                 _ = stopped.changed() => break,
-                Ok((tcp, _)) = listener.accept() => {
+                Ok((tcp, _peer)) = listener.accept() => {
+                    #[cfg(target_os = "linux")]
+                    if !is_same_user(_peer, addr) {
+                        tracing::warn!("refused a media connection from another account");
+                        continue;
+                    }
                     let media = media.clone();
                     let service = service_fn(move |request| {
                         let response = media.clone().respond(&request);
@@ -124,6 +130,36 @@ async fn serve(
         }
     });
     Ok(stream)
+}
+
+/// Alamat rahasianya terlihat di baris perintah `ffmpeg`, yang di Linux bisa dibaca
+/// akun lain di mesin yang sama, jadi pemilik koneksinya ikut diperiksa.
+#[cfg(target_os = "linux")]
+fn is_same_user(peer: SocketAddr, server: SocketAddr) -> bool {
+    std::fs::read_to_string("/proc/net/tcp").is_ok_and(|table| {
+        socket_owner(&table, peer, server) == Some(rustix::process::getuid().as_raw())
+    })
+}
+
+/// UID pemilik socket `local` yang tersambung ke `remote`, dari isi `/proc/net/tcp`.
+#[cfg(target_os = "linux")]
+fn socket_owner(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+    // Kernel mencetak alamatnya sebagai angka menurut urutan byte mesin.
+    let hex = |addr: SocketAddr| match addr {
+        SocketAddr::V4(v4) => Some(format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(v4.ip().octets()),
+            v4.port()
+        )),
+        SocketAddr::V6(_) => None,
+    };
+    let (local, remote) = (hex(local)?, hex(remote)?);
+    table.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        (fields.next()? == local && fields.next()? == remote)
+            .then(|| fields.nth(4)?.parse().ok())
+            .flatten()
+    })
 }
 
 struct Media {

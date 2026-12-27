@@ -46,6 +46,20 @@ impl NusaDiskShell {
                             .title(tr(cx, TextKey::BannerSessionRevokedTitle)),
                         ),
                     )
+                    // Di Linux sesi juga dianggap berakhir bila kuncinya tidak ditemukan
+                    // di pengelola sandi, dan itu bisa pulih tanpa login ulang.
+                    .when(cfg!(target_os = "linux"), |this| {
+                        this.child(
+                            Button::new("workspace-retry-revoked")
+                                .small()
+                                .outline()
+                                .icon(LucideIcon::RefreshCw)
+                                .label(tr(cx, TextKey::ActionRetryConnect))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.retry_telegram_connect(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("workspace-reconnect-telegram")
                             .small()

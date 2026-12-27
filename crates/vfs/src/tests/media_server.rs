@@ -162,3 +162,19 @@ async fn serves_ranges_of_one_file_until_dropped_or_locked() {
     assert!(TcpStream::connect(&addr).await.is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Contoh isi `/proc/net/tcp`: baris server (akun 1000) dan dua klien.
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_are_traced_to_the_account_that_opened_them() {
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11 1 0 100 0 0 10 0
+   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 12 1 0 20 4 30 10 -1
+   2: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 13 1 0 20 4 30 10 -1
+   3: 0100007F:C351 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 14 1 0 20 4 30 10 -1
+";
+    let addr = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    assert_eq!(socket_owner(table, addr(50000), addr(8080)), Some(1001));
+    assert_eq!(socket_owner(table, addr(50001), addr(8080)), Some(1000));
+    assert_eq!(socket_owner(table, addr(50002), addr(8080)), None);
+}
