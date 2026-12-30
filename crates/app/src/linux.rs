@@ -171,6 +171,8 @@ pub fn hide_window_hwnd(_hwnd: isize) -> bool {
 
 pub fn show_window_hwnd(_hwnd: isize, _was_maximized: bool) {}
 
+pub fn release_working_set(_hwnd: isize) {}
+
 /// Izin dari panel untuk memunculkan jendela, dikirim bersama klik terakhir di tray.
 fn activation_token() -> std::sync::MutexGuard<'static, Option<String>> {
     static TOKEN: Mutex<Option<String>> = Mutex::new(None);

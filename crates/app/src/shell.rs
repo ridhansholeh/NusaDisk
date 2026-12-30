@@ -44,7 +44,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::platform::{
     TrayController, activate_window, apply_launch_at_startup, extract_hwnd, hide_window_hwnd,
-    open_https_url_in_browser, open_path, show_window_hwnd,
+    open_https_url_in_browser, open_path, release_working_set, show_window_hwnd,
 };
 
 /// Aksi yang dikirim dari ikon/menu System Tray ke shell GPUI.
@@ -281,7 +281,9 @@ impl NusaDiskShell {
             let win_handle = window.window_handle();
             let tray_hwnd = window_hwnd;
             let tray_was_maximized = Arc::clone(&window_was_maximized);
+            let tray_explorer = explorer.clone();
             let show_window = move |cx: &mut gpui_kit::AsyncApp| {
+                tray_explorer.update(cx, |panel, _| panel.resume_thumbnails());
                 if let Some(hwnd) = tray_hwnd {
                     show_window_hwnd(hwnd, tray_was_maximized.load(Ordering::Acquire));
                 }
@@ -457,6 +459,7 @@ impl NusaDiskShell {
             if let Some(hwnd) = self.window_hwnd {
                 self.window_was_maximized
                     .store(hide_window_hwnd(hwnd), Ordering::Release);
+                self.release_memory_in_tray(hwnd, cx);
             } else {
                 window.minimize_window();
             }
@@ -470,6 +473,22 @@ impl NusaDiskShell {
         }
         let _ = self.engine.send(EngineCommand::Shutdown);
         true
+    }
+
+    /// Membuang yang hanya berguna selama jendela terlihat.
+    fn release_memory_in_tray(&self, hwnd: isize, cx: &mut Context<Self>) {
+        self.explorer
+            .update(cx, |panel, cx| panel.pause_thumbnails(cx));
+        if let Ok(v) = self.vfs.lock() {
+            v.reader().clear_hot_memory();
+        }
+        // Jendela disembunyikan secara asinkron; tunggu sampai semuanya tenang.
+        let timer = cx.background_executor().timer(Duration::from_secs(2));
+        cx.background_spawn(async move {
+            timer.await;
+            release_working_set(hwnd);
+        })
+        .detach();
     }
 
     /// Bilah judul buatan sendiri, untuk desktop yang tidak menggambarnya (GNOME).
@@ -532,6 +551,9 @@ impl NusaDiskShell {
                         self.unlock.update(cx, |view, cx| {
                             view.set_channel_title(title, cx);
                         });
+                        // Yang masih dalam perjalanan saat tombol kunci ditekan.
+                        self.explorer
+                            .update(cx, |panel, cx| panel.release_thumbnails(cx));
                     }
                     VaultState::Unlocked { channel, .. } => {
                         let has_channel = channel.is_some();
@@ -798,6 +820,11 @@ impl NusaDiskShell {
         // Sebelum `unmount`, yang mengosongkan cache plaintext di RAM.
         self.explorer
             .update(cx, |panel, cx| panel.on_vault_locked(window, cx));
+        // Layar kunci tidak boleh masih berisi passphrase yang tadi dipakai membuka.
+        self.unlock
+            .update(cx, |view, cx| view.clear_inputs(window, cx));
+        self.settings_view
+            .update(cx, |view, cx| view.on_vault_locked(window, cx));
         if let Ok(mut v) = self.vfs.lock() {
             v.unmount();
         }

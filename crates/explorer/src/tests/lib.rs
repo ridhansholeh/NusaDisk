@@ -1107,3 +1107,86 @@ fn explorer_filters_have_unique_element_ids() {
         ExplorerFilter::ALL.iter().map(|f| f.element_id()).collect();
     assert_eq!(ids.len(), ExplorerFilter::ALL.len());
 }
+
+#[gpui_kit::test]
+fn thumbnails_leave_memory_when_not_shown_hidden_or_locked(cx: &mut gpui_kit::TestAppContext) {
+    let (panel, sent, cx) = test_panel(cx);
+    // Isinya ditentukan huruf pertama: `b` dan `b2` adalah foto yang sama.
+    let webp = |id: &str| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(4, 4, image::Rgb([id.as_bytes()[0]; 3]))
+            .write_to(&mut out, image::ImageFormat::WebP)
+            .unwrap();
+        out.into_inner()
+    };
+    let show = |cx: &mut gpui_kit::VisualTestContext, ids: &[&str]| {
+        let photo = |id: &&str| NodeRecord {
+            mime_type: Some("image/png".to_owned()),
+            ..child_node(id, NodeKind::File)
+        };
+        let nodes = ids.iter().map(photo).collect();
+        panel.update(cx, |p, cx| {
+            p.view_mode = ViewMode::Gallery;
+            p.on_explorer_snapshot(None, Vec::new(), nodes, Vec::new(), cx);
+        });
+        cx.run_until_parked();
+    };
+    let load = |cx: &mut gpui_kit::VisualTestContext, ids: &[&str]| {
+        let items = ids
+            .iter()
+            .map(|id| ((*id).to_owned(), 4, 4, webp(id)))
+            .collect();
+        panel.update(cx, |p, cx| p.on_thumbnails_loaded(items, cx));
+        cx.run_until_parked();
+    };
+    let held = |cx: &mut gpui_kit::VisualTestContext, id: &str| {
+        let image = panel.read_with(cx, |p, _| p.thumbnails.get(id).cloned());
+        image.expect(id)
+    };
+    let decoded = |cx: &mut gpui_kit::VisualTestContext, image: &Arc<Image>| {
+        cx.update(|_, cx| image.is_asset_cached(cx))
+    };
+    let requested = || -> Vec<String> {
+        let commands = sent.borrow_mut().drain(..).collect::<Vec<_>>();
+        commands
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                EngineCommand::LoadThumbnails { node_ids } => node_ids,
+                other => panic!("perintah tak terduga: {other:?}"),
+            })
+            .collect()
+    };
+
+    show(cx, &["a", "b", "b2"]);
+    assert_eq!(requested(), ["a", "b", "b2"]);
+    load(cx, &["a", "b", "b2"]);
+    let (a, b) = (held(cx, "a"), held(cx, "b"));
+    assert!(decoded(cx, &a) && decoded(cx, &b));
+
+    // Ganti folder: hanya yang masih tampil yang disimpan, juga bila terlambat datang.
+    show(cx, &["b"]);
+    assert!(!decoded(cx, &a) && decoded(cx, &b));
+    load(cx, &["a", "b"]);
+    assert_eq!(panel.read_with(cx, |p, _| p.thumbnails.len()), 1);
+    assert!(Arc::ptr_eq(&held(cx, "b"), &b));
+    assert!(requested().is_empty());
+
+    // Di tray: tidak ada yang disimpan atau diminta sampai jendelanya dibuka lagi.
+    panel.update(cx, |p, cx| p.pause_thumbnails(cx));
+    cx.run_until_parked();
+    assert!(!decoded(cx, &b));
+    show(cx, &["b", "c"]);
+    load(cx, &["b", "c"]);
+    assert!(panel.read_with(cx, |p, _| p.thumbnails.is_empty()));
+    assert!(requested().is_empty());
+    panel.update(cx, |p, _| p.resume_thumbnails());
+    assert_eq!(requested(), ["b", "c"]);
+
+    load(cx, &["b"]);
+    let b = held(cx, "b");
+    assert!(decoded(cx, &b));
+    cx.update(|window, cx| panel.update(cx, |p, cx| p.on_vault_locked(window, cx)));
+    cx.run_until_parked();
+    assert!(!decoded(cx, &b));
+    assert!(panel.read_with(cx, |p, _| p.thumbnails.is_empty()));
+}

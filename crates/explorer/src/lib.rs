@@ -88,7 +88,10 @@ pub struct ExplorerPanel {
     selection_anchor_id: Option<String>,
     focus_handle: FocusHandle,
     trashed_items: Vec<TrashedNodeRecord>,
+    /// Hanya untuk file di `nodes`.
     thumbnails: HashMap<String, Arc<Image>>,
+    /// Jendela sedang di tray.
+    thumbnails_paused: bool,
     search_input: Entity<InputState>,
     search_query: String,
     telegram_connected: bool,
@@ -134,6 +137,7 @@ impl ExplorerPanel {
             focus_handle: cx.focus_handle(),
             trashed_items: Vec::new(),
             thumbnails: HashMap::new(),
+            thumbnails_paused: false,
             search_input,
             search_query: String::new(),
             telegram_connected: false,
@@ -171,6 +175,50 @@ impl ExplorerPanel {
             viewer.update(cx, |viewer, cx| viewer.clear(window, cx));
         }
         window.close_all_dialogs(cx);
+        self.release_thumbnails(cx);
+    }
+
+    /// Membuang semua thumbnail dan tidak memintanya lagi sampai
+    /// [`Self::resume_thumbnails`]; dipakai selama jendela berada di tray.
+    pub fn pause_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.thumbnails_paused = true;
+        self.release_thumbnails(cx);
+    }
+
+    pub fn resume_thumbnails(&mut self) {
+        self.thumbnails_paused = false;
+        self.request_missing_thumbnails();
+    }
+
+    /// GPUI menyimpan hasil dekodenya sampai diminta membuangnya; teksturnya ikut
+    /// terhapus saat jendela berikutnya digambar.
+    pub fn release_thumbnails(&mut self, cx: &mut Context<Self>) {
+        for (_, image) in self.thumbnails.drain() {
+            image.release_asset(cx);
+        }
+        cx.notify();
+    }
+
+    /// Meminta thumbnail terenkripsi yang belum ada untuk file gambar/video.
+    fn request_missing_thumbnails(&self) {
+        if self.thumbnails_paused {
+            return;
+        }
+        let node_ids: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == NodeKind::File
+                    && !self.thumbnails.contains_key(&n.id)
+                    && n.mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("image/") || m.starts_with("video/"))
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        if !node_ids.is_empty() {
+            (self.send_command)(EngineCommand::LoadThumbnails { node_ids });
+        }
     }
 
     pub fn set_mounted_drive(&mut self, drive: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -244,25 +292,15 @@ impl ExplorerPanel {
         }
         self.breadcrumbs = breadcrumbs;
 
-        // Minta thumbnail terenkripsi yang belum di-cache untuk file gambar/video.
-        let missing_thumbs: Vec<String> = nodes
-            .iter()
-            .filter(|n| {
-                n.kind == NodeKind::File
-                    && !self.thumbnails.contains_key(&n.id)
-                    && n.mime_type
-                        .as_deref()
-                        .is_some_and(|m| m.starts_with("image/") || m.starts_with("video/"))
-            })
-            .map(|n| n.id.clone())
-            .collect();
-        if !missing_thumbs.is_empty() {
-            (self.send_command)(EngineCommand::LoadThumbnails {
-                node_ids: missing_thumbs,
-            });
-        }
-
         self.nodes = nodes;
+        let shown: HashSet<&str> = self.nodes.iter().map(|n| n.id.as_str()).collect();
+        for (_, image) in self
+            .thumbnails
+            .extract_if(|id, _| !shown.contains(id.as_str()))
+        {
+            image.release_asset(cx);
+        }
+        self.request_missing_thumbnails();
         // Item yang sudah tidak tampil tidak boleh ikut dipindahkan diam-diam.
         self.selected_ids = self.selected_nodes().into_iter().map(|n| n.id).collect();
         self.trashed_items = trashed_items;
@@ -274,9 +312,17 @@ impl ExplorerPanel {
         items: Vec<(String, u32, u32, Vec<u8>)>,
         cx: &mut Context<Self>,
     ) {
+        if self.thumbnails_paused {
+            return;
+        }
+        let shown: HashSet<&str> = self.nodes.iter().map(|n| n.id.as_str()).collect();
         for (node_id, _w, _h, webp_bytes) in items {
-            let image = Arc::new(Image::from_bytes(ImageFormat::Webp, webp_bytes));
-            self.thumbnails.insert(node_id, image);
+            if shown.contains(node_id.as_str()) && !self.thumbnails.contains_key(&node_id) {
+                let image = Arc::new(Image::from_bytes(ImageFormat::Webp, webp_bytes));
+                // Foto yang isinya sama berbagi satu hasil dekode.
+                image.claim_asset(cx);
+                self.thumbnails.insert(node_id, image);
+            }
         }
         cx.notify();
     }

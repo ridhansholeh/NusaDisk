@@ -259,6 +259,20 @@ impl SettingsDialogView {
         cx.notify();
     }
 
+    /// Pengaturan tetap bisa dibuka dari layar kunci, termasuk untuk menampilkan
+    /// Recovery Key; passphrase yang sudah diketik tidak boleh tertinggal.
+    pub fn on_vault_locked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.old_passphrase_input,
+            &self.new_passphrase_input,
+            &self.confirm_passphrase_input,
+            &self.export_passphrase_input,
+        ] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.clear_sensitive_state(cx);
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = [
             (

@@ -25,23 +25,56 @@ fn validates_bot_add_inputs() {
     assert_eq!(validate_bot_add_inputs("123:token", "abc123"), Ok(()));
 }
 
+fn settings_view(window: &mut Window, cx: &mut Context<SettingsDialogView>) -> SettingsDialogView {
+    SettingsDialogView::new(
+        VfsSettings::default(),
+        Rc::new(|_| {}),
+        Rc::new(|| {}),
+        Rc::new(|_| {}),
+        Rc::new(|_| {}),
+        Rc::new(|_, _| {}),
+        window,
+        cx,
+    )
+}
+
+#[gpui_kit::test]
+fn locking_forgets_typed_passphrases_and_the_recovery_key(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (view, cx) = cx.add_window_view(settings_view);
+    let inputs = view.read_with(cx, |v, _| {
+        [
+            &v.old_passphrase_input,
+            &v.new_passphrase_input,
+            &v.confirm_passphrase_input,
+            &v.export_passphrase_input,
+        ]
+        .map(Clone::clone)
+    });
+    cx.update(|window, cx| {
+        for input in &inputs {
+            input.update(cx, |input, cx| input.set_value("rahasia", window, cx));
+        }
+        view.update(cx, |v, cx| {
+            v.on_recovery_key_exported(Zeroizing::new("KUNCI".to_owned()), cx);
+            v.on_vault_locked(window, cx);
+        });
+    });
+    for input in &inputs {
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value().to_string()),
+            ""
+        );
+    }
+    assert!(view.read_with(cx, |v, _| v.revealed_recovery_key.is_none()));
+}
+
 #[gpui_kit::test]
 fn placeholders_follow_the_locale_and_keep_typed_text(cx: &mut gpui_kit::TestAppContext) {
     use nusadisk_shared::t;
 
     cx.update(gpui_kit::init);
-    let (view, cx) = cx.add_window_view(|window, cx| {
-        SettingsDialogView::new(
-            VfsSettings::default(),
-            Rc::new(|_| {}),
-            Rc::new(|| {}),
-            Rc::new(|_| {}),
-            Rc::new(|_| {}),
-            Rc::new(|_, _| {}),
-            window,
-            cx,
-        )
-    });
+    let (view, cx) = cx.add_window_view(settings_view);
     let inputs = view.read_with(cx, |v, _| {
         [
             (&v.bot_name_input, TextKey::SettingsBotNamePlaceholder),
