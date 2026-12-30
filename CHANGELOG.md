@@ -9,8 +9,12 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ### Diubah
 
 ### Diperbaiki
+- **RAM Jauh Lebih Hemat di Tray (Windows)**: Saat jendela ditutup ke tray, NusaDisk kini membuang thumbnail dan cache baca drive dari RAM, lalu mengembalikan RAM yang tidak dipakai ke Windows. Thumbnail dimuat lagi saat jendela dibuka.
+- **Galeri Tidak Lagi Menumpuk RAM**: Thumbnail dari folder yang sudah ditinggalkan kini dibuang. Sebelumnya, semuanya tersimpan sampai aplikasi ditutup.
 
 ### Keamanan
+- **Layar Kunci Selalu Meminta Passphrase**: Sebelumnya, passphrase yang dipakai membuka vault masih terisi setelah vault dikunci, sehingga vault bisa dibuka lagi hanya dengan menekan **Buka Vault**. Kini kolom itu dikosongkan saat vault dikunci, begitu juga passphrase yang sudah diketik di Pengaturan → Keamanan.
+- **Thumbnail Dibuang saat Vault Dikunci**: Sebelumnya, thumbnail yang sudah didekripsi tetap berada di RAM setelah vault dikunci.
 
 ## [0.2.1] — 2026-12-27
 

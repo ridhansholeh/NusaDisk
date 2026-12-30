@@ -157,6 +157,22 @@ pub fn hide_window_hwnd(hwnd: isize) -> bool {
     }
 }
 
+/// Mengembalikan RAM ke Windows selama jendela tersembunyi. Halaman yang masih
+/// dipakai diambil lagi oleh Windows saat disentuh.
+pub fn release_working_set(hwnd: isize) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let raw = hwnd as *mut core::ffi::c_void;
+    unsafe {
+        // Bisa sudah dibuka lagi dari tray.
+        if IsWindowVisible(raw) == 0
+            && SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) == 0
+        {
+            warn!("failed to release the working set");
+        }
+    }
+}
+
 /// Menampilkan kembali jendela yang disembunyikan ke System Tray dan memfokuskannya,
 /// sambil mempertahankan status *maximized* apabila sebelumnya dimaksimalkan.
 ///
