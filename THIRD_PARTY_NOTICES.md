@@ -5,9 +5,9 @@ NusaDisk sendiri dilisensikan secara ganda di bawah **`MIT OR Apache-2.0`**. Pak
 ## 1. FFmpeg (`ffmpeg.exe` / `ffmpeg` — Build LGPL Minimal, Sidecar Terpisah)
 
 - **Penggunaan**: Dipanggil sebagai proses *sidecar* terpisah untuk mengekstrak 1 frame thumbnail video dan mendekode video/audio saat diputar di pratinjau. NusaDisk **tidak** melakukan *static-linking* terhadap library FFmpeg.
-- **Lisensi**: GNU Lesser General Public License v3 atau lebih baru (**LGPL-3.0+**; BtbN membangunnya dengan `--enable-version3`). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt`, beserta GPL-3 yang dirujuknya sebagai `GPL-3.txt`, dalam paket Installer, Portable, dan AppImage (`usr/share/doc/nusadisk`).
-- **Sumber Build**: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) varian **`win64-lgpl`** dan **`linux64-lgpl`** (tanpa komponen GPL seperti `libx264`/`libx265`).
-- **Source Code FFmpeg**: [https://ffmpeg.org/download.html](https://ffmpeg.org/download.html)
+- **Lisensi**: GNU Lesser General Public License v3 atau lebih baru (**LGPL-3.0+**, dibangun dengan `--enable-version3`). Salinan teks lisensi disertakan sebagai `FFMPEG-LICENSE.txt`, beserta GPL-3 yang dirujuknya sebagai `GPL-3.txt`, dalam paket Installer, Portable, dan AppImage (`usr/share/doc/nusadisk`).
+- **Build Windows**: Dibangun sendiri dengan [`scripts/build-ffmpeg.sh`](https://github.com/ridhansholeh/NusaDisk/blob/main/scripts/build-ffmpeg.sh), hanya untuk mendekode dan tanpa komponen GPL, dari source code yang tidak diubah: [FFmpeg 9.1](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz) dan [dav1d 1.6.0](https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz) (BSD-2-Clause). Teks lisensi dav1d dan runtime mingw-w64 ada di akhir `FFMPEG-LICENSE.txt`.
+- **Build Linux**: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) varian **`linux64-lgpl`** (tanpa komponen GPL seperti `libx264`/`libx265`); source code FFmpeg ada di [https://ffmpeg.org/download.html](https://ffmpeg.org/download.html).
 - **Penggantian Sidecar**: Anda bebas mengganti file `ffmpeg.exe` di sebelah `nusadisk.exe` dengan build FFmpeg lain yang kompatibel. Untuk AppImage, ekstrak dengan `--appimage-extract`, ganti `usr/bin/ffmpeg`, lalu jalankan `squashfs-root/AppRun`.
 
 ## 2. WinFsp (Driver Kernel Windows — Tidak Di-bundle Langsung)
