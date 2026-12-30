@@ -3,13 +3,14 @@
 mod context;
 mod messages;
 mod run;
+mod sync;
 mod transfer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender, bounded, unbounded};
 use thiserror::Error;
@@ -18,6 +19,7 @@ use tracing::warn;
 use crate::crypto::{KdfParams, RootKey};
 use crate::db::{BotWorkerRecord, VaultDb, VaultStats};
 use crate::staging::Staging;
+use crate::sync::{SyncError, SyncStatus};
 use crate::telegram::{GrammersTransport, TelegramChannelInfo, TelegramSessionState};
 use crate::transfer::TransferControl;
 use crate::vault::{VfsSettings, default_data_dir};
@@ -254,6 +256,12 @@ pub(crate) enum InternalEvent {
         retry_after_secs: Option<u64>,
     },
     TelegramDeleteRetryElapsed,
+    SyncTick,
+    SyncFinished {
+        result: Result<sync::SyncRound, SyncError>,
+    },
+    /// Channel sudah memakai sync, tetapi vault ini belum bergabung.
+    SyncFound,
     RestoreFinished {
         channel: TelegramChannelInfo,
         result: Result<(RootKey, usize), String>,
@@ -307,6 +315,11 @@ struct EngineContext {
     delete_drain_in_progress: bool,
     delete_drain_pending: bool,
     delete_retry_task: Option<tokio::task::JoinHandle<()>>,
+    sync_timer: Option<(Instant, tokio::task::JoinHandle<()>)>,
+    sync_running: bool,
+    /// Catatan perangkat lain sudah diambil sejak Telegram tersambung.
+    sync_ready: bool,
+    sync_status: SyncStatus,
     last_filter: (Option<String>, Option<String>, Option<String>),
     vfs_settings: VfsSettings,
     status: EngineStatus,

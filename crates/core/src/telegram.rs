@@ -215,6 +215,14 @@ pub struct SnapshotMessageRef {
     pub is_pinned: bool,
 }
 
+/// Pesan di channel beserta waktu kirimnya menurut server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelMessage {
+    pub id: i64,
+    pub date: i64,
+    pub caption: String,
+}
+
 /// Error pada lapisan transport Telegram MTProto.
 #[derive(Debug, Error)]
 pub enum TelegramError {
@@ -394,6 +402,31 @@ pub trait BlobTransport: Send + Sync {
         channel: &'a TelegramChannelInfo,
         caption_prefix: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SnapshotMessageRef>, TelegramError>> + Send + 'a>>;
+
+    /// Semua pesan bernomor lebih besar dari `after`, dari yang terlama.
+    fn list_messages_after<'a>(
+        &'a self,
+        _channel: &'a TelegramChannelInfo,
+        _after: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ChannelMessage>, TelegramError>> + Send + 'a>> {
+        Box::pin(async { Err(TelegramError::NotConnected) })
+    }
+
+    /// Nomor pesan di `message_ids` yang masih ada di channel.
+    fn existing_messages<'a>(
+        &'a self,
+        _channel: &'a TelegramChannelInfo,
+        _message_ids: &'a [i64],
+    ) -> Pin<Box<dyn Future<Output = Result<HashSet<i64>, TelegramError>> + Send + 'a>> {
+        Box::pin(async { Err(TelegramError::NotConnected) })
+    }
+
+    /// Waktu Unix menurut server Telegram.
+    fn server_time<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<i64, TelegramError>> + Send + 'a>> {
+        Box::pin(async { Err(TelegramError::NotConnected) })
+    }
 }
 
 #[cfg(test)]

@@ -205,12 +205,12 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
             "Delete permanently (also delete from Telegram, cannot be undone)"
         }
         TextKey::DialogDeletePermanentWarning => {
-            "The item will be permanently removed from the local index and old snapshots will be purged. Telegram messages are deleted when no other file or packfile references them; if offline, deletion is queued automatically."
+            "The item will be permanently removed from the local index and old snapshots will be purged. Telegram messages are deleted when no other file or packfile references them; if offline, deletion is queued automatically. With sync on, data in Telegram is deleted after 24 hours."
         }
         TextKey::DialogPurgeConfirmTitle => "Permanently delete this item?",
         TextKey::DialogEmptyTrashTitle => "Empty entire Trash?",
         TextKey::DialogEmptyTrashBody => {
-            "All items in Trash will be permanently deleted along with orphan blobs in Telegram and old index snapshots. This cannot be undone."
+            "All items in Trash will be permanently deleted along with orphan blobs in Telegram and old index snapshots. This cannot be undone. With sync on, data in Telegram is deleted after 24 hours."
         }
         TextKey::TrashInfoBanner => "Items in Trash are kept until you permanently delete them.",
         TextKey::TrashEmptyTitle => "Trash is empty",
@@ -237,6 +237,41 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::TransferStatusFailed => "Failed",
         TextKey::TransferStatusCancelled => "Cancelled",
         TextKey::TransferSummaryActive => "active",
+        TextKey::StatusSyncActive => "Sync: On",
+        TextKey::StatusSyncDelayed => "Sync: Delayed",
+        TextKey::StatusSyncNotJoined => "Sync: Not joined",
+        TextKey::SyncTitle => "Sync Between Devices",
+        TextKey::SyncIntro => {
+            "Use this vault on several computers with the same Telegram account. Changes on one computer appear on the others."
+        }
+        TextKey::SyncActive => "On",
+        TextKey::SyncAvailableBody => {
+            "Sync is already on at another device. Until you join, this device stops uploading index backups and does not delete data from Telegram."
+        }
+        TextKey::ActionEnableSync => "Turn On Sync",
+        TextKey::ActionJoinSync => "Join This Device",
+        TextKey::SyncEnableConfirm => {
+            "Update NusaDisk on every computer first: older versions do not know about sync and may delete data that is still in use. The vault on this computer becomes the starting point. Sync cannot be turned off again for this vault."
+        }
+        TextKey::SyncJoinConfirm => {
+            "The vault follows the other devices. Files that exist only here are added, and file versions that differ are moved to Trash."
+        }
+        TextKey::SyncEnabled => {
+            "Sync is on. On your other computers, open Settings and join, or restore the vault from this channel."
+        }
+        TextKey::SyncJoined => "This device has joined.",
+        TextKey::SyncUnavailableFiles => {
+            "Files that could not be added because their data is no longer in Telegram"
+        }
+        TextKey::SyncOldVersionSeen => {
+            "A computer still uses an older NusaDisk version. Update it; permanent deletion there may remove data still used here."
+        }
+        TextKey::SyncNotConnected => "Connect to Telegram first.",
+        TextKey::SyncNeedsUpdate => {
+            "This vault was changed by a newer NusaDisk version. Update the app to continue syncing and transferring."
+        }
+        TextKey::SyncOtherVault => "This channel holds sync data of another vault.",
+        TextKey::SyncDelayed => "Sync delayed, retrying automatically",
         TextKey::SettingsBackupLabel => "Telegram Index Backup",
         TextKey::SettingsBackupNever => "Never backed up",
         TextKey::ActionBackupIndexNow => "Back Up Index Now",

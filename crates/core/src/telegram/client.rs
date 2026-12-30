@@ -1366,7 +1366,11 @@ impl BlobTransport for GrammersTransport {
 
             // 2. Pindai riwayat pesan snapshot berdasarkan prefix caption.
             let mut search_iter = self.client.search_messages(peer).query(&prefix).limit(200);
-            while let Ok(Some(msg)) = search_iter.next().await {
+            let mut failure = None;
+            while let Some(msg) = search_iter.next().await.unwrap_or_else(|err| {
+                failure = Some(err);
+                None
+            }) {
                 if msg.text().starts_with(&prefix)
                     && let Some(Media::Document(doc)) = msg.media()
                 {
@@ -1383,7 +1387,10 @@ impl BlobTransport for GrammersTransport {
 
             // 3. Fallback scan 100 pesan terakhir bila indeks pencarian Telegram belum terindeks.
             let mut recent_iter = self.client.iter_messages(peer).limit(100);
-            while let Ok(Some(msg)) = recent_iter.next().await {
+            while let Some(msg) = recent_iter.next().await.unwrap_or_else(|err| {
+                failure = Some(err);
+                None
+            }) {
                 if msg.text().starts_with(&prefix)
                     && let Some(Media::Document(doc)) = msg.media()
                 {
@@ -1398,9 +1405,84 @@ impl BlobTransport for GrammersTransport {
                 }
             }
 
+            // Tanpa hasil, pencarian yang gagal tidak boleh dikira "tidak ada".
+            if let Some(err) = failure
+                && found.is_empty()
+            {
+                return Err(map_invocation_error(err));
+            }
+
             let mut list: Vec<SnapshotMessageRef> = found.into_values().collect();
             list.sort_by_key(|a| std::cmp::Reverse(a.message_id));
             Ok(list)
+        })
+    }
+
+    fn list_messages_after<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        after: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ChannelMessage>, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let peer = self.resolve_channel_peer(channel, false).await?;
+            let mut iter = self.client.iter_messages(peer);
+            let mut found = Vec::new();
+            while let Some(msg) = iter.next().await.map_err(map_invocation_error)? {
+                let id = i64::from(msg.id());
+                if id <= after {
+                    break;
+                }
+                found.push(ChannelMessage {
+                    id,
+                    date: msg.date().as_second(),
+                    caption: msg.text().to_owned(),
+                });
+            }
+            found.reverse();
+            Ok(found)
+        })
+    }
+
+    fn existing_messages<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_ids: &'a [i64],
+    ) -> Pin<Box<dyn Future<Output = Result<HashSet<i64>, TelegramError>> + Send + 'a>> {
+        let ids: Vec<i32> = message_ids
+            .iter()
+            .filter_map(|&id| i32::try_from(id).ok())
+            .collect();
+        Box::pin(async move {
+            let peer = self.resolve_channel_peer(channel, false).await?;
+            let mut existing = HashSet::new();
+            for chunk in ids.chunks(TELEGRAM_DELETE_BATCH_SIZE) {
+                let messages = self
+                    .client
+                    .get_messages_by_id(peer, chunk)
+                    .await
+                    .map_err(map_invocation_error)?;
+                // Pesan yang sudah dihapus bisa kembali sebagai pesan kosong.
+                let kept = messages.into_iter().flatten();
+                existing.extend(
+                    kept.filter(|msg| msg.media().is_some())
+                        .map(|msg| i64::from(msg.id())),
+                );
+            }
+            Ok(existing)
+        })
+    }
+
+    fn server_time<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<i64, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let config = self
+                .client
+                .invoke(&tl::functions::help::GetConfig {})
+                .await
+                .map_err(map_invocation_error)?;
+            let tl::enums::Config::Config(config) = config;
+            Ok(i64::from(config.date))
         })
     }
 }

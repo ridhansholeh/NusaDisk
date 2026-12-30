@@ -26,6 +26,7 @@ use gpui_kit::{
     Styled as _, Task, Window, div, px,
 };
 use nusadisk_core::db::{DriveBacklog, TransferStatus, VaultDb};
+use nusadisk_core::sync::SyncStatus;
 use nusadisk_core::telegram::TelegramSessionState;
 use nusadisk_core::vault::VaultState;
 use nusadisk_core::{
@@ -104,6 +105,7 @@ pub struct NusaDiskShell {
     reconnecting_telegram: bool,
     last_snapshot_at: Option<i64>,
     backup_in_progress: bool,
+    sync_status: SyncStatus,
     transfers_paused: bool,
     active_transfer_count: usize,
     trash_count: usize,
@@ -367,6 +369,7 @@ impl NusaDiskShell {
             reconnecting_telegram: false,
             last_snapshot_at: None,
             backup_in_progress: false,
+            sync_status: SyncStatus::default(),
             transfers_paused: false,
             active_transfer_count: 0,
             trash_count: 0,
@@ -684,6 +687,18 @@ impl NusaDiskShell {
                     view.set_backup_status(last_snapshot_at, in_progress, cx);
                 });
                 cx.notify();
+            }
+            EngineEvent::SyncStatusChanged(status) => {
+                self.sync_status = status.clone();
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_sync_status(status, cx);
+                });
+                cx.notify();
+            }
+            EngineEvent::SyncActivated(activation) => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.on_sync_activated(activation, cx);
+                });
             }
             EngineEvent::BotWorkersUpdated(workers) => {
                 self.settings_view.update(cx, |view, cx| {

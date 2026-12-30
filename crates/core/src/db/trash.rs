@@ -541,11 +541,15 @@ pub(super) fn drop_orphan_blobs(
                 "DELETE FROM blobs WHERE id = ?1",
                 params![blob_id.as_slice()],
             )?;
-            queued_telegram_deletes += tx.execute(
-                "INSERT OR IGNORE INTO pending_telegram_deletes (channel_id, message_id, reason, created_at)
-                 VALUES (?1, ?2, 'blob', ?3)",
-                params![channel_id, message_id, now],
-            )?;
+            queued_telegram_deletes += if sync::is_enabled(tx)? {
+                sync::trash_blob(tx, channel_id, message_id)?
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO pending_telegram_deletes (channel_id, message_id, reason, created_at)
+                     VALUES (?1, ?2, 'blob', ?3)",
+                    params![channel_id, message_id, now],
+                )?
+            };
             orphan_blob_ids.push(blob_id);
         }
     }

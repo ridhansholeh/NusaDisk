@@ -740,7 +740,7 @@ pub(super) fn row_to_node(row: &Row<'_>) -> rusqlite::Result<NodeRecord> {
     })
 }
 
-fn row_to_blob(row: &Row<'_>) -> rusqlite::Result<BlobRecord> {
+pub(super) fn row_to_blob(row: &Row<'_>) -> rusqlite::Result<BlobRecord> {
     let id_vec: Vec<u8> = row.get(0)?;
     let id: [u8; BLOB_ID_LEN] = id_vec.try_into().map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(

@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::BLOB_ID_LEN;
 use crate::db::{NodeRecord, TransferDirection, TrashedNodeRecord};
+use crate::sync::{SyncActivation, SyncStatus};
 use crate::telegram::AuthChallenge;
 use crate::transfer::TransferJobView;
 use crate::updater::{UpdateReleaseInfo, UpdateState};
@@ -109,6 +110,8 @@ pub enum EngineCommand {
     ClearFinishedTransfers,
     /// Cadangkan snapshot indeks SQLite terenkripsi (`NUSADISK_INDEX_v1`) sekarang.
     BackupIndexNow,
+    /// Aktifkan sync beberapa perangkat, atau bergabung bila sudah aktif di channel.
+    EnableSync,
     /// Periksa apakah channel Telegram memiliki snapshot indeks `NUSADISK_INDEX_v1`.
     CheckChannelSnapshot { channel: TelegramChannelInfo },
     /// Pulihkan database SQLite vault dari snapshot indeks ter-pin di channel.
@@ -286,6 +289,7 @@ impl fmt::Debug for EngineCommand {
                 .finish(),
             Self::ClearFinishedTransfers => f.write_str("ClearFinishedTransfers"),
             Self::BackupIndexNow => f.write_str("BackupIndexNow"),
+            Self::EnableSync => f.write_str("EnableSync"),
             Self::CheckChannelSnapshot { channel } => f
                 .debug_struct("CheckChannelSnapshot")
                 .field("channel_id", &channel.channel_id)
@@ -391,7 +395,10 @@ impl Default for EngineStatus {
 #[derive(Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     /// Balasan atas [`EngineCommand::Ping`].
-    Pong { seq: u64, uptime_ms: u64 },
+    Pong {
+        seq: u64,
+        uptime_ms: u64,
+    },
     /// Balasan atas [`EngineCommand::QueryStatus`].
     Status(EngineStatus),
     /// Perubahan status siklus hidup vault.
@@ -406,9 +413,13 @@ pub enum EngineEvent {
     /// Daftar Private Channel Telegram yang berhasil diambil.
     TelegramChannelsListed(Vec<TelegramChannelInfo>),
     /// Vault baru berhasil diinisialisasi; `recovery_key` hanya ditampilkan sekali.
-    VaultInitialized { recovery_key: String },
+    VaultInitialized {
+        recovery_key: String,
+    },
     /// Pesan error ramah-pengguna untuk operasi vault/Telegram.
-    VaultError { message: String },
+    VaultError {
+        message: String,
+    },
     /// Daftar node di bawah `parent_id`.
     NodesListed {
         parent_id: Option<String>,
@@ -424,7 +435,9 @@ pub enum EngineEvent {
         trash_count: usize,
     },
     /// Pemindahan node selesai; `renamed` berisi nama baru item yang bentrok.
-    NodesMoved { renamed: Vec<String> },
+    NodesMoved {
+        renamed: Vec<String>,
+    },
     /// Pemindahan node ditolak; tidak ada node yang berpindah.
     MoveNodesFailed {
         /// Folder dipindahkan ke dirinya sendiri atau ke subfoldernya.
@@ -432,21 +445,30 @@ pub enum EngineEvent {
         message: String,
     },
     /// Seluruh folder aktif di vault, terurut menurut nama.
-    AllFoldersListed { folders: Vec<NodeRecord> },
+    AllFoldersListed {
+        folders: Vec<NodeRecord>,
+    },
     /// Blob orphan yang telah dihapus permanen dari indeks (untuk eviction cache VFS).
-    BlobsPurged { blob_ids: Vec<[u8; BLOB_ID_LEN]> },
+    BlobsPurged {
+        blob_ids: Vec<[u8; BLOB_ID_LEN]>,
+    },
     /// Thumbnail WebP terdekripsi yang siap ditampilkan di Galeri.
     ThumbnailsLoaded {
         items: Vec<(String, u32, u32, Vec<u8>)>,
     },
     /// Pembaruan daftar job antrean transfer.
-    TransferQueueUpdated { jobs: Vec<TransferJobView> },
+    TransferQueueUpdated {
+        jobs: Vec<TransferJobView>,
+    },
     /// Pembaruan status backup snapshot indeks (`NUSADISK_INDEX_v1`).
     IndexBackupUpdated {
         last_snapshot_at: Option<i64>,
         message_id: Option<i64>,
         in_progress: bool,
     },
+    SyncStatusChanged(SyncStatus),
+    /// Sync baru saja aktif di perangkat ini.
+    SyncActivated(SyncActivation),
     /// Ditemukan snapshot indeks ter-pin di channel saat onboarding/pemulihan.
     ChannelSnapshotFound {
         channel_id: i64,
@@ -454,7 +476,9 @@ pub enum EngineEvent {
         caption: String,
     },
     /// Pemulihan vault dari snapshot indeks berhasil.
-    SnapshotRestored { node_count: usize },
+    SnapshotRestored {
+        node_count: usize,
+    },
     /// Transfer file tunggal selesai (beserta hash BLAKE3 hex).
     TransferFinished {
         direction: TransferDirection,
@@ -476,15 +500,21 @@ pub enum EngineEvent {
         message: Option<String>,
     },
     /// Kesalahan saat menambahkan atau memproses Bot Worker.
-    BotActionError { message: String },
+    BotActionError {
+        message: String,
+    },
     /// Pengaturan virtual drive & cache dimuat atau disimpan.
     VfsSettingsLoaded(VfsSettings),
     /// Master Passphrase berhasil diperbarui.
     PassphraseChanged,
     /// Recovery Key berhasil diverifikasi & dibuka untuk ditampilkan.
-    RecoveryKeyExported { recovery_key: Zeroizing<String> },
+    RecoveryKeyExported {
+        recovery_key: Zeroizing<String>,
+    },
     /// Kesalahan pada operasi keamanan (ganti passphrase / ekspor Recovery Key).
-    SecurityActionError { message: String },
+    SecurityActionError {
+        message: String,
+    },
     /// Pembaruan status checker/downloader auto-updater.
     UpdateStateChanged(UpdateState),
     /// Menandakan loop engine telah berhenti dengan rapi.
@@ -578,6 +608,12 @@ impl fmt::Debug for EngineEvent {
                 .field("message_id", message_id)
                 .field("in_progress", in_progress)
                 .finish(),
+            Self::SyncStatusChanged(status) => {
+                f.debug_tuple("SyncStatusChanged").field(status).finish()
+            }
+            Self::SyncActivated(activation) => {
+                f.debug_tuple("SyncActivated").field(activation).finish()
+            }
             Self::ChannelSnapshotFound {
                 channel_id,
                 message_id,

@@ -126,3 +126,39 @@ fn password_manager_error_is_translated_wherever_it_is_wrapped() {
     }
     assert_eq!(localized_error(Locale::Id, "lain".into()), "lain");
 }
+
+#[gpui_kit::test]
+fn enabling_sync_needs_a_confirmation(cx: &mut gpui_kit::TestAppContext) {
+    use std::cell::Cell;
+
+    cx.update(gpui_kit::init);
+    let sent = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&sent);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = SettingsDialogView::new(
+            VfsSettings::default(),
+            Rc::new(move |command| {
+                assert_eq!(command, EngineCommand::EnableSync);
+                counter.set(counter.get() + 1);
+            }),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+            window,
+            cx,
+        );
+        view.active_tab = SettingsTab::Security;
+        view
+    });
+    let click = |id: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+        let bounds = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+    click("settings-sync-enable", cx);
+    assert_eq!(sent.get(), 0);
+    assert!(view.read_with(cx, |view, _| view.sync_confirming));
+    click("settings-sync-confirm", cx);
+    assert_eq!(sent.get(), 1);
+}

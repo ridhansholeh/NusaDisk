@@ -6,10 +6,11 @@ use tracing::info;
 
 use crate::db::TransferStatus;
 use crate::recovery::{
-    BACKUP_DEBOUNCE_SECS, INDEX_SNAPSHOT_CAPTION_PREFIX, META_PENDING_PIN_MSG_ID,
-    backup_index_snapshot_with_retention, load_last_snapshot_meta,
+    BACKUP_DEBOUNCE_SECS, META_PENDING_PIN_MSG_ID, RecoveryError,
+    backup_index_snapshot_with_retention, load_last_snapshot_meta, snapshot_caption_prefix,
 };
 use crate::staging::UPLOAD_DELAY_SECS;
+use crate::sync::PUSH_DELAY_SECS;
 use crate::telegram::{
     BlobTransport, TELEGRAM_DELETE_BATCH_SIZE, TelegramError, clear_session_file,
 };
@@ -17,6 +18,7 @@ use crate::transfer::TransferJobView;
 use crate::vault::{VaultState, load_wrapped_root_key, save_telegram_api_id};
 use crate::workers::BotWorkerView;
 
+use super::sync::sync_active_in;
 use super::*;
 
 /// Kunci yang hilang tidak akan kembali, jadi hanya login ulang yang menolong. File
@@ -285,14 +287,16 @@ impl EngineContext {
             let retry_after_secs = if let Some(target_id) = target_id_opt {
                 match transport.pin_message(&channel, target_id).await {
                     Ok(()) => {
+                        let mut prefix = None;
                         if let Ok(db) =
                             VaultDb::open_existing(&db_path).or_else(|_| VaultDb::open(&db_path))
                         {
                             let _ = db.delete_meta(META_PENDING_PIN_MSG_ID);
+                            prefix = snapshot_caption_prefix(&db).ok();
                         }
-                        if let Ok(list) = transport
-                            .list_snapshot_messages(&channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
-                            .await
+                        if let Some(prefix) = prefix
+                            && let Ok(list) =
+                                transport.list_snapshot_messages(&channel, prefix).await
                         {
                             for msg in list
                                 .into_iter()
@@ -332,7 +336,12 @@ impl EngineContext {
         });
     }
 
+    /// Menjadwalkan pencadangan perubahan, atau pengirimannya bila sync aktif.
     pub(super) fn schedule_debounced_backup(&mut self, internal_tx: &Sender<InternalEvent>) {
+        if self.sync_enabled() {
+            self.schedule_sync(PUSH_DELAY_SECS, internal_tx);
+            return;
+        }
         self.cancel_backup_debounce();
         let tx = internal_tx.clone();
         self.backup_debounce_task = Some(tokio::spawn(async move {
@@ -424,6 +433,9 @@ impl EngineContext {
         event_tx: &Sender<EngineEvent>,
     ) {
         self.cancel_backup_debounce();
+        if self.sync_status.available || self.sync_status.working {
+            return;
+        }
         if self.backup_in_progress {
             self.backup_pending = true;
             if purge_old_snapshots {
@@ -458,6 +470,7 @@ impl EngineContext {
         )
         .await;
         let tx = internal_tx.clone();
+        let found_tx = tx.clone();
         let rt_handle = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name("nusadisk-backup".to_owned())
@@ -492,7 +505,12 @@ impl EngineContext {
                                 res.pin_retry_after_secs,
                             )
                         })
-                        .map_err(|e| e.to_string()),
+                        .map_err(|err| {
+                            if matches!(err, RecoveryError::SyncActiveElsewhere) {
+                                let _ = found_tx.try_send(InternalEvent::SyncFound);
+                            }
+                            err.to_string()
+                        }),
                         Err(err) => Err(err.to_string()),
                     }
                 });
@@ -519,9 +537,10 @@ impl EngineContext {
         ) else {
             return;
         };
-        if db.count_pending_telegram_deletes().unwrap_or(0) == 0 {
+        if self.sync_status.available || db.count_pending_telegram_deletes().unwrap_or(0) == 0 {
             return;
         }
+        let synced = db.sync_enabled().unwrap_or(false);
 
         self.cancel_delete_retry();
         self.delete_drain_in_progress = true;
@@ -531,8 +550,27 @@ impl EngineContext {
         tokio::spawn(async move {
             let mut deleted_total = 0usize;
             let mut retry_after_secs: Option<u64> = None;
+            // Blob yang tidak dipakai di sini bisa masih dipakai perangkat yang memakai
+            // sync.
+            let allowed = synced
+                || match sync_active_in(transport.as_ref(), &channel).await {
+                    Ok(found) => {
+                        if found {
+                            let _ = tx.send(InternalEvent::SyncFound).await;
+                        }
+                        !found
+                    }
+                    Err(err) => {
+                        warn!(?err, "failed to check for sync before deleting");
+                        retry_after_secs = Some(30);
+                        false
+                    }
+                };
 
             loop {
+                if !allowed {
+                    break;
+                }
                 let batch =
                     match VaultDb::open_existing(&db_path).or_else(|_| VaultDb::open(&db_path)) {
                         Ok(db) => db
@@ -692,6 +730,11 @@ impl EngineContext {
             self.transfer_wake.notify_one();
             return;
         }
+        if self.sync_enabled() && !self.sync_ready {
+            // Unggahan bisa memakai ulang blob yang sudah dihapus perangkat lain.
+            self.schedule_sync(0, internal_tx);
+            return;
+        }
         let (Some(root_key), Some(channel), Some(transport)) = (
             self.root_key.as_ref(),
             self.channel.clone(),
@@ -745,6 +788,7 @@ impl EngineContext {
         if let Some(prev) = self.transport.replace(next) {
             prev.shutdown().await;
         }
+        self.sync_ready = false;
         self.sync_read_handle();
     }
 
@@ -808,6 +852,7 @@ impl EngineContext {
             )
             .await;
             let _ = emit(event_tx, EngineEvent::Status(self.status.clone())).await;
+            self.mark_sync_offline(event_tx).await;
             return;
         };
 

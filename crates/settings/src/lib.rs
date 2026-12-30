@@ -26,6 +26,7 @@ use gpui_kit::{
     SharedString, Styled as _, Window, div, px,
 };
 use nusadisk_core::security::SECRET_STORE_UNAVAILABLE;
+use nusadisk_core::sync::{SyncActivation, SyncStatus};
 use nusadisk_core::{
     BotWorkerView, EngineCommand, InstallMode, UpdateFailure, UpdateState, VfsSettings, Zeroizing,
     detect_install_mode,
@@ -92,6 +93,10 @@ pub struct SettingsDialogView {
     bot_feedback: Option<BotFeedback>,
     last_snapshot_at: Option<i64>,
     backup_in_progress: bool,
+    sync_status: SyncStatus,
+    sync_activation: Option<SyncActivation>,
+    /// Menunggu persetujuan sebelum mengaktifkan atau bergabung.
+    sync_confirming: bool,
     install_mode: InstallMode,
     update_state: UpdateState,
     volume_label_input: Entity<InputState>,
@@ -165,6 +170,9 @@ impl SettingsDialogView {
             bot_feedback: None,
             last_snapshot_at: None,
             backup_in_progress: false,
+            sync_status: SyncStatus::default(),
+            sync_activation: None,
+            sync_confirming: false,
             install_mode: detect_install_mode(),
             update_state: UpdateState::Idle,
             volume_label_input,
@@ -246,6 +254,8 @@ impl SettingsDialogView {
         self.security_feedback = None;
         self.security_busy = false;
         self.bot_feedback = None;
+        self.sync_activation = None;
+        self.sync_confirming = false;
         cx.notify();
     }
 

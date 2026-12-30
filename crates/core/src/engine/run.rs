@@ -6,7 +6,7 @@ use tracing::{debug, info};
 
 use crate::db::{self, TransferDirection, TransferStatus};
 use crate::recovery::{
-    INDEX_SNAPSHOT_CAPTION_PREFIX, load_last_snapshot_meta, restore_index_snapshot_to_path,
+    find_index_snapshot, load_last_snapshot_meta, restore_index_snapshot_to_path,
 };
 use crate::security::SecurityError;
 use crate::storage::{DEFAULT_MAX_BLOB_PLAIN_SIZE, download_file_decrypted, upload_file_encrypted};
@@ -19,9 +19,9 @@ use crate::updater::{
     AUTO_CHECK_COOLDOWN_SECS, UpdateState, detect_install_mode, effective_signing_pubkey,
 };
 use crate::vault::{
-    VaultState, change_vault_passphrase, export_vault_recovery_key, initialize_new_vault,
-    load_channel_info, load_telegram_api_id, load_vfs_settings, save_channel_info,
-    save_telegram_api_id, save_vfs_settings, unlock_vault_with_passphrase,
+    VaultError, VaultState, change_vault_passphrase, export_vault_recovery_key,
+    initialize_new_vault, load_channel_info, load_telegram_api_id, load_vfs_settings,
+    save_channel_info, save_telegram_api_id, save_vfs_settings, unlock_vault_with_passphrase,
     unlock_vault_with_recovery_key,
 };
 use crate::workers::{MAX_BOT_WORKERS, decrypt_bot_token, encrypt_bot_token};
@@ -116,6 +116,10 @@ pub(super) async fn run_engine_loop(
         delete_drain_in_progress: false,
         delete_drain_pending: false,
         delete_retry_task: None,
+        sync_timer: None,
+        sync_running: false,
+        sync_ready: false,
+        sync_status: SyncStatus::default(),
         last_filter: (None, Some("all".to_owned()), None),
         vfs_settings: vfs_settings.clone(),
         status: EngineStatus::default(),
@@ -141,6 +145,7 @@ pub(super) async fn run_engine_loop(
         )
         .await;
     }
+    ctx.emit_sync_status(&event_tx).await;
     ctx.emit_transfer_queue(&event_tx).await;
     let _ = emit(
         &event_tx,
@@ -188,8 +193,9 @@ pub(super) async fn run_engine_loop(
                             .await;
                             let _ = emit(&event_tx, EngineEvent::Status(ctx.status.clone())).await;
                             if matches!(ctx.session_state, TelegramSessionState::Connected { .. }) {
-                                ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                                ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                                ctx.resume_channel_work(&internal_tx);
+                            } else {
+                                ctx.mark_sync_offline(&event_tx).await;
                             }
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
@@ -200,8 +206,7 @@ pub(super) async fn run_engine_loop(
                         } => {
                             ctx.mark_authorized(Some(api_id), user_display, &event_tx)
                                 .await;
-                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                            ctx.resume_channel_work(&internal_tx);
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -210,16 +215,7 @@ pub(super) async fn run_engine_loop(
                             ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
                         }
                         InternalEvent::DriveChanged => {
-                            // Folder yang sedang dibuka bisa saja ikut terhapus.
-                            let (parent, category, search) = ctx.last_filter.clone();
-                            let parent = parent.filter(|id| {
-                                ctx.db
-                                    .as_ref()
-                                    .is_some_and(|db| matches!(db.get_node(id), Ok(Some(_))))
-                            });
-                            ctx.last_filter.0 = parent.clone();
-                            ctx.emit_explorer_snapshot(parent, category, search, &event_tx)
-                                .await;
+                            ctx.emit_current_folder(&event_tx).await;
                             ctx.queue_drive_uploads(&internal_tx, &event_tx).await;
                             ctx.schedule_debounced_backup(&internal_tx);
                         }
@@ -286,9 +282,16 @@ pub(super) async fn run_engine_loop(
                                         },
                                     )
                                     .await;
-                                    let _ =
-                                        emit(&event_tx, EngineEvent::VaultError { message }).await;
+                                    // Bila sync aktif di perangkat lain, statusnya sudah
+                                    // menjelaskan.
+                                    if !ctx.sync_status.available {
+                                        let _ = emit(&event_tx, EngineEvent::VaultError { message })
+                                            .await;
+                                    }
                                 }
+                            }
+                            if ctx.sync_status.working {
+                                ctx.enable_sync(&internal_tx, &event_tx).await;
                             }
                             if ctx.backup_pending {
                                 let purge_old = ctx.backup_pending_purge_old;
@@ -338,6 +341,16 @@ pub(super) async fn run_engine_loop(
                             ctx.delete_retry_task = None;
                             ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
                         }
+                        InternalEvent::SyncTick => {
+                            ctx.sync_timer = None;
+                            if ctx.sync_enabled() {
+                                ctx.spawn_sync(false, &internal_tx);
+                            }
+                        }
+                        InternalEvent::SyncFinished { result } => {
+                            ctx.finish_sync(result, &internal_tx, &event_tx).await;
+                        }
+                        InternalEvent::SyncFound => ctx.mark_sync_available(&event_tx).await,
                         InternalEvent::RestoreFinished { channel, result } => match result {
                             Ok((root_key, node_count)) => {
                                 if let Ok(reopened) = VaultDb::open(&ctx.db_path) {
@@ -362,6 +375,10 @@ pub(super) async fn run_engine_loop(
                                 .await;
                                 let _ =
                                     emit(&event_tx, EngineEvent::Status(ctx.status.clone())).await;
+                                ctx.sync_ready = false;
+                                ctx.sync_status = SyncStatus::default();
+                                ctx.emit_sync_status(&event_tx).await;
+                                ctx.resume_channel_work(&internal_tx);
                             }
                             Err(message) => {
                                 let _ = emit(&event_tx, EngineEvent::VaultError { message }).await;
@@ -639,8 +656,7 @@ pub(super) async fn run_engine_loop(
                                 &event_tx,
                             )
                             .await;
-                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                            ctx.resume_channel_work(&internal_tx);
                         }
                         let _ = emit(&event_tx, EngineEvent::TelegramAuthUpdated(challenge)).await;
                     }
@@ -675,8 +691,7 @@ pub(super) async fn run_engine_loop(
                                 &event_tx,
                             )
                             .await;
-                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                            ctx.resume_channel_work(&internal_tx);
                         }
                         let _ = emit(&event_tx, EngineEvent::TelegramAuthUpdated(challenge)).await;
                     }
@@ -755,6 +770,15 @@ pub(super) async fn run_engine_loop(
                 }
             }
             EngineCommand::TelegramSelectChannel { channel } => {
+                let moved = ctx.channel.as_ref().map(|c| c.channel_id) != Some(channel.channel_id);
+                if moved
+                    && ctx.sync_enabled()
+                    && let Some(db) = ctx.db.as_mut()
+                    && let Err(err) = db.disable_sync()
+                {
+                    // Catatan sync hanya berlaku untuk channel lamanya.
+                    warn!(?err, "failed to turn off sync for the previous channel");
+                }
                 if let Some(db) = ctx.db.as_ref()
                     && let Err(err) = save_channel_info(db, &channel)
                 {
@@ -852,8 +876,7 @@ pub(super) async fn run_engine_loop(
                         if matches!(ctx.session_state, TelegramSessionState::Disconnected) {
                             ctx.spawn_session_check(&internal_tx, &event_tx).await;
                         } else {
-                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                            ctx.resume_channel_work(&internal_tx);
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -893,8 +916,7 @@ pub(super) async fn run_engine_loop(
                         if matches!(ctx.session_state, TelegramSessionState::Disconnected) {
                             ctx.spawn_session_check(&internal_tx, &event_tx).await;
                         } else {
-                            ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                            ctx.spawn_pending_snapshot_pin_if_ready(&internal_tx);
+                            ctx.resume_channel_work(&internal_tx);
                             ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
                                 .await;
                         }
@@ -915,8 +937,10 @@ pub(super) async fn run_engine_loop(
                 ctx.cancel_backup_debounce();
                 ctx.cancel_pin_retry();
                 ctx.cancel_delete_retry();
+                ctx.cancel_sync_timer();
                 ctx.shutdown_all_bots().await;
                 ctx.root_key = None;
+                ctx.sync_ready = false;
                 ctx.sync_read_handle();
                 let _ = emit(
                     &event_tx,
@@ -1098,8 +1122,7 @@ pub(super) async fn run_engine_loop(
                         }
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                        ctx.spawn_backup_now(true, &internal_tx, &event_tx).await;
+                        ctx.publish_purge(&internal_tx, &event_tx).await;
                     }
                     Err(err) => {
                         let _ = emit(
@@ -1129,8 +1152,7 @@ pub(super) async fn run_engine_loop(
                         }
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
-                        ctx.spawn_backup_now(true, &internal_tx, &event_tx).await;
+                        ctx.publish_purge(&internal_tx, &event_tx).await;
                     }
                     Err(err) => {
                         let _ = emit(
@@ -1306,15 +1328,14 @@ pub(super) async fn run_engine_loop(
             EngineCommand::BackupIndexNow => {
                 ctx.spawn_backup_now(false, &internal_tx, &event_tx).await;
             }
+            EngineCommand::EnableSync => ctx.enable_sync(&internal_tx, &event_tx).await,
             EngineCommand::CheckChannelSnapshot { channel } => {
                 let Some(transport) = ctx.transport.clone() else {
                     continue;
                 };
                 let tx = event_tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(Some(snap)) = transport
-                        .find_latest_snapshot(&channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
-                        .await
+                    if let Ok(Some(snap)) = find_index_snapshot(transport.as_ref(), &channel).await
                     {
                         let _ = tx
                             .send(EngineEvent::ChannelSnapshotFound {
@@ -1343,6 +1364,7 @@ pub(super) async fn run_engine_loop(
                     continue;
                 };
                 ctx.cancel_transfer_worker();
+                ctx.cancel_sync_timer();
                 // Tutup handle DB lama sebelum file diganti di Windows.
                 ctx.db = None;
                 let dest_path = ctx.db_path.clone();
@@ -1889,12 +1911,17 @@ pub(super) async fn run_engine_loop(
                 let params = ctx.kdf_params;
                 let res = tokio::task::spawn_blocking(move || {
                     let db = VaultDb::open_existing(&db_path)?;
-                    change_vault_passphrase(&db, &old_passphrase, &new_passphrase, params)
+                    change_vault_passphrase(&db, &old_passphrase, &new_passphrase, params)?;
+                    db.mark_passphrase_changed()?;
+                    Ok::<_, VaultError>(())
                 })
                 .await;
                 match res {
                     Ok(Ok(())) => {
                         let _ = emit(&event_tx, EngineEvent::PassphraseChanged).await;
+                        if ctx.sync_enabled() {
+                            ctx.schedule_debounced_backup(&internal_tx);
+                        }
                         // Cadangan lama masih bisa dibuka dengan passphrase lama.
                         ctx.spawn_backup_now(true, &internal_tx, &event_tx).await;
                     }
@@ -2098,6 +2125,7 @@ pub(super) async fn run_engine_loop(
                 ctx.cancel_backup_debounce();
                 ctx.cancel_pin_retry();
                 ctx.cancel_delete_retry();
+                ctx.cancel_sync_timer();
                 ctx.cancel_reconnect();
                 ctx.cancel_qr_poll();
                 ctx.read_handle.set_session(None);
