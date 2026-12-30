@@ -118,6 +118,7 @@ impl SettingsDialogView {
                     ),
                 cx,
             ))
+            .child(self.render_sync_card(cx))
             .when_some(self.security_feedback.as_ref(), |this, (ok, msg)| {
                 this.child(settings_feedback_box(*ok, msg.clone(), cx))
             })

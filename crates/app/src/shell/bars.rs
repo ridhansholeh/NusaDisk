@@ -278,6 +278,15 @@ impl NusaDiskShell {
                 };
                 let index_text = if self.backup_in_progress {
                     tr(cx, TextKey::LoadingBackingUpIndex).to_owned()
+                } else if self.sync_status.available {
+                    index_summary(TextKey::StatusSyncNotJoined, stats)
+                } else if self.sync_status.enabled {
+                    let prefix = if self.sync_status.error.is_some() {
+                        TextKey::StatusSyncDelayed
+                    } else {
+                        TextKey::StatusSyncActive
+                    };
+                    index_summary(prefix, stats)
                 } else if self.last_snapshot_at.is_some() {
                     index_summary(TextKey::StatusIndexSynced, stats)
                 } else {

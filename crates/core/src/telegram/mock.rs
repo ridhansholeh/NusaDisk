@@ -24,6 +24,8 @@ pub struct MockBlobTransport {
     inject_download_delays: Mutex<VecDeque<Duration>>,
     inject_delete_flood_wait_once: Mutex<Option<u64>>,
     inject_pin_flood_wait_once: Mutex<Option<u64>>,
+    clock: Mutex<i64>,
+    dates: Mutex<HashMap<(i64, i64), i64>>,
 }
 
 impl Default for MockBlobTransport {
@@ -51,7 +53,22 @@ impl MockBlobTransport {
             inject_download_delays: Mutex::new(VecDeque::new()),
             inject_delete_flood_wait_once: Mutex::new(None),
             inject_pin_flood_wait_once: Mutex::new(None),
+            clock: Mutex::new(0),
+            dates: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Mengatur waktu server; pesan berikutnya bertanggal ini.
+    pub fn set_server_time(&self, time: i64) {
+        *self.clock.lock().unwrap() = time;
+    }
+
+    fn stamp(&self, channel_id: i64, message_id: i64) {
+        let now = *self.clock.lock().unwrap();
+        self.dates
+            .lock()
+            .unwrap()
+            .insert((channel_id, message_id), now);
     }
 
     /// Mengembalikan jumlah pemanggilan `pin_message` di mock transport.
@@ -163,6 +180,7 @@ impl BlobTransport for MockBlobTransport {
             let mut next_id = self.next_message_id.lock().unwrap();
             let message_id = *next_id;
             *next_id += 1;
+            self.stamp(channel.channel_id, message_id);
             let len = payload.len() as u64;
             self.blobs
                 .lock()
@@ -253,6 +271,7 @@ impl BlobTransport for MockBlobTransport {
             let mut next_id = self.next_message_id.lock().unwrap();
             let message_id = *next_id;
             *next_id += 1;
+            self.stamp(channel.channel_id, message_id);
             self.blobs
                 .lock()
                 .unwrap()
@@ -328,6 +347,7 @@ impl BlobTransport for MockBlobTransport {
             let mut next_id = self.next_message_id.lock().unwrap();
             let message_id = *next_id;
             *next_id += 1;
+            self.stamp(channel.channel_id, message_id);
             let len = payload.len() as u64;
             self.blobs
                 .lock()
@@ -473,6 +493,50 @@ impl BlobTransport for MockBlobTransport {
             list.sort_by_key(|a| std::cmp::Reverse(a.message_id));
             Ok(list)
         })
+    }
+
+    fn list_messages_after<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        after: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ChannelMessage>, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let captions = self.captions.lock().unwrap();
+            let dates = self.dates.lock().unwrap();
+            let mut found: Vec<ChannelMessage> = self
+                .blobs
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(channel_id, id)| *channel_id == channel.channel_id && *id > after)
+                .map(|key| ChannelMessage {
+                    id: key.1,
+                    date: dates.get(key).copied().unwrap_or_default(),
+                    caption: captions.get(key).cloned().unwrap_or_default(),
+                })
+                .collect();
+            found.sort_by_key(|message| message.id);
+            Ok(found)
+        })
+    }
+
+    fn existing_messages<'a>(
+        &'a self,
+        channel: &'a TelegramChannelInfo,
+        message_ids: &'a [i64],
+    ) -> Pin<Box<dyn Future<Output = Result<HashSet<i64>, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            let kept = message_ids.iter().copied();
+            Ok(kept
+                .filter(|&id| self.blob_exists(channel.channel_id, id))
+                .collect())
+        })
+    }
+
+    fn server_time<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<i64, TelegramError>> + Send + 'a>> {
+        Box::pin(async move { Ok(*self.clock.lock().unwrap()) })
     }
 }
 

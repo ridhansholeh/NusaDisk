@@ -13,6 +13,7 @@ pub mod recovery;
 pub mod security;
 pub mod staging;
 pub mod storage;
+pub mod sync;
 pub mod telegram;
 pub mod thumbnail;
 pub mod transfer;

@@ -205,12 +205,12 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
             "Hapus permanen (juga hapus dari Telegram, tidak bisa dipulihkan)"
         }
         TextKey::DialogDeletePermanentWarning => {
-            "Item akan dihapus permanen dari indeks lokal dan snapshot lama akan dibersihkan. Pesan di Telegram dihapus bila tidak dipakai file lain atau packfile; jika sedang offline, penghapusan otomatis diantrekan."
+            "Item akan dihapus permanen dari indeks lokal dan snapshot lama akan dibersihkan. Pesan di Telegram dihapus bila tidak dipakai file lain atau packfile; jika sedang offline, penghapusan otomatis diantrekan. Bila sync aktif, data di Telegram baru dihapus setelah 24 jam."
         }
         TextKey::DialogPurgeConfirmTitle => "Hapus permanen item ini?",
         TextKey::DialogEmptyTrashTitle => "Kosongkan seluruh Sampah?",
         TextKey::DialogEmptyTrashBody => {
-            "Seluruh item di Sampah akan dihapus permanen beserta blob orphan di Telegram dan snapshot indeks lama. Tindakan ini tidak bisa dibatalkan."
+            "Seluruh item di Sampah akan dihapus permanen beserta blob orphan di Telegram dan snapshot indeks lama. Tindakan ini tidak bisa dibatalkan. Bila sync aktif, data di Telegram baru dihapus setelah 24 jam."
         }
         TextKey::TrashInfoBanner => {
             "Item di Sampah disimpan sampai Anda menghapusnya secara permanen."
@@ -241,6 +241,41 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::TransferStatusFailed => "Gagal",
         TextKey::TransferStatusCancelled => "Dibatalkan",
         TextKey::TransferSummaryActive => "aktif",
+        TextKey::StatusSyncActive => "Sync: Aktif",
+        TextKey::StatusSyncDelayed => "Sync: Tertunda",
+        TextKey::StatusSyncNotJoined => "Sync: Belum digabungkan",
+        TextKey::SyncTitle => "Sync Beberapa Perangkat",
+        TextKey::SyncIntro => {
+            "Pakai vault ini di beberapa komputer dengan akun Telegram yang sama. Perubahan di satu komputer muncul di komputer lain."
+        }
+        TextKey::SyncActive => "Aktif",
+        TextKey::SyncAvailableBody => {
+            "Sync sudah aktif di perangkat lain. Sampai digabungkan, perangkat ini berhenti mengunggah cadangan indeks dan tidak menghapus data di Telegram."
+        }
+        TextKey::ActionEnableSync => "Aktifkan Sync",
+        TextKey::ActionJoinSync => "Gabungkan Perangkat Ini",
+        TextKey::SyncEnableConfirm => {
+            "Perbarui NusaDisk di semua komputer lebih dulu: versi lama tidak mengenal sync dan bisa menghapus data yang masih dipakai. Isi vault di komputer ini menjadi dasar. Sync tidak bisa dimatikan lagi untuk vault ini."
+        }
+        TextKey::SyncJoinConfirm => {
+            "Isi vault mengikuti perangkat lain. File yang hanya ada di sini ditambahkan, dan versi file yang berbeda dipindahkan ke Sampah."
+        }
+        TextKey::SyncEnabled => {
+            "Sync aktif. Di komputer lain, buka Pengaturan lalu gabungkan perangkatnya, atau pulihkan vault dari channel ini."
+        }
+        TextKey::SyncJoined => "Perangkat ini sudah bergabung.",
+        TextKey::SyncUnavailableFiles => {
+            "File yang tidak bisa ditambahkan karena datanya sudah tidak ada di Telegram"
+        }
+        TextKey::SyncOldVersionSeen => {
+            "Ada komputer yang masih memakai NusaDisk versi lama. Perbarui komputer itu; penghapusan permanen di sana bisa menghapus data yang masih dipakai di sini."
+        }
+        TextKey::SyncNotConnected => "Sambungkan Telegram lebih dulu.",
+        TextKey::SyncNeedsUpdate => {
+            "Vault ini sudah diubah oleh NusaDisk versi lebih baru. Perbarui aplikasi untuk melanjutkan sync dan transfer."
+        }
+        TextKey::SyncOtherVault => "Channel ini berisi sync milik vault lain.",
+        TextKey::SyncDelayed => "Sync tertunda, dicoba lagi otomatis",
         TextKey::SettingsBackupLabel => "Cadangan Indeks Telegram",
         TextKey::SettingsBackupNever => "Belum pernah dicadangkan",
         TextKey::ActionBackupIndexNow => "Cadangkan Indeks Sekarang",

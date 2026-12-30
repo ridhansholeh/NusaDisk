@@ -5,8 +5,9 @@
 //! `magic("NDIDX001") [8B] || wrapped_len [u32 LE] || wrapped_root_key_json [wrapped_len B]`
 //! `|| nonce [24B] || XChaCha20-Poly1305(zstd(sanitized_sqlite_bytes), aad = magic || wrapped_json)`
 
+use std::cmp::Reverse;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
@@ -15,11 +16,14 @@ use uuid::Uuid;
 
 use crate::crypto::{CryptoError, RootKey, WrappedRootKey, parse_recovery_key, unwrap_root_key};
 use crate::db::{DbError, VaultDb};
-use crate::telegram::{BlobTransport, TelegramChannelInfo, TelegramError};
+use crate::sync::SyncChannel;
+use crate::telegram::{BlobTransport, SnapshotMessageRef, TelegramChannelInfo, TelegramError};
 use crate::vault::META_WRAPPED_ROOT_KEY;
 
 /// Awalan caption pesan Telegram untuk snapshot indeks.
 pub const INDEX_SNAPSHOT_CAPTION_PREFIX: &str = "NUSADISK_INDEX_v1";
+/// Awalan caption checkpoint vault yang memakai sync.
+pub const CHECKPOINT_CAPTION_PREFIX: &str = "NUSADISK_INDEX_v2";
 /// Jumlah generasi snapshot `.ndidx` yang dipertahankan pada mode normal
 /// (1 pinned terbaru + 2 rollback point di riwayat channel).
 pub const NORMAL_SNAPSHOT_RETENTION: usize = 3;
@@ -68,6 +72,8 @@ pub enum RecoveryError {
     Telegram(#[from] TelegramError),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("sync is active on another device; join it first")]
+    SyncActiveElsewhere,
     #[error("missing wrapped_root_key in vault metadata")]
     MissingWrappedRootKey,
     #[error("passphrase or recovery key is required to restore snapshot")]
@@ -84,10 +90,54 @@ fn derive_index_key(root_key: &RootKey) -> [u8; 32] {
     blake3::derive_key(INDEX_KEY_CONTEXT, root_key.as_bytes())
 }
 
+/// Cadangan terbaik di channel, dari vault dengan maupun tanpa sync.
+pub async fn find_index_snapshot(
+    transport: &dyn BlobTransport,
+    channel: &TelegramChannelInfo,
+) -> Result<Option<SnapshotMessageRef>, TelegramError> {
+    let mut list = list_snapshots(transport, channel, CHECKPOINT_CAPTION_PREFIX).await?;
+    if !list.is_empty() {
+        return Ok(Some(list.swap_remove(0)));
+    }
+    transport
+        .find_latest_snapshot(channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+        .await
+}
+
+/// Awalan caption cadangan indeks vault ini.
+pub fn snapshot_caption_prefix(db: &VaultDb) -> Result<&'static str, DbError> {
+    Ok(if db.sync_enabled()? {
+        CHECKPOINT_CAPTION_PREFIX
+    } else {
+        INDEX_SNAPSHOT_CAPTION_PREFIX
+    })
+}
+
+/// Angka `name=...` di caption checkpoint.
+pub(crate) fn caption_number(caption: &str, name: &str) -> Option<i64> {
+    let mut words = caption.split_whitespace();
+    words.find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
+/// Cadangan indeks di channel, dari yang terbaik. Checkpoint diurutkan menurut catatan
+/// yang tercakup: perangkat yang tertinggal bisa mengunggah checkpoint lama belakangan.
+pub(crate) async fn list_snapshots(
+    transport: &dyn BlobTransport,
+    channel: &TelegramChannelInfo,
+    prefix: &str,
+) -> Result<Vec<SnapshotMessageRef>, TelegramError> {
+    let mut list = transport.list_snapshot_messages(channel, prefix).await?;
+    list.sort_by_key(|m| Reverse((caption_number(&m.caption, "upto"), m.message_id)));
+    Ok(list)
+}
+
+/// `floor` hanya dipakai checkpoint: catatan sampai nomor itu sudah dipangkas. Kosong
+/// berarti semua catatan yang tercakup.
 fn build_encrypted_snapshot_envelope(
     db: &VaultDb,
     root_key: &RootKey,
     now: i64,
+    floor: Option<i64>,
 ) -> Result<(String, String, Vec<u8>), RecoveryError> {
     let wrapped_json = db
         .get_meta(META_WRAPPED_ROOT_KEY)?
@@ -95,9 +145,16 @@ fn build_encrypted_snapshot_envelope(
 
     let tmp_db_path = std::env::temp_dir().join(format!("nusadisk-snapshot-{}.db", Uuid::now_v7()));
     db.vacuum_into(&tmp_db_path)?;
+    let mut suffix = String::new();
     let sanitized_bytes = {
         let snap_db = VaultDb::open(&tmp_db_path)?;
-        snap_db.sanitize_for_snapshot()?;
+        if snap_db.sync_enabled()? {
+            snap_db.reduce_to_shared_state()?;
+            let upto = snap_db.sync_cursor()?;
+            suffix = format!(" upto={upto} floor={}", floor.unwrap_or(upto));
+        } else {
+            snap_db.sanitize_for_snapshot()?;
+        }
         drop(snap_db);
         let bytes = fs::read(&tmp_db_path)?;
         let _ = fs::remove_file(&tmp_db_path);
@@ -139,7 +196,8 @@ fn build_encrypted_snapshot_envelope(
 
     let filename = format!("nusadisk-index-{now}.ndidx");
     let caption = format!(
-        "{INDEX_SNAPSHOT_CAPTION_PREFIX} ts={now} bytes={}",
+        "{} ts={now} bytes={}{suffix}",
+        snapshot_caption_prefix(db)?,
         envelope.len()
     );
     Ok((filename, caption, envelope))
@@ -155,7 +213,7 @@ pub async fn backup_index_snapshot(
     channel: &TelegramChannelInfo,
     now: i64,
 ) -> Result<SnapshotBackupOutcome, RecoveryError> {
-    let (filename, caption, envelope) = build_encrypted_snapshot_envelope(db, root_key, now)?;
+    let (filename, caption, envelope) = build_encrypted_snapshot_envelope(db, root_key, now, None)?;
     let uploaded = transport
         .upload_and_pin_snapshot(channel, &filename, &caption, &envelope)
         .await?;
@@ -184,7 +242,30 @@ pub async fn backup_index_snapshot_with_retention(
     now: i64,
     purge_old_snapshots: bool,
 ) -> Result<SnapshotBackupResult, RecoveryError> {
-    let (filename, caption, envelope) = build_encrypted_snapshot_envelope(db, root_key, now)?;
+    let synced = db.sync_enabled()?;
+    let prefix = snapshot_caption_prefix(db)?;
+    let mut floor = None;
+    if !synced {
+        // Cadangan format lama akan menutupi checkpoint perangkat lain.
+        let list = transport.list_snapshot_messages(channel, CHECKPOINT_CAPTION_PREFIX);
+        if !list.await?.is_empty() {
+            return Err(RecoveryError::SyncActiveElsewhere);
+        }
+    }
+    if synced && !purge_old_snapshots {
+        // Perangkat yang tertinggal masih bisa menyusul dari catatan yang belum
+        // tercakup checkpoint tertua yang dipertahankan.
+        let kept = list_snapshots(transport, channel, prefix).await?;
+        let oldest = kept.get(NORMAL_SNAPSHOT_RETENTION - 2);
+        floor = Some(
+            oldest
+                .and_then(|m| caption_number(&m.caption, "upto"))
+                .unwrap_or(0)
+                .min(db.sync_cursor()?),
+        );
+    }
+    let (filename, caption, envelope) =
+        build_encrypted_snapshot_envelope(db, root_key, now, floor)?;
     let uploaded = transport
         .upload_snapshot_document(channel, &filename, &caption, &envelope)
         .await?;
@@ -201,10 +282,7 @@ pub async fn backup_index_snapshot_with_retention(
     let mut deleted_old_snapshots = 0usize;
     let mut queued_old_snapshots = 0usize;
 
-    let older = match transport
-        .list_snapshot_messages(channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
-        .await
-    {
+    let older = match list_snapshots(transport, channel, prefix).await {
         Ok(list) => list
             .into_iter()
             .filter(|m| m.message_id != outcome.message_id)
@@ -227,7 +305,21 @@ pub async fn backup_index_snapshot_with_retention(
     } else {
         (older.as_slice(), &[][..])
     };
-    let to_delete_ids: Vec<i64> = to_delete.iter().map(|m| m.message_id).collect();
+    let upto = caption_number(&caption, "upto");
+    let mut to_delete_ids: Vec<i64> = to_delete
+        .iter()
+        .filter(|m| caption_number(&m.caption, "upto") <= upto)
+        .map(|m| m.message_id)
+        .collect();
+    if synced {
+        let floor = caption_number(&caption, "floor").unwrap_or(0);
+        db.set_sync_checkpoint(upto.unwrap_or(0))?;
+        // Catatan yang lebih lama sudah dihapus saat checkpoint sebelumnya dibuat.
+        let pruned = older
+            .iter()
+            .filter_map(|m| caption_number(&m.caption, "floor"));
+        to_delete_ids.extend(db.sync_log_messages(pruned.max().unwrap_or(0), floor)?);
+    }
     if !to_delete_ids.is_empty() {
         let _ = db.enqueue_pending_telegram_deletes(
             channel.channel_id,
@@ -336,7 +428,10 @@ pub async fn retry_pending_snapshot_pin(
         Ok(()) => {
             let _ = db.delete_meta(META_PENDING_PIN_MSG_ID);
             if let Ok(list) = transport
-                .list_snapshot_messages(channel, INDEX_SNAPSHOT_CAPTION_PREFIX)
+                .list_snapshot_messages(
+                    channel,
+                    snapshot_caption_prefix(db).unwrap_or(INDEX_SNAPSHOT_CAPTION_PREFIX),
+                )
                 .await
             {
                 for msg in list
@@ -368,17 +463,11 @@ pub async fn retry_pending_snapshot_pin(
     }
 }
 
-/// Mengunduh, mendekripsi, memverifikasi integritas, dan memulihkan snapshot
-/// indeks dari `channel` ke `dest_db_path`.
-pub async fn restore_index_snapshot_to_path(
-    transport: &dyn BlobTransport,
-    channel: &TelegramChannelInfo,
-    message_id: i64,
-    passphrase: Option<&str>,
-    recovery_key: Option<&str>,
-    dest_db_path: &Path,
-) -> Result<(RootKey, usize), RecoveryError> {
-    let envelope = transport.download_full_blob(channel, message_id).await?;
+/// Membuka isi snapshot. `root_key` menerima Root Key terbungkus dari snapshot itu.
+fn open_envelope(
+    envelope: &[u8],
+    root_key: impl FnOnce(&[u8]) -> Result<RootKey, RecoveryError>,
+) -> Result<(RootKey, Vec<u8>), RecoveryError> {
     let header_len = INDEX_SNAPSHOT_MAGIC.len() + 4;
     if envelope.len() <= header_len + NONCE_LEN || &envelope[..8] != INDEX_SNAPSHOT_MAGIC {
         return Err(RecoveryError::InvalidSnapshot);
@@ -400,14 +489,7 @@ pub async fn restore_index_snapshot_to_path(
     let nonce = &envelope[wrapped_end..wrapped_end + NONCE_LEN];
     let ciphertext = &envelope[wrapped_end + NONCE_LEN..];
 
-    let root_key = if let Some(rk) = recovery_key.filter(|s| !s.trim().is_empty()) {
-        parse_recovery_key(rk)?
-    } else if let Some(pass) = passphrase.filter(|s| !s.is_empty()) {
-        let wrapped: WrappedRootKey = serde_json::from_slice(wrapped_json)?;
-        unwrap_root_key(&wrapped, pass.as_bytes())?
-    } else {
-        return Err(RecoveryError::MissingCredentials);
-    };
+    let root_key = root_key(wrapped_json)?;
 
     let mut aad = Vec::with_capacity(INDEX_SNAPSHOT_MAGIC.len() + wrapped_json.len());
     aad.extend_from_slice(INDEX_SNAPSHOT_MAGIC);
@@ -429,6 +511,87 @@ pub async fn restore_index_snapshot_to_path(
         .map_err(|_| RecoveryError::DecryptionFailed)?;
 
     let sqlite_bytes = zstd::stream::decode_all(compressed.as_slice())?;
+    Ok((root_key, sqlite_bytes))
+}
+
+/// Checkpoint yang sudah diunduh; filenya dihapus saat tidak dipakai lagi.
+pub(crate) struct Checkpoint {
+    db: Option<VaultDb>,
+    path: PathBuf,
+}
+
+impl Checkpoint {
+    pub fn db(&self) -> &VaultDb {
+        self.db.as_ref().expect("checkpoint is open")
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        self.db = None;
+        for extension in ["db", "db-wal", "db-shm"] {
+            let _ = fs::remove_file(self.path.with_extension(extension));
+        }
+    }
+}
+
+pub(crate) async fn open_checkpoint(
+    source: &SyncChannel<'_>,
+    message_id: i64,
+) -> Result<Checkpoint, RecoveryError> {
+    let envelope = source
+        .transport
+        .download_full_blob(source.channel, message_id)
+        .await?;
+    let (_, bytes) = open_envelope(&envelope, |_| {
+        Ok(RootKey::from_bytes(*source.key.as_bytes()))
+    })?;
+    let path = std::env::temp_dir().join(format!("nusadisk-checkpoint-{}.db", Uuid::now_v7()));
+    let mut checkpoint = Checkpoint { db: None, path };
+    write_private(&checkpoint.path, &bytes)?;
+    let db = VaultDb::open(&checkpoint.path)?;
+    if !db.integrity_check_ok()? {
+        return Err(RecoveryError::IntegrityCheckFailed);
+    }
+    checkpoint.db = Some(db);
+    Ok(checkpoint)
+}
+
+/// Folder sementara di Linux dipakai bersama, jadi filenya hanya untuk pemiliknya.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
+}
+
+/// Mengunduh, mendekripsi, memverifikasi integritas, dan memulihkan snapshot
+/// indeks dari `channel` ke `dest_db_path`.
+pub async fn restore_index_snapshot_to_path(
+    transport: &dyn BlobTransport,
+    channel: &TelegramChannelInfo,
+    message_id: i64,
+    passphrase: Option<&str>,
+    recovery_key: Option<&str>,
+    dest_db_path: &Path,
+) -> Result<(RootKey, usize), RecoveryError> {
+    let envelope = transport.download_full_blob(channel, message_id).await?;
+    let (root_key, sqlite_bytes) = open_envelope(&envelope, |wrapped_json| {
+        if let Some(rk) = recovery_key.filter(|s| !s.trim().is_empty()) {
+            Ok(parse_recovery_key(rk)?)
+        } else if let Some(pass) = passphrase.filter(|s| !s.is_empty()) {
+            let wrapped: WrappedRootKey = serde_json::from_slice(wrapped_json)?;
+            Ok(unwrap_root_key(&wrapped, pass.as_bytes())?)
+        } else {
+            Err(RecoveryError::MissingCredentials)
+        }
+    })?;
     if let Some(parent) = dest_db_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -437,11 +600,12 @@ pub async fn restore_index_snapshot_to_path(
     fs::write(&tmp_restore, &sqlite_bytes)?;
 
     let node_count = {
-        let check_db = VaultDb::open(&tmp_restore)?;
+        let mut check_db = VaultDb::open(&tmp_restore)?;
         if !check_db.integrity_check_ok()? {
             let _ = fs::remove_file(&tmp_restore);
             return Err(RecoveryError::IntegrityCheckFailed);
         }
+        check_db.finish_sync_restore()?;
         check_db.count_active_nodes()?
     };
 

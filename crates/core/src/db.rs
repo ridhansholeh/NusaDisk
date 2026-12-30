@@ -5,6 +5,7 @@
 
 mod nodes;
 mod staged;
+mod sync;
 mod transfers;
 mod trash;
 
@@ -19,6 +20,7 @@ use crate::crypto::{BLOB_ID_LEN, NONCE_PREFIX_LEN};
 use nodes::{insert_blob_row, insert_extent_rows, row_to_extent, row_to_node, split_node_name};
 pub use staged::StagedContent;
 use staged::link_version;
+pub use sync::SyncApplied;
 use trash::{drop_orphan_blobs, execute_purge_tx};
 
 /// Versi skema SQLite saat ini.
@@ -453,6 +455,7 @@ impl VaultDb {
     /// Menjalankan migrasi skema idempoten.
     pub fn migrate(&self) -> Result<(), DbError> {
         self.conn.execute_batch(SCHEMA_SQL)?;
+        self.conn.execute_batch(sync::SYNC_SCHEMA_SQL)?;
         self.add_edit_columns()?;
         self.set_meta(SCHEMA_VERSION_KEY, &SCHEMA_VERSION.to_le_bytes())?;
         Ok(())
