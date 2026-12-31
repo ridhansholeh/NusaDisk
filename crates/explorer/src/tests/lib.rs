@@ -1181,6 +1181,71 @@ fn an_old_version_is_restored_from_the_menu(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn items_are_sorted_by_column_and_grouped_by_month(cx: &mut gpui_kit::TestAppContext) {
+    let (panel, _sent, cx) = test_panel(cx);
+    let file = |id: &str, size_bytes, modified_at| NodeRecord {
+        size_bytes,
+        modified_at,
+        ..child_node(id, NodeKind::File)
+    };
+    // Tengah bulan, jadi zona waktu tidak menggeser bulannya.
+    let (nov, dec) = (1_794_700_000, 1_797_300_000);
+    let nodes = vec![
+        child_node("sub", NodeKind::Folder),
+        child_node("Arsip", NodeKind::Folder),
+        file("b.txt", 30, dec),
+        file("A.png", 10, nov),
+        file("c.jpg", 20, dec + 60),
+    ];
+    let crumbs = vec![test_node("aktif", NodeKind::Folder)];
+    panel.update(cx, |p, cx| {
+        p.on_explorer_snapshot(Some("aktif".to_owned()), crumbs, nodes, Vec::new(), cx);
+    });
+    settle(cx);
+    let order = |cx: &mut gpui_kit::VisualTestContext| {
+        panel.read_with(cx, |p, _| {
+            let names = p.nodes.iter().map(|n| n.name.as_str());
+            names.collect::<Vec<_>>().join(" ")
+        })
+    };
+
+    assert_eq!(order(cx), "Arsip sub A.png b.txt c.jpg");
+    for (header, expected) in [
+        ("sort-Name", "sub Arsip c.jpg b.txt A.png"),
+        ("sort-Size", "Arsip sub b.txt c.jpg A.png"),
+        ("sort-Size", "Arsip sub A.png c.jpg b.txt"),
+        ("sort-Type", "Arsip sub c.jpg A.png b.txt"),
+        ("sort-Modified", "Arsip sub c.jpg b.txt A.png"),
+        ("sort-Name", "Arsip sub A.png b.txt c.jpg"),
+    ] {
+        click(cx, header);
+        assert_eq!(order(cx), expected, "{header}");
+    }
+
+    // Galeri punya urutannya sendiri: terbaru lebih dulu, dibagi per bulan.
+    panel.update(cx, |p, cx| p.set_view_mode(ViewMode::Gallery, cx));
+    settle(cx);
+    assert_eq!(order(cx), "Arsip sub c.jpg b.txt A.png");
+    let tops = [
+        "drag-Arsip",
+        "month-Desember 2026",
+        "drag-b.txt",
+        "month-November 2026",
+        "drag-A.png",
+    ]
+    .map(|id| cx.debug_bounds(id).expect(id).top());
+    assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
+    click(cx, "sort-Name");
+    assert_eq!(order(cx), "Arsip sub A.png b.txt c.jpg");
+    assert!(cx.debug_bounds("month-Desember 2026").is_none());
+
+    panel.update(cx, |p, cx| p.set_view_mode(ViewMode::Table, cx));
+    click(cx, "sort-Size");
+    panel.update(cx, |p, cx| p.set_view_mode(ViewMode::Gallery, cx));
+    assert_eq!(order(cx), "Arsip sub A.png b.txt c.jpg");
+}
+
+#[gpui_kit::test]
 fn a_failed_action_is_shown_until_leaving_the_folder(cx: &mut gpui_kit::TestAppContext) {
     let (panel, _sent, cx) = test_panel(cx);
     assert!(cx.debug_bounds("notice").is_none());

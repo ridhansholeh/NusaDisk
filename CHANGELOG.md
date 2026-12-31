@@ -9,6 +9,8 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Unduh Folder dan Banyak Item Sekaligus**: Folder kini bisa diunduh beserta seluruh isinya lewat tombol atau menu klik kanan, dan beberapa item terpilih bisa diunduh ke satu folder. File yang sudah ada di folder tujuan tidak pernah ditimpa; unduhannya diberi akhiran seperti `foto (2).jpg`.
 - **Hapus Banyak Item Sekaligus**: Semua item terpilih bisa dipindahkan ke Sampah atau dihapus permanen dengan satu konfirmasi.
 - **Riwayat Versi**: Klik kanan sebuah file untuk melihat sampai 5 versi lamanya, mengunduhnya, atau memulihkannya. Isi sekarang ikut disimpan sebagai versi, jadi pemulihan bisa dibatalkan.
+- **Urutkan Daftar File**: Klik judul kolom untuk mengurutkan menurut nama, tanggal diubah, ukuran, atau tipe; klik lagi untuk membalik urutannya. Folder selalu di atas.
+- **Galeri per Bulan**: Galeri kini menampilkan yang terbaru lebih dulu dan membaginya per bulan. Urutannya bisa diganti di atas galeri.
 - **Kolom Tanggal Diubah**: Tampilan Tabel dan dialog Detail kini menampilkan kapan file terakhir diubah, seperti di Windows Explorer.
 
 ### Diubah

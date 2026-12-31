@@ -27,6 +27,9 @@ fn formats_unix_timestamps_for_id_and_en() {
         "unexpected EN: {en}"
     );
     assert_eq!(format_unix_timestamp(i64::MAX, Locale::Id), "—");
+    assert_eq!(format_month(ts, Locale::Id), "Desember 2026");
+    assert_eq!(format_month(ts, Locale::En), "December 2026");
+    assert_eq!(format_month(i64::MAX, Locale::Id), "—");
 }
 
 #[test]

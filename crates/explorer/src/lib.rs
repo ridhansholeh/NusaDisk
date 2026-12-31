@@ -15,6 +15,7 @@ mod viewer;
 mod dialogs;
 mod drop_zone;
 mod gallery;
+mod sort;
 mod table;
 mod trash;
 mod versions;
@@ -48,6 +49,7 @@ use nusadisk_shared::{ExplorerFilter, TextKey, format_bytes, tr, with_placeholde
 
 use move_picker::{DragPreview, DraggedNodes, MovePicker};
 pub use player::{MediaSource, OpenMediaFuture, OpenMediaSink};
+use sort::{Sort, SortKey};
 use versions::VersionList;
 use viewer::FileViewer;
 pub use viewer::{ReadFileFuture, ReadFileSink};
@@ -83,6 +85,8 @@ enum MoveNotice {
 pub struct ExplorerPanel {
     filter: ExplorerFilter,
     view_mode: ViewMode,
+    table_sort: Sort,
+    gallery_sort: Sort,
     current_parent_id: Option<String>,
     breadcrumbs: Vec<NodeRecord>,
     nodes: Vec<NodeRecord>,
@@ -135,6 +139,8 @@ impl ExplorerPanel {
         Self {
             filter: ExplorerFilter::All,
             view_mode: ViewMode::Table,
+            table_sort: Sort::by(SortKey::Name),
+            gallery_sort: Sort::by(SortKey::Modified),
             current_parent_id: None,
             breadcrumbs: Vec::new(),
             nodes: Vec::new(),
@@ -245,9 +251,9 @@ impl ExplorerPanel {
             self.move_notice = None;
             self.clear_selection(cx);
             if filter == ExplorerFilter::Photos {
-                self.view_mode = ViewMode::Gallery;
+                self.set_view_mode(ViewMode::Gallery, cx);
             } else if filter == ExplorerFilter::Trash {
-                self.view_mode = ViewMode::Table;
+                self.set_view_mode(ViewMode::Table, cx);
                 self.current_parent_id = None;
             }
             self.refresh(cx);
@@ -300,6 +306,7 @@ impl ExplorerPanel {
         self.breadcrumbs = breadcrumbs;
 
         self.nodes = nodes;
+        self.sort().apply(&mut self.nodes);
         let shown: HashSet<&str> = self.nodes.iter().map(|n| n.id.as_str()).collect();
         for (_, image) in self
             .thumbnails
@@ -919,7 +926,7 @@ impl Render for ExplorerPanel {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .children(self.render_list_header(cx))
+                .child(self.render_list_header(cx))
                 .child(if self.view_mode == ViewMode::Gallery {
                     self.render_gallery_view(cx).into_any_element()
                 } else {
@@ -1034,8 +1041,7 @@ impl Render for ExplorerPanel {
                                                 .icon(LucideIcon::List)
                                                 .tooltip(tr(cx, TextKey::ExplorerViewTable))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.view_mode = ViewMode::Table;
-                                                    cx.notify();
+                                                    this.set_view_mode(ViewMode::Table, cx);
                                                 })),
                                         )
                                         .child(
@@ -1047,8 +1053,7 @@ impl Render for ExplorerPanel {
                                                 .icon(LucideIcon::LayoutGrid)
                                                 .tooltip(tr(cx, TextKey::ExplorerViewGallery))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.view_mode = ViewMode::Gallery;
-                                                    cx.notify();
+                                                    this.set_view_mode(ViewMode::Gallery, cx);
                                                 })),
                                         ),
                                 )
