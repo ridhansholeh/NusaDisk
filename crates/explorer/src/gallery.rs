@@ -2,14 +2,35 @@
 
 use gpui_kit::{ClickEvent, img};
 
+use nusadisk_shared::{current_locale, format_month};
+
 use super::*;
 
 impl ExplorerPanel {
     pub(super) fn render_gallery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected: Rc<[NodeRecord]> = self.selected_nodes().into();
         let mut grid = h_flex().w_full().p_4().gap_3().flex_wrap().items_start();
+        let by_month = self.gallery_sort.key == SortKey::Modified;
+        let mut month = String::new();
         for node in &self.nodes {
             let is_folder = node.kind == NodeKind::Folder;
+            if by_month && !is_folder {
+                let next = format_month(node.modified_at, current_locale(cx));
+                if next != month {
+                    month.clone_from(&next);
+                    // Selebar baris, jadi kartu berikutnya turun ke bawahnya.
+                    grid = grid.child(
+                        div()
+                            .debug_selector(|| format!("month-{next}"))
+                            .w_full()
+                            .pt_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(next),
+                    );
+                }
+            }
             let card_id = SharedString::from(format!("gal-{}", node.id));
             let is_selected = self.selected_ids.contains(&node.id);
             let node_open = node.clone();

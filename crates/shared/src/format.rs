@@ -55,6 +55,45 @@ pub fn format_unix_timestamp(ts: i64, locale: Locale) -> String {
     )
 }
 
+/// Bulan dan tahun setempat dari timestamp Unix (detik), misalnya `Desember 2026`.
+pub fn format_month(ts: i64, locale: Locale) -> String {
+    let Some(utc) = DateTime::from_timestamp(ts, 0) else {
+        return "—".to_owned();
+    };
+    let local = utc.with_timezone(&Local);
+    let months = match locale {
+        Locale::Id => [
+            "Januari",
+            "Februari",
+            "Maret",
+            "April",
+            "Mei",
+            "Juni",
+            "Juli",
+            "Agustus",
+            "September",
+            "Oktober",
+            "November",
+            "Desember",
+        ],
+        Locale::En => [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ],
+    };
+    format!("{} {}", months[local.month0() as usize], local.year())
+}
+
 /// Menghitung estimasi sisa waktu transfer dalam detik berdasarkan sisa byte
 /// dan kecepatan rata-rata (`speed_bps`). Mengembalikan `None` bila kecepatan
 /// belum tersedia atau transfer sudah selesai.

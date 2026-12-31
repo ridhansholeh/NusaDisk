@@ -14,15 +14,9 @@ const ACTIONS_WIDTH: Pixels = px(178.0);
 
 impl ExplorerPanel {
     /// Baris tetap di atas daftar: aksi massal selama ada item terpilih, selain
-    /// itu judul kolom Tabel. Tingginya sama agar baris Tabel tidak bergeser.
-    pub(super) fn render_list_header(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    /// itu pilihan urutan. Tingginya sama agar daftar tidak bergeser.
+    pub(super) fn render_list_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let count = self.selected_ids.len();
-        if count == 0 && self.view_mode == ViewMode::Gallery {
-            return None;
-        }
         let all = count > 0 && count == self.nodes.len();
         let select_all_label = tr(cx, TextKey::ActionSelectAll);
         let header = h_flex()
@@ -56,34 +50,42 @@ impl ExplorerPanel {
                         })),
                 ),
             );
-        Some(if count == 0 {
+        if count == 0 && self.view_mode == ViewMode::Gallery {
+            header
+                .gap_4()
+                .child(self.sort_header(SortKey::Name, TextKey::ExplorerColName, cx))
+                .child(self.sort_header(SortKey::Modified, TextKey::ExplorerColModified, cx))
+                .child(self.sort_header(SortKey::Size, TextKey::ExplorerColSize, cx))
+                .child(self.sort_header(SortKey::Type, TextKey::ExplorerColType, cx))
+        } else if count == 0 {
             header
                 .text_color(cx.theme().muted_foreground)
+                .child(h_flex().flex_1().min_w_0().child(self.sort_header(
+                    SortKey::Name,
+                    TextKey::ExplorerColName,
+                    cx,
+                )))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(tr(cx, TextKey::ExplorerColName)),
-                )
-                .child(
-                    div()
+                    h_flex()
                         .debug_selector(|| "col-modified".to_owned())
                         .w(MODIFIED_WIDTH)
                         .flex_none()
-                        .child(tr(cx, TextKey::ExplorerColModified)),
+                        .child(self.sort_header(
+                            SortKey::Modified,
+                            TextKey::ExplorerColModified,
+                            cx,
+                        )),
                 )
-                .child(
-                    div()
-                        .w(SIZE_WIDTH)
-                        .flex_none()
-                        .child(tr(cx, TextKey::ExplorerColSize)),
-                )
-                .child(
-                    div()
-                        .w(TYPE_WIDTH)
-                        .flex_none()
-                        .child(tr(cx, TextKey::ExplorerColType)),
-                )
+                .child(h_flex().w(SIZE_WIDTH).flex_none().child(self.sort_header(
+                    SortKey::Size,
+                    TextKey::ExplorerColSize,
+                    cx,
+                )))
+                .child(h_flex().w(TYPE_WIDTH).flex_none().child(self.sort_header(
+                    SortKey::Type,
+                    TextKey::ExplorerColType,
+                    cx,
+                )))
                 .child(
                     div()
                         .w(ACTIONS_WIDTH)
@@ -151,7 +153,7 @@ impl ExplorerPanel {
                         .label(tr(cx, TextKey::ActionClearSelection))
                         .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
                 )
-        })
+        }
     }
 
     pub(super) fn render_table_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
