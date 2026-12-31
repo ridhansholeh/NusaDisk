@@ -624,6 +624,9 @@ impl NusaDiskShell {
                     self.onboarding.update(cx, |view, cx| {
                         view.on_error(message, cx);
                     });
+                } else if matches!(self.vault_state, VaultState::Unlocked { .. }) {
+                    self.explorer
+                        .update(cx, |panel, cx| panel.on_error(message, cx));
                 } else {
                     self.unlock.update(cx, |view, cx| {
                         view.on_error(message, cx);

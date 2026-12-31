@@ -67,12 +67,14 @@ struct DropTarget {
     name: SharedString,
 }
 
-/// Hasil pemindahan terakhir yang perlu diketahui pengguna.
+/// Hasil tindakan terakhir yang perlu diketahui pengguna.
 enum MoveNotice {
     /// Nama baru item yang namanya sudah terpakai di folder itu.
     Renamed(Vec<String>),
     IntoDescendant,
     Failed(String),
+    /// Tindakan selain pemindahan, misalnya unduhan, ditolak mesin.
+    ActionFailed(String),
 }
 
 /// Panel utama Explorer & Galeri yang dimiliki sebagai `Entity<ExplorerPanel>`.
@@ -346,6 +348,11 @@ impl ExplorerPanel {
         cx.notify();
     }
 
+    pub fn on_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.move_notice = Some(MoveNotice::ActionFailed(message));
+        cx.notify();
+    }
+
     pub fn on_all_folders_listed(&mut self, folders: Vec<NodeRecord>, cx: &mut Context<Self>) {
         if let Some(picker) = self.move_picker.take().and_then(|p| p.upgrade()) {
             picker.update(cx, |picker, cx| picker.set_folders(folders, cx));
@@ -605,9 +612,14 @@ impl ExplorerPanel {
                 id,
                 format!("{} {message}", tr(cx, TextKey::ExplorerMoveError)),
             ),
+            MoveNotice::ActionFailed(message) => Alert::error(
+                id,
+                format!("{} {message}", tr(cx, TextKey::ExplorerActionError)),
+            ),
         };
         Some(
             div()
+                .debug_selector(|| "notice".to_owned())
                 .px_4()
                 .pt_2()
                 .child(alert.on_close(cx.listener(|this, _, _, cx| {

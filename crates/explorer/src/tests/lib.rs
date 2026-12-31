@@ -1152,6 +1152,18 @@ fn the_smallest_window_fits_dates_names_and_bulk_actions(cx: &mut gpui_kit::Test
     }
 }
 
+#[gpui_kit::test]
+fn a_failed_action_is_shown_until_leaving_the_folder(cx: &mut gpui_kit::TestAppContext) {
+    let (panel, _sent, cx) = test_panel(cx);
+    assert!(cx.debug_bounds("notice").is_none());
+    panel.update(cx, |p, cx| p.on_error("akses ditolak".to_owned(), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("notice").is_some());
+    panel.update(cx, |p, cx| p.navigate_to(None, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("notice").is_none());
+}
+
 #[test]
 fn explorer_filters_have_unique_element_ids() {
     let ids: std::collections::HashSet<&str> =

@@ -446,6 +446,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
             "A folder cannot be moved into itself or its own subfolder"
         }
         TextKey::ExplorerMoveError => "Could not move:",
+        TextKey::ExplorerActionError => "Action failed:",
         TextKey::ExplorerSelectedCount => "selected",
         TextKey::ActionSelectAll => "Select all",
         TextKey::ActionClearSelection => "Clear selection",
