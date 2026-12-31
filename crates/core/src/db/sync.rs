@@ -230,6 +230,7 @@ impl VaultDb {
             "DELETE FROM thumbnails WHERE node_id IN (
                  SELECT id FROM sync_dirty UNION SELECT id FROM sync_base);
              DELETE FROM bot_workers; DELETE FROM transfer_jobs;
+             DELETE FROM backup_files; DELETE FROM backup_folders;
              DELETE FROM staged_segments; DELETE FROM staged_files;
              DELETE FROM file_versions; DELETE FROM file_extents;
              DELETE FROM nodes; DELETE FROM blobs;

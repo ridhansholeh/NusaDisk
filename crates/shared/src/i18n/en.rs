@@ -202,6 +202,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::DialogNewFolderPlaceholder => "Folder name…",
         TextKey::DialogRenameTitle => "Rename Item",
         TextKey::DialogDetailsTitle => "Encryption & File Details",
+        TextKey::DialogDetailsEncryption => "Encryption",
         TextKey::DialogDeleteConfirmTitle => "Delete this item?",
         TextKey::DialogDeleteConfirmBody => {
             "Items moved to Trash can be restored anytime. Encrypted blobs in Telegram remain intact until permanently deleted."
@@ -315,7 +316,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
             "Choose folders on this computer. NusaDisk checks them every 15 minutes while the vault is unlocked and uploads new or changed files to the Backup folder in the vault."
         }
         TextKey::BackupRules => {
-            "A changed file replaces its copy in the vault, and up to 5 earlier versions stay in Version History. Files deleted on the computer stay in the vault."
+            "A changed file replaces its copy in the vault, and up to 5 earlier versions stay in Version History. Files deleted on the computer stay in the vault. A large file that keeps changing is uploaded at most once every few hours."
         }
         TextKey::BackupEmpty => "No folders are backed up yet.",
         TextKey::ActionAddBackupFolder => "Add Folder",
@@ -348,6 +349,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
             "That folder is already covered, or contains a folder that is already backed up."
         }
         TextKey::BackupRejectedDrive => "The NusaDisk drive cannot be backed up to its own vault.",
+        TextKey::BackupRejectedOwnData => "NusaDisk's own data folder cannot be backed up.",
         TextKey::SettingsTabSecurity => "Security",
         TextKey::SettingsTabAbout => "About",
         TextKey::SettingsGroupAppearance => "Appearance",

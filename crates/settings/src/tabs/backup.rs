@@ -25,6 +25,7 @@ impl SettingsDialogView {
         self.backup_error = Some(match reason {
             BackupRejection::NotAFolder => TextKey::BackupRejectedNotAFolder,
             BackupRejection::Overlaps => TextKey::BackupRejectedOverlaps,
+            BackupRejection::OwnData => TextKey::BackupRejectedOwnData,
         });
         cx.notify();
     }

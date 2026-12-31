@@ -764,6 +764,56 @@ async fn data_from_a_newer_version_stops_the_sync() {
 }
 
 #[tokio::test]
+async fn an_incomplete_download_is_tried_again_instead_of_skipped() {
+    let (mut cloud, mut devices) = Cloud::synced(2).await;
+    let id = cloud.add(&mut devices[0], None, "a.txt", "isi").await;
+    cloud.sync(&mut devices[0]).await;
+    let message_id = cloud.list(LOG_CAPTION_PREFIX).await[0];
+    let channel_id = cloud.channel.channel_id;
+    let full = cloud
+        .transport
+        .download_full_blob(&cloud.channel, message_id)
+        .await
+        .unwrap();
+    let cut = full[..full.len() / 2].to_vec();
+    cloud.transport.seed_blob(channel_id, message_id, cut);
+    let channel = cloud.sync_channel();
+    let result = channel.run(&mut sync_db(&devices[1]), cloud.now).await;
+    assert!(matches!(result, Err(SyncError::Corrupt)));
+
+    cloud.transport.seed_blob(channel_id, message_id, full);
+    cloud.settle(&mut devices).await;
+    assert!(devices[1].db.get_node(&id).unwrap().is_some());
+
+    // Utuh tetapi isinya rusak: dilewati, supaya sync tidak berhenti selamanya.
+    let caption = format!("{LOG_CAPTION_PREFIX} bytes=3");
+    cloud
+        .transport
+        .upload_snapshot_document(&cloud.channel, "x", &caption, &[1, 2, 3])
+        .await
+        .unwrap();
+    cloud.settle(&mut devices).await;
+}
+
+#[tokio::test]
+async fn backup_folders_stay_on_their_own_computer() {
+    let (cloud, mut first) = Cloud::new();
+    first.db.add_backup_folder("C:\\Dokumen").unwrap();
+    let folder = first.db.list_backup_folders().unwrap().remove(0);
+    let file = crate::db::LocalFile {
+        path: "C:\\Dokumen\\a.txt".to_owned(),
+        size: 1,
+        modified_ns: 1,
+    };
+    first.db.mark_backup_files(&folder.id, &[file]).unwrap();
+    cloud.activate(&mut first).await;
+    let second = cloud.restore().await;
+    assert!(second.db.list_backup_folders().unwrap().is_empty());
+    assert!(second.db.known_backup_files(&folder.id).unwrap().is_empty());
+    assert_eq!(first.db.list_backup_folders().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_new_passphrase_reaches_the_other_device() {
     let (mut cloud, mut devices) = Cloud::synced(2).await;
     change_vault_passphrase(

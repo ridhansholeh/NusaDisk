@@ -3,12 +3,20 @@
 use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 
-use crate::db::{BackupFolder, DbError, LocalFile, VaultDb};
+use crate::db::{BackupFolder, DbError, KnownFile, LocalFile, VaultDb};
 use crate::staging::is_temp_name;
 use crate::storage::modified_ns;
 
 /// Jarak antara dua pemeriksaan otomatis.
 pub const SCAN_INTERVAL_SECS: u64 = 15 * 60;
+
+/// File yang tidak berubah selama ini dianggap selesai ditulis.
+const QUIET_SECS: i64 = 60 * 60;
+
+/// Batas laju unggah ulang satu file yang terus berubah: 1 GiB kira-kira tiap 9 jam,
+/// sedangkan file di bawah 28 MiB bisa ikut setiap pemeriksaan.
+const REUPLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
+const MAX_REUPLOAD_GAP_SECS: u64 = 24 * 60 * 60;
 
 /// Banyaknya file yang dicatat sekaligus, supaya database tidak lama terkunci.
 const MARK_BATCH: usize = 2000;
@@ -19,6 +27,8 @@ pub enum BackupRejection {
     NotAFolder,
     /// Sudah tercakup folder lain yang dicadangkan, atau sebaliknya.
     Overlaps,
+    /// Data NusaDisk sendiri.
+    OwnData,
 }
 
 /// Nama folder komputer ini di dalam `Backup`, supaya dua komputer tidak bercampur.
@@ -34,11 +44,18 @@ pub fn device_name() -> String {
 }
 
 /// Memeriksa apakah `path` boleh ditambahkan ke samping folder yang sudah ada.
-pub fn check_new_folder(path: &Path, existing: &[BackupFolder]) -> Result<(), BackupRejection> {
+pub fn check_new_folder(
+    path: &Path,
+    existing: &[BackupFolder],
+    data_dir: &Path,
+) -> Result<(), BackupRejection> {
     if !path.is_absolute() || !path.is_dir() || path.to_str().is_none() {
         return Err(BackupRejection::NotAFolder);
     }
     let path = comparable(path);
+    if path.starts_with(comparable(data_dir)) {
+        return Err(BackupRejection::OwnData);
+    }
     let overlaps = existing.iter().any(|folder| {
         let other = comparable(Path::new(&folder.path));
         path.starts_with(&other) || other.starts_with(&path)
@@ -56,6 +73,17 @@ fn comparable(path: &Path) -> PathBuf {
     } else {
         path.to_owned()
     }
+}
+
+/// Apakah file yang berubah lagi ini sebaiknya ditunda. Tanpa ini, diska VM atau
+/// database yang selalu ditulis diunggah utuh pada setiap pemeriksaan.
+fn is_busy(known: &KnownFile, size: u64, modified_ns: i64, now: i64) -> bool {
+    let age = |ns: i64| now - ns.div_euclid(1_000_000_000);
+    let gap = (size / REUPLOAD_BYTES_PER_SEC).min(MAX_REUPLOAD_GAP_SECS) as i64;
+    // Waktu di masa depan tidak pernah menunda.
+    known.modified_ns != modified_ns
+        && (0..gap).contains(&age(known.modified_ns))
+        && (0..QUIET_SECS).contains(&age(modified_ns))
 }
 
 /// Mencari file baru atau berubah di `folder` dan menandainya untuk diunggah.
@@ -129,10 +157,14 @@ pub fn scan_folder(
                 skipped += 1;
                 continue;
             }
+            let (size, modified_ns) = (meta.len(), modified_ns(&meta).unwrap_or_default());
+            if known.is_some_and(|known| is_busy(&known, size, modified_ns, now)) {
+                continue;
+            }
             changed.push(LocalFile {
                 path: name.to_owned(),
-                size: meta.len(),
-                modified_ns: modified_ns(&meta).unwrap_or_default(),
+                size,
+                modified_ns,
             });
             if changed.len() >= MARK_BATCH {
                 db.mark_backup_files(&folder.id, &changed)?;

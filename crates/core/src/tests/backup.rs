@@ -378,13 +378,51 @@ fn uploads_started_by_the_user_go_first() {
 }
 
 #[test]
+fn a_large_file_that_keeps_changing_is_not_uploaded_every_time() {
+    let mut pc = Pc::new();
+    pc.write("mesin.vhdx", "");
+    let file = fs::File::options()
+        .write(true)
+        .open(pc.docs.join("mesin.vhdx"));
+    file.unwrap().set_len(256 << 20).unwrap();
+    pc.touch("mesin.vhdx");
+    // Unggahannya gagal karena filenya berubah lagi.
+    let fail = |pc: &Pc| {
+        let job = pc.db.list_transfer_jobs(10).unwrap().remove(0);
+        let failed = TransferStatus::Failed;
+        pc.db
+            .update_transfer_job(&job.id, failed, 0, job.bytes_total, None, None, pc.now)
+            .unwrap();
+    };
+    assert_eq!(pc.scan(), 1, "file baru langsung diunggah");
+    fail(&pc);
+    assert_eq!(pc.scan(), 1, "gagal tanpa berubah: langsung dicoba lagi");
+    fail(&pc);
+
+    for _ in 0..8 {
+        pc.now += 15 * 60;
+        pc.touch("mesin.vhdx");
+        assert_eq!(pc.scan(), 0);
+    }
+    pc.now += 15 * 60;
+    pc.touch("mesin.vhdx");
+    assert_eq!(pc.scan(), 1, "terus berubah, tetapi jedanya sudah lewat");
+    fail(&pc);
+
+    pc.touch("mesin.vhdx");
+    assert_eq!(pc.scan(), 0);
+    pc.now += QUIET_SECS;
+    assert_eq!(pc.scan(), 1, "sudah tidak berubah lagi");
+}
+
+#[test]
 fn overlapping_folders_are_refused() {
     let pc = Pc::new();
     let existing = pc.db.list_backup_folders().unwrap();
     let (inside, beside) = (pc.docs.join("sub"), pc.dir.join("Dokumen 2"));
     fs::create_dir_all(&inside).unwrap();
     fs::create_dir_all(&beside).unwrap();
-    let check = |path: &Path| check_new_folder(path, &existing);
+    let check = |path: &Path| check_new_folder(path, &existing, &pc.dir.join("data"));
     assert_eq!(check(&inside), Err(BackupRejection::Overlaps));
     assert_eq!(check(&pc.dir), Err(BackupRejection::Overlaps));
     assert_eq!(check(&pc.docs), Err(BackupRejection::Overlaps));
@@ -393,4 +431,8 @@ fn overlapping_folders_are_refused() {
         Err(BackupRejection::NotAFolder)
     );
     assert_eq!(check(&beside), Ok(()));
+    let own = pc.dir.join("data/staging");
+    fs::create_dir_all(&own).unwrap();
+    assert_eq!(check(&own), Err(BackupRejection::OwnData));
+    assert_eq!(check(own.parent().unwrap()), Err(BackupRejection::OwnData));
 }

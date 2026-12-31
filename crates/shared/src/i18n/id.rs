@@ -202,6 +202,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::DialogNewFolderPlaceholder => "Nama folder…",
         TextKey::DialogRenameTitle => "Ganti Nama Item",
         TextKey::DialogDetailsTitle => "Detail Enkripsi & File",
+        TextKey::DialogDetailsEncryption => "Enkripsi",
         TextKey::DialogDeleteConfirmTitle => "Hapus item ini?",
         TextKey::DialogDeleteConfirmBody => {
             "Item akan dipindahkan ke menu Sampah dan dapat dipulihkan kapan saja. Blob terenkripsi di Telegram tetap aman sampai Anda menghapusnya secara permanen."
@@ -319,7 +320,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
             "Pilih folder di komputer ini. NusaDisk memeriksanya setiap 15 menit selama vault terbuka dan mengunggah file yang baru atau berubah ke folder Backup di vault."
         }
         TextKey::BackupRules => {
-            "File yang berubah menggantikan salinannya di vault, dan hingga 5 isi lamanya tersimpan di Riwayat Versi. File yang dihapus di komputer tetap ada di vault."
+            "File yang berubah menggantikan salinannya di vault, dan hingga 5 isi lamanya tersimpan di Riwayat Versi. File yang dihapus di komputer tetap ada di vault. File besar yang terus berubah diunggah paling cepat setiap beberapa jam."
         }
         TextKey::BackupEmpty => "Belum ada folder yang dicadangkan.",
         TextKey::ActionAddBackupFolder => "Tambah Folder",
@@ -350,6 +351,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::BackupRejectedDrive => {
             "Drive NusaDisk tidak bisa dicadangkan ke vault-nya sendiri."
         }
+        TextKey::BackupRejectedOwnData => "Folder data NusaDisk sendiri tidak bisa dicadangkan.",
         TextKey::SettingsTabSecurity => "Keamanan",
         TextKey::SettingsTabAbout => "Tentang",
         TextKey::SettingsGroupAppearance => "Tampilan",

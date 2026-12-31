@@ -264,6 +264,7 @@ impl ExplorerPanel {
         let name_label = tr(cx, TextKey::ExplorerColName);
         let size_label = tr(cx, TextKey::ExplorerColSize);
         let type_label = tr(cx, TextKey::ExplorerColType);
+        let enc_label = tr(cx, TextKey::DialogDetailsEncryption);
         let enc_badge = tr(cx, TextKey::ExplorerEncryptedBadge);
         let hash_hex = node
             .blake3_hash
@@ -297,7 +298,7 @@ impl ExplorerPanel {
                         .child(detail_row(modified_label, modified_text.clone(), cx))
                         .child(detail_row(size_label, size_text.clone(), cx))
                         .child(detail_row(type_label, mime.clone(), cx))
-                        .child(detail_row("Enkripsi", enc_badge.to_owned(), cx))
+                        .child(detail_row(enc_label, enc_badge.to_owned(), cx))
                         .child(detail_row("BLAKE3", hash_hex.clone(), cx)),
                 )
                 .footer(

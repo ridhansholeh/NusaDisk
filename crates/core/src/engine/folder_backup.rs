@@ -51,7 +51,7 @@ impl EngineContext {
             return;
         };
         let existing = db.list_backup_folders().unwrap_or_default();
-        if let Err(reason) = check_new_folder(path, &existing) {
+        if let Err(reason) = check_new_folder(path, &existing, &self.data_dir) {
             let _ = emit(event_tx, EngineEvent::BackupFolderRejected(reason)).await;
             return;
         }
