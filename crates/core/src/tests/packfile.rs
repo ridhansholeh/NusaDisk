@@ -24,6 +24,7 @@ async fn packs_many_small_files_into_one_blob_and_reads_cross_block_file() {
             parent_id: None,
             file_name: format!("foto-{i:02}.bin"),
             mime_type: Some("application/octet-stream".to_owned()),
+            job_id: None,
         });
     }
 
@@ -115,6 +116,7 @@ async fn packfile_part_source_matches_manual_encryption_and_streams() {
             parent_id: None,
             file_name: format!("part-{i}.bin"),
             mime_type: Some("application/octet-stream".to_owned()),
+            job_id: None,
         });
         entries.push((inputs[i].clone(), cursor, sz as u64));
         cursor += sz as u64;
@@ -212,6 +214,7 @@ async fn small_files_keep_their_original_date() {
             parent_id: None,
             file_name: name.to_owned(),
             mime_type: None,
+            job_id: None,
         }
     };
     let inputs = [input("a.txt"), input("b.txt")];

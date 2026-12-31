@@ -67,6 +67,7 @@ impl EngineContext {
     pub(super) fn resume_channel_work(&mut self, internal_tx: &Sender<InternalEvent>) {
         self.spawn_telegram_delete_drain_if_ready(internal_tx);
         self.spawn_pending_snapshot_pin_if_ready(internal_tx);
+        let _ = internal_tx.try_send(InternalEvent::FolderScanDue);
         if self.sync_enabled() {
             self.schedule_sync(0, internal_tx);
         } else if let (Some(transport), Some(channel), Some(_)) = (
@@ -224,6 +225,7 @@ impl EngineContext {
                 if !std::mem::replace(&mut self.sync_ready, true) {
                     self.start_transfer_worker_if_idle(internal_tx, event_tx)
                         .await;
+                    self.queue_folder_backup(internal_tx, event_tx).await;
                 }
             }
             Err(err) => {

@@ -228,7 +228,11 @@ impl NusaDiskShell {
                 on_install_ready_update,
                 window,
                 cx,
-            );
+            )
+            .mounted_drive({
+                let vfs_ref = Arc::clone(&vfs);
+                Rc::new(move || vfs_ref.lock().ok().and_then(|v| v.mounted_root()))
+            });
             #[cfg(target_os = "linux")]
             let view = view.on_add_to_app_menu(crate::platform::install_app_menu_entry);
             view
@@ -717,6 +721,15 @@ impl NusaDiskShell {
                     view.set_backup_status(last_snapshot_at, in_progress, cx);
                 });
                 cx.notify();
+            }
+            EngineEvent::BackupFoldersUpdated { folders, scanning } => {
+                self.settings_view.update(cx, |view, cx| {
+                    view.set_backup_folders(folders, scanning, cx);
+                });
+            }
+            EngineEvent::BackupFolderRejected(reason) => {
+                self.settings_view
+                    .update(cx, |view, cx| view.on_backup_rejected(reason, cx));
             }
             EngineEvent::SyncStatusChanged(status) => {
                 self.sync_status = status.clone();

@@ -6,6 +6,7 @@
 //! pipeline upload/download terenkripsi (`storage`), dan manajemen siklus hidup
 //! vault (`vault`).
 
+pub mod backup;
 pub mod crypto;
 pub mod db;
 pub mod names;

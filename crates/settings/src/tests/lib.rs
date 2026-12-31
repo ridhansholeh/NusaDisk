@@ -195,3 +195,80 @@ fn enabling_sync_needs_a_confirmation(cx: &mut gpui_kit::TestAppContext) {
     click("settings-sync-confirm", cx);
     assert_eq!(sent.get(), 1);
 }
+
+#[gpui_kit::test]
+fn backup_folders_are_added_checked_and_stopped(cx: &mut gpui_kit::TestAppContext) {
+    use nusadisk_core::backup::BackupRejection;
+
+    cx.update(gpui_kit::init);
+    let sent = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = Rc::clone(&sent);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = SettingsDialogView::new(
+            VfsSettings::default(),
+            Rc::new(move |command| log.borrow_mut().push(command)),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+            window,
+            cx,
+        )
+        .mounted_drive(Rc::new(|| Some(PathBuf::from("/vault"))));
+        view.active_tab = SettingsTab::Backup;
+        view
+    });
+    let click = |cx: &mut gpui_kit::VisualTestContext, id: &'static str| {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(id).expect(id).center();
+        cx.simulate_click(at, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    // Drive NusaDisk sendiri ditolak sebelum sampai ke engine.
+    view.update(cx, |v, cx| {
+        v.add_backup_folder(PathBuf::from("/vault/foto"), cx)
+    });
+    assert!(sent.borrow().is_empty());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.backup_error),
+        Some(TextKey::BackupRejectedDrive)
+    );
+    let path = PathBuf::from("/dokumen");
+    view.update(cx, |v, cx| v.add_backup_folder(path.clone(), cx));
+    assert_eq!(view.read_with(cx, |v, _| v.backup_error), None);
+    view.update(cx, |v, cx| {
+        v.on_backup_rejected(BackupRejection::Overlaps, cx);
+        let folder = BackupFolder {
+            id: "f1".to_owned(),
+            path: "/dokumen".to_owned(),
+            last_scan_at: Some(1_797_300_000),
+            missing: false,
+            skipped: 1,
+            files: 3,
+            waiting: 2,
+            failed: 1,
+            paused: 0,
+        };
+        v.set_backup_folders(vec![folder], false, cx);
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v.backup_error),
+        Some(TextKey::BackupRejectedOverlaps)
+    );
+
+    click(cx, "settings-backup-now");
+    // Berhenti perlu persetujuan dulu.
+    click(cx, "backup-stop");
+    assert_eq!(sent.borrow().len(), 2);
+    click(cx, "backup-stop-confirm");
+    let folder_id = "f1".to_owned();
+    assert_eq!(
+        *sent.borrow(),
+        [
+            EngineCommand::AddBackupFolder { path },
+            EngineCommand::ScanBackupFolders,
+            EngineCommand::RemoveBackupFolder { folder_id },
+        ]
+    );
+}

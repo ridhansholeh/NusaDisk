@@ -6033,11 +6033,13 @@ dependencies = [
 name = "nusadisk-settings"
 version = "0.2.1"
 dependencies = [
+ "async-channel",
  "gpui-kit",
  "nusadisk-core",
  "nusadisk-shared",
  "nusadisk-vfs",
  "qrcodegen",
+ "rfd",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! Dialog pengaturan bertab (Umum, Drive & Cache, Bot Pool, Keamanan, Tentang),
+//! Dialog pengaturan bertab (Umum, Drive & Cache, Backup, Bot Pool, Keamanan, Tentang),
 //! Onboarding Wizard, dan Unlock Screen untuk NusaDisk.
 
 pub mod onboarding;
@@ -9,6 +9,7 @@ pub use onboarding::OnboardingView;
 pub use unlock::UnlockView;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -25,6 +26,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Window, div, px,
 };
+use nusadisk_core::db::BackupFolder;
 use nusadisk_core::security::SECRET_STORE_UNAVAILABLE;
 use nusadisk_core::sync::{SyncActivation, SyncStatus};
 use nusadisk_core::{
@@ -65,6 +67,7 @@ type InstallUpdateCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 enum SettingsTab {
     General,
     Drive,
+    Backup,
     Bots,
     Security,
     About,
@@ -93,6 +96,12 @@ pub struct SettingsDialogView {
     bot_feedback: Option<BotFeedback>,
     last_snapshot_at: Option<i64>,
     backup_in_progress: bool,
+    backup_folders: Vec<BackupFolder>,
+    backup_scanning: bool,
+    backup_error: Option<TextKey>,
+    /// Folder yang menunggu persetujuan sebelum berhenti dicadangkan.
+    backup_stopping: Option<String>,
+    mounted_drive: Rc<dyn Fn() -> Option<PathBuf>>,
     sync_status: SyncStatus,
     sync_activation: Option<SyncActivation>,
     /// Menunggu persetujuan sebelum mengaktifkan atau bergabung.
@@ -170,6 +179,11 @@ impl SettingsDialogView {
             bot_feedback: None,
             last_snapshot_at: None,
             backup_in_progress: false,
+            backup_folders: Vec::new(),
+            backup_scanning: false,
+            backup_error: None,
+            backup_stopping: None,
+            mounted_drive: Rc::new(|| None),
             sync_status: SyncStatus::default(),
             sync_activation: None,
             sync_confirming: false,
@@ -199,6 +213,12 @@ impl SettingsDialogView {
 
     pub fn on_add_to_app_menu(mut self, handler: fn() -> Result<(), String>) -> Self {
         self.on_add_to_app_menu = Some(handler);
+        self
+    }
+
+    /// Cara mengetahui letak drive NusaDisk, yang tidak boleh dicadangkan.
+    pub fn mounted_drive(mut self, drive: Rc<dyn Fn() -> Option<PathBuf>>) -> Self {
+        self.mounted_drive = drive;
         self
     }
 
@@ -256,6 +276,8 @@ impl SettingsDialogView {
         self.bot_feedback = None;
         self.sync_activation = None;
         self.sync_confirming = false;
+        self.backup_error = None;
+        self.backup_stopping = None;
         cx.notify();
     }
 
@@ -284,6 +306,11 @@ impl SettingsDialogView {
                 SettingsTab::Drive,
                 LucideIcon::HardDrive,
                 tr(cx, TextKey::SettingsTabDrive),
+            ),
+            (
+                SettingsTab::Backup,
+                LucideIcon::FolderSync,
+                tr(cx, TextKey::SettingsTabBackup),
             ),
             (
                 SettingsTab::Bots,
@@ -345,6 +372,7 @@ impl Render for SettingsDialogView {
         let body = match self.active_tab {
             SettingsTab::General => self.render_general_tab(cx).into_any_element(),
             SettingsTab::Drive => self.render_drive_tab(cx).into_any_element(),
+            SettingsTab::Backup => self.render_backup_tab(cx).into_any_element(),
             SettingsTab::Bots => self.render_bots_tab(cx).into_any_element(),
             SettingsTab::Security => self.render_security_tab(cx).into_any_element(),
             SettingsTab::About => self.render_about_tab(cx).into_any_element(),

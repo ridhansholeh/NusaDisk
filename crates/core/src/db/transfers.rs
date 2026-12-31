@@ -72,6 +72,7 @@ impl VaultDb {
 
     /// Mengembalikan daftar job transfer dengan urutan stabil untuk job aktif
     /// (berdasarkan ID UUIDv7) dan terbaru-selesai di atas untuk job selesai/dibatalkan.
+    /// Cadangan folder berjalan setelah unggahan yang dimulai pengguna.
     pub fn list_transfer_jobs(&self, limit: usize) -> Result<Vec<TransferJobRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, direction, node_id, local_path, target_parent, status, bytes_total, bytes_done, resume_state, error_message, updated_at
@@ -85,6 +86,7 @@ impl VaultDb {
                  ELSE 5
              END,
              CASE WHEN status IN ('completed', 'cancelled') THEN -updated_at ELSE 0 END ASC,
+             id IN (SELECT job_id FROM backup_files WHERE job_id IS NOT NULL) ASC,
              id ASC
              LIMIT ?1",
         )?;

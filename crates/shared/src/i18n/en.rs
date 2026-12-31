@@ -309,6 +309,45 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::SettingsTabGeneral => "General",
         TextKey::SettingsTabDrive => "Drive & Cache",
         TextKey::SettingsTabBots => "Bot Pool",
+        TextKey::SettingsTabBackup => "Backup",
+        TextKey::BackupTitle => "Backed-up folders",
+        TextKey::BackupIntro => {
+            "Choose folders on this computer. NusaDisk checks them every 15 minutes while the vault is unlocked and uploads new or changed files to the Backup folder in the vault."
+        }
+        TextKey::BackupRules => {
+            "A changed file replaces its copy in the vault, and up to 5 earlier versions stay in Version History. Files deleted on the computer stay in the vault."
+        }
+        TextKey::BackupEmpty => "No folders are backed up yet.",
+        TextKey::ActionAddBackupFolder => "Add Folder",
+        TextKey::ActionBackUpNow => "Check Now",
+        TextKey::ActionStopBackup => "Stop",
+        TextKey::BackupStopConfirm => {
+            "Stop backing up this folder? Files already in the vault are not deleted."
+        }
+        TextKey::BackupChecking => "Checking…",
+        TextKey::BackupNotCheckedYet => {
+            "Not checked yet. Checking starts once the vault is unlocked and Telegram is connected."
+        }
+        TextKey::BackupLastChecked => "Checked",
+        TextKey::BackupFilesStored => "file(s) backed up",
+        TextKey::BackupFilesWaiting => "waiting to upload",
+        TextKey::BackupFilesFailed => {
+            "failed and will be tried again. The Transfers panel shows why."
+        }
+        TextKey::BackupFilesSkipped => {
+            "item(s) skipped because they cannot be read or exist only in the cloud, such as OneDrive."
+        }
+        TextKey::BackupPaused => {
+            "Paused, because one of its uploads is paused in the Transfers panel."
+        }
+        TextKey::BackupFolderMissing => {
+            "Folder not found. Backup continues when the folder is available again."
+        }
+        TextKey::BackupRejectedNotAFolder => "That folder cannot be read.",
+        TextKey::BackupRejectedOverlaps => {
+            "That folder is already covered, or contains a folder that is already backed up."
+        }
+        TextKey::BackupRejectedDrive => "The NusaDisk drive cannot be backed up to its own vault.",
         TextKey::SettingsTabSecurity => "Security",
         TextKey::SettingsTabAbout => "About",
         TextKey::SettingsGroupAppearance => "Appearance",

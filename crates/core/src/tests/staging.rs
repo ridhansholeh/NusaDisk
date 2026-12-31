@@ -382,6 +382,7 @@ async fn small_files_share_one_blob_and_photos_get_a_thumbnail() {
             parent_id: None,
             file_name: String::new(),
             mime_type: None,
+            job_id: None,
         })
         .collect();
     let done = upload_packfile_batch_streaming(
@@ -887,6 +888,7 @@ async fn small_edits_go_through_a_shared_blob_too() {
         parent_id: None,
         file_name: String::new(),
         mime_type: None,
+        job_id: None,
     });
     // File kedua disimpan lagi selagi paketnya diunggah.
     let again = vault.open(&two);

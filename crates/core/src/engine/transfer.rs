@@ -319,6 +319,7 @@ pub(crate) async fn run_transfer_worker(
                         parent_id: job.target_parent.clone(),
                         file_name,
                         mime_type: Some(mime),
+                        job_id: Some(job.id.clone()),
                     });
                     batch_sizes.push((job.id.clone(), job.bytes_total));
                 }
@@ -428,14 +429,24 @@ pub(crate) async fn run_transfer_worker(
                 let pending_snapshot = if let Ok(db) = open_transfer_db(&db_path_c) {
                     match res {
                         Ok(outcome) => {
-                            for job in &batch {
+                            let failed: HashMap<usize, &str> = outcome
+                                .failed
+                                .iter()
+                                .map(|(index, message)| (*index, message.as_str()))
+                                .collect();
+                            for (index, job) in batch.iter().enumerate() {
+                                let error = failed.get(&index).copied();
+                                let (status, done) = match error {
+                                    Some(_) => (TransferStatus::Failed, 0),
+                                    None => (TransferStatus::Completed, job.bytes_total),
+                                };
                                 let _ = db.update_transfer_job(
                                     &job.id,
-                                    TransferStatus::Completed,
-                                    job.bytes_total,
+                                    status,
+                                    done,
                                     job.bytes_total,
                                     None,
-                                    None,
+                                    error,
                                     unix_now(),
                                 );
                                 ctrl_c.clear(&job.id);
@@ -718,6 +729,7 @@ pub(crate) async fn run_transfer_worker(
                             &ch_c,
                             &path,
                             job.target_parent.as_deref(),
+                            Some(&job.id),
                             DEFAULT_MAX_BLOB_PLAIN_SIZE,
                             unix_now(),
                             job.resume_state.clone(),

@@ -1,6 +1,7 @@
 //! Handle engine, status bersama, dan jalannya runtime Tokio di belakang layar.
 
 mod context;
+mod folder_backup;
 mod messages;
 mod run;
 mod sync;
@@ -17,7 +18,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::crypto::{KdfParams, RootKey};
-use crate::db::{BotWorkerRecord, VaultDb, VaultStats};
+use crate::db::{BotWorkerRecord, TransferStatus, VaultDb, VaultStats};
 use crate::staging::Staging;
 use crate::sync::{SyncError, SyncStatus};
 use crate::telegram::{GrammersTransport, TelegramChannelInfo, TelegramSessionState};
@@ -256,6 +257,9 @@ pub(crate) enum InternalEvent {
         retry_after_secs: Option<u64>,
     },
     TelegramDeleteRetryElapsed,
+    /// Waktunya memeriksa folder yang dicadangkan.
+    FolderScanDue,
+    FolderScanFinished,
     SyncTick,
     SyncFinished {
         result: Result<sync::SyncRound, SyncError>,
@@ -315,6 +319,9 @@ struct EngineContext {
     delete_drain_in_progress: bool,
     delete_drain_pending: bool,
     delete_retry_task: Option<tokio::task::JoinHandle<()>>,
+    folder_scan_running: bool,
+    /// Diminta lagi selagi pemeriksaan berjalan, misalnya karena ada folder baru.
+    folder_scan_again: bool,
     sync_timer: Option<(Instant, tokio::task::JoinHandle<()>)>,
     sync_running: bool,
     /// Catatan perangkat lain sudah diambil sejak Telegram tersambung.

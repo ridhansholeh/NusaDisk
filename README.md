@@ -35,6 +35,7 @@ NusaDisk is a native, open-source desktop app for Windows and Linux that turns *
 - **Optional Bot Worker Pool (1–8 Bots)**: Add read-only admin bots via MTProto to parallelize downloads and rotate around `FLOOD_WAIT`.
 - **Full Disaster Recovery**: Compressed, encrypted SQLite index snapshots are pinned as `NUSADISK_INDEX_v1` in your private channel so you can restore your vault on a fresh PC.
 - **Sync Between Devices (Optional)**: Starting with `v0.3.0`, use one vault on several computers with the same Telegram account. Encrypted changes travel through the same private channel, with no extra server. If a file is edited on two computers, the last edit wins and the other version goes to Trash. Update NusaDisk on every computer before you turn it on in **Settings → Security**; it cannot be turned off again for that vault.
+- **Automatic Folder Backup**: Starting with `v0.3.0`, choose folders in **Settings → Backup**. While the vault is unlocked, NusaDisk checks them every 15 minutes and uploads new or changed files. A changed file replaces its copy in the vault, up to 5 earlier versions stay in Version History, and files deleted on the computer stay in the vault.
 - **Cryptographically Verified Auto-Updater**: Checks GitHub Releases with **Minisign (Ed25519) + SHA-256** verification, supporting the **Installer**, **Portable**, and **AppImage** packages with safe transfer-pause and drive unmount guards.
 - **Warm Amber / Gold Theme & System Tray**: Dark & Light themes, full **`id` / `en`** localization, and system tray background operation.
 

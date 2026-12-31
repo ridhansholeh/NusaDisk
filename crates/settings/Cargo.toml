@@ -7,11 +7,13 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-channel.workspace = true
 gpui-kit.workspace = true
 nusadisk-core.workspace = true
 nusadisk-shared.workspace = true
 nusadisk-vfs.workspace = true
 qrcodegen.workspace = true
+rfd.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

@@ -3,6 +3,7 @@
 //! Skema tabel dan index mengikuti spesifikasi §4 (`vault_meta`, `nodes`,
 //! `blobs`, `file_extents`, `thumbnails`, `transfer_jobs`, `bot_workers`).
 
+mod backup;
 mod nodes;
 mod staged;
 mod sync;
@@ -17,6 +18,7 @@ use thiserror::Error;
 
 use crate::crypto::{BLOB_ID_LEN, NONCE_PREFIX_LEN};
 
+pub use backup::{BackupFolder, KnownFile, LocalFile, UploadedFile};
 pub(crate) use nodes::split_node_name;
 use nodes::{insert_blob_row, insert_extent_rows, row_to_extent, row_to_node};
 pub use staged::StagedContent;
@@ -459,6 +461,7 @@ impl VaultDb {
     pub fn migrate(&self) -> Result<(), DbError> {
         self.conn.execute_batch(SCHEMA_SQL)?;
         self.conn.execute_batch(sync::SYNC_SCHEMA_SQL)?;
+        self.conn.execute_batch(backup::BACKUP_SCHEMA_SQL)?;
         self.add_edit_columns()?;
         let version = self.get_meta(SCHEMA_VERSION_KEY)?;
         if version.is_some_and(|raw| raw == 1u32.to_le_bytes()) {
@@ -583,7 +586,7 @@ impl VaultDb {
         })
     }
 
-    /// Menghapus tabel lokal-only (`bot_workers`, `transfer_jobs`) lalu `VACUUM`
+    /// Menghapus tabel lokal-only (`bot_workers`, `transfer_jobs`, `backup_*`) lalu `VACUUM`
     /// pada salinan snapshot database sebelum diunggah.
     pub fn sanitize_for_snapshot(&self) -> Result<(), DbError> {
         self.conn
@@ -591,6 +594,7 @@ impl VaultDb {
             // lama yang sedang diedit dicadangkan dengan isi lamanya.
             .execute_batch(
                 "DELETE FROM bot_workers; DELETE FROM transfer_jobs;
+                 DELETE FROM backup_files; DELETE FROM backup_folders;
                  DELETE FROM nodes WHERE id IN (
                      SELECT node_id FROM staged_files WHERE base_modified_at IS NULL);
                  UPDATE nodes SET modified_at = s.base_modified_at

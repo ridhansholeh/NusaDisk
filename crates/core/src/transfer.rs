@@ -113,7 +113,7 @@ pub fn expand_upload_paths(
     let mut items = Vec::new();
     for path in paths {
         if path.is_file() {
-            items.push(build_upload_item(path, root_parent));
+            items.push(upload_item(path, root_parent));
         } else if path.is_dir() {
             let folder_name = path
                 .file_name()
@@ -126,7 +126,7 @@ pub fn expand_upload_paths(
     Ok(items)
 }
 
-fn ensure_folder_id(
+pub(crate) fn ensure_folder_id(
     db: &VaultDb,
     parent_id: Option<&str>,
     name: &str,
@@ -158,7 +158,7 @@ fn collect_dir_recursive(
     sorted.sort();
     for path in sorted {
         if path.is_file() {
-            out.push(build_upload_item(&path, Some(parent_id)));
+            out.push(upload_item(&path, Some(parent_id)));
         } else if path.is_dir() {
             let name = path
                 .file_name()
@@ -171,7 +171,7 @@ fn collect_dir_recursive(
     Ok(())
 }
 
-fn build_upload_item(path: &Path, parent_id: Option<&str>) -> ExpandedUploadItem {
+pub(crate) fn upload_item(path: &Path, parent_id: Option<&str>) -> ExpandedUploadItem {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

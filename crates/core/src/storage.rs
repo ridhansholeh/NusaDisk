@@ -18,7 +18,9 @@ use crate::crypto::{
     BLOB_ID_LEN, CIPHERTEXT_BLOCK_SIZE, CryptoError, NONCE_PREFIX_LEN, PLAINTEXT_BLOCK_SIZE,
     POLY1305_TAG_SIZE, RootKey, block_count_for_plaintext, derive_blob_dek, encrypt_block,
 };
-use crate::db::{BlobRecord, DbError, FileExtentRecord, NodeRecord, VaultDb};
+use crate::db::{
+    BlobRecord, DbError, FileExtentRecord, NodeRecord, StagedContent, UploadedFile, VaultDb,
+};
 use crate::telegram::{
     BlobTransport, CiphertextPartSource, StreamUploadResume, TELEGRAM_UPLOAD_PART_SIZE,
     TelegramChannelInfo, TelegramError,
@@ -215,6 +217,8 @@ pub enum StorageError {
     StillUploading,
     #[error("node has no stored BLAKE3 hash: {0}")]
     MissingHash(String),
+    #[error("the file changed while it was being uploaded")]
+    ChangedDuringUpload,
 }
 
 /// Ringkasan hasil upload terenkripsi.
@@ -332,8 +336,22 @@ impl<R: Read> Read for NdkbEncryptingReader<R> {
 
 /// Waktu ubah file lokal dalam detik Unix, bila ada dan tidak sebelum 1970.
 pub(crate) fn modified_secs(meta: &fs::Metadata) -> Option<i64> {
+    modified_ns(meta).map(|ns| ns / 1_000_000_000)
+}
+
+/// Seperti [`modified_secs`], dalam nanodetik.
+pub(crate) fn modified_ns(meta: &fs::Metadata) -> Option<i64> {
     let since_epoch = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    i64::try_from(since_epoch.as_secs()).ok()
+    i64::try_from(since_epoch.as_nanos()).ok()
+}
+
+/// Gagal bila isi `path` bukan lagi `hash`. Dipanggil setelah mengunggah: file yang
+/// ditulis di tengah jalan bisa terunggah sebagai campuran isi lama dan baru.
+pub(crate) fn ensure_unchanged(path: &Path, hash: &[u8; 32]) -> Result<(), StorageError> {
+    if hash_file_blake3(path)?.0 != *hash {
+        return Err(StorageError::ChangedDuringUpload);
+    }
+    Ok(())
 }
 
 /// Mengganti waktu ubah file yang baru dicatat dengan waktu ubah file aslinya.
@@ -360,6 +378,7 @@ pub async fn upload_file_encrypted_with_progress(
     channel: &TelegramChannelInfo,
     local_path: &Path,
     parent_id: Option<&str>,
+    job_id: Option<&str>,
     max_blob_plain_size: u64,
     now: i64,
     initial_resume: Option<Vec<u8>>,
@@ -375,8 +394,11 @@ pub async fn upload_file_encrypted_with_progress(
 
     let meta = fs::metadata(local_path)?;
     let actual_size = meta.len();
-    let modified_at = modified_secs(&meta);
-    let actual_mtime = modified_at.unwrap_or(0);
+    let actual_mtime = modified_secs(&meta).unwrap_or(0);
+    let mime_type = mime_guess::from_path(local_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
 
     let mut resume_state = initial_resume
         .as_deref()
@@ -401,16 +423,25 @@ pub async fn upload_file_encrypted_with_progress(
         (hash, size)
     };
 
+    let uploaded = UploadedFile {
+        parent_id,
+        name: &file_name,
+        size: total_size,
+        mime_type: Some(&mime_type),
+        blake3_hash: &blake3_hash,
+        modified_ns: modified_ns(&meta),
+        job_id,
+    };
+
     let shared_state = Arc::new(Mutex::new(resume_state.expect("resume state initialized")));
 
     {
-        let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
+        let db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
         if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
-            let mut dedup_node = db.deduplicate_file(parent_id, &file_name, &existing.id, now)?;
-            keep_file_date(&db, &mut dedup_node, modified_at)?;
+            let node = db.store_upload(&uploaded, StagedContent::SameAs(&existing.id), now)?;
             on_progress(total_size);
             return Ok(UploadOutcome {
-                node: dedup_node,
+                node,
                 blake3_hash,
                 deduplicated: true,
                 blobs_uploaded: 0,
@@ -662,29 +693,28 @@ pub async fn upload_file_encrypted_with_progress(
         }
     }
 
-    let mime_type = mime_guess::from_path(local_path)
-        .first_or_octet_stream()
-        .essence_str()
-        .to_owned();
+    let path = local_path.to_path_buf();
+    let unchanged = tokio::task::spawn_blocking(move || ensure_unchanged(&path, &blake3_hash))
+        .await
+        .map_err(|err| StorageError::Io(std::io::Error::other(err.to_string())))?;
 
     let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
-    let mut node = db.create_file_node(
-        parent_id,
-        &file_name,
-        total_size,
-        Some(&mime_type),
-        &blake3_hash,
-        now,
-    )?;
-    keep_file_date(&db, &mut node, modified_at)?;
-
+    let mut blob_ids = Vec::with_capacity(pending_blobs.len());
     let mut extents = Vec::with_capacity(pending_blobs.len());
-    for (blob, mut ext) in pending_blobs {
+    for (blob, ext) in pending_blobs {
         db.insert_blob(&blob)?;
-        ext.node_id = node.id.clone();
+        blob_ids.push(blob.id);
         extents.push(ext);
     }
-    db.insert_file_extents(&node.id, &extents)?;
+    let stored = unchanged
+        .and_then(|()| Ok(db.store_upload(&uploaded, StagedContent::Extents(&extents), now)?));
+    // Yang tidak jadi dipakai dihapus dari Telegram.
+    db.drop_unused_blobs(&blob_ids, now)?;
+    if stored.is_err() {
+        // Percobaan berikutnya tidak boleh melanjutkan dari potongan yang dihapus itu.
+        on_checkpoint(0, Vec::new());
+    }
+    let node = stored?;
     maybe_generate_and_store_thumbnail(&db, root_key, &node.id, local_path, Some(&mime_type), now);
     on_progress(total_size);
 
