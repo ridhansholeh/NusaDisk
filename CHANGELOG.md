@@ -5,10 +5,11 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ## [Unreleased]
 
 ### Ditambahkan
+- **Sync Beberapa Perangkat**: Satu vault kini bisa dipakai dan diubah di beberapa komputer dengan akun Telegram yang sama, tanpa server tambahan. Nyalakan di Pengaturan → Keamanan, lalu gabungkan komputer lain dari menu yang sama atau pulihkan vault dari channel-nya. Bila file yang sama diedit di dua komputer, yang terakhir dipakai dan versi satunya masuk ke Sampah. Selama sync aktif, data file yang dihapus permanen baru dihapus dari Telegram setelah 24 jam. **Perbarui NusaDisk di semua komputer sebelum menyalakannya**: versi lama tidak mengenal sync dan bisa menghapus data yang masih dipakai. Sync tidak bisa dimatikan lagi untuk vault itu.
 - **Kolom Tanggal Diubah**: Tampilan Tabel dan dialog Detail kini menampilkan kapan file terakhir diubah, seperti di Windows Explorer.
 
 ### Diubah
-- **Paket Windows Jauh Lebih Kecil**: Installer turun dari 58 MB menjadi sekitar 23 MB, versi Portable dari 81 MB menjadi sekitar 29 MB, dan ruang yang dipakai setelah dipasang dari 191 MB menjadi sekitar 73 MB. `ffmpeg.exe` bawaan kini hanya berisi bagian yang dipakai untuk thumbnail dan pemutar.
+- **Paket Windows Jauh Lebih Kecil**: Installer turun dari 58 MB menjadi sekitar 22 MB, versi Portable dari 81 MB menjadi sekitar 30 MB, dan ruang yang dipakai setelah dipasang dari 191 MB menjadi sekitar 73 MB. `ffmpeg.exe` bawaan kini hanya berisi bagian yang dipakai untuk thumbnail dan pemutar.
 
 ### Diperbaiki
 - **Tanggal Asli File Tidak Lagi Hilang**: File yang diunggah lewat aplikasi kini menyimpan tanggal ubah aslinya, bukan tanggal unggah, dan tanggal itu dipasang lagi saat file diunduh. Mengganti nama, memindahkan, menghapus, atau memulihkan item juga tidak lagi mengubah tanggalnya. File yang sudah diunggah dengan versi sebelumnya tetap bertanggal unggah.

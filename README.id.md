@@ -34,6 +34,7 @@ NusaDisk adalah aplikasi desktop native dan open source untuk Windows dan Linux 
 - **Upload Paralel Multi-Koneksi Zero-Gzip**: Pool koneksi MTProto paralel (default `4`, bisa diatur `1–6`) tanpa overhead Gzip pada payload terenkripsi, plus *resumable part-level* dan telemetri kecepatan live (`MiB/s`).
 - **Bot Worker Pool (Opsional, 1–8 Bot)**: Tambahkan bot admin *readonly* via MTProto untuk mempercepat unduhan paralel dan merotasi beban `FLOOD_WAIT`.
 - **Pemulihan Penuh (Disaster Recovery)**: Snapshot SQLite (`zstd` + terenkripsi) di-pin sebagai `NUSADISK_INDEX_v1` di Private Channel agar seluruh struktur folder & thumbnail bisa dipulihkan di PC baru.
+- **Sync Beberapa Perangkat (Opsional)**: Mulai `v0.3.0`, satu vault bisa dipakai di beberapa komputer dengan akun Telegram yang sama. Perubahan dikirim terenkripsi lewat Private Channel yang sama, tanpa server tambahan. Bila file yang sama diedit di dua komputer, yang terakhir dipakai dan versi satunya masuk ke Sampah. Perbarui NusaDisk di semua komputer sebelum menyalakannya di **Pengaturan → Keamanan**; sync tidak bisa dimatikan lagi untuk vault itu.
 - **Pembaruan Otomatis Terverifikasi**: Cek pembaruan via GitHub Releases dengan verifikasi kriptografis **Minisign (Ed25519) + SHA-256**, mendukung paket **Installer**, **Portable**, dan **AppImage** dengan guard pause transfer & pelepasan drive.
 - **Tema Warm Amber / Gold & System Tray**: Mendukung mode Gelap/Terang, i18n **`id` / `en`**, serta minimize ke system tray.
 
