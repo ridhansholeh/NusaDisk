@@ -8,6 +8,7 @@
 
 pub mod crypto;
 pub mod db;
+pub mod names;
 pub mod packfile;
 pub mod recovery;
 pub mod security;

@@ -8,7 +8,12 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::{DbError, NodeKind, TransferDirection, TransferJobRecord, TransferStatus, VaultDb};
+use crate::db::{
+    DbError, NodeKind, NodeRecord, TransferDirection, TransferJobRecord, TransferStatus, VaultDb,
+    split_node_name,
+};
+use crate::names::{display_name, resolve_directory_entries};
+use crate::storage::StorageError;
 
 /// Ringkasan satu job transfer yang dikirim ke UI `TransferPanel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +228,80 @@ pub fn new_download_job(
         error_message: None,
         updated_at: now,
     }
+}
+
+/// Menyiapkan unduhan `node_ids` ke dalam `dest_dir`: membuat semua foldernya,
+/// termasuk yang kosong, dan mengembalikan satu job per file. Yang sudah ada di
+/// `dest_dir` tidak pernah ditimpa; item baru diberi akhiran seperti `foto (2).jpg`.
+pub fn prepare_downloads(
+    db: &VaultDb,
+    node_ids: &[String],
+    dest_dir: &Path,
+    now: i64,
+) -> Result<Vec<TransferJobRecord>, StorageError> {
+    let picked: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+    let mut used = HashSet::new();
+    let mut jobs = Vec::new();
+    for node_id in node_ids {
+        let Some(node) = db.get_node(node_id)? else {
+            continue;
+        };
+        // Hasil pencarian bisa memuat folder beserta isinya.
+        let in_picked_folder = db
+            .list_ancestors(node_id)?
+            .iter()
+            .any(|above| above.id != *node_id && picked.contains(above.id.as_str()));
+        if in_picked_folder {
+            continue;
+        }
+        let dest = free_path(db, dest_dir, &node, &mut used)?;
+        collect_downloads(db, &node, dest, now, &mut jobs)?;
+    }
+    Ok(jobs)
+}
+
+/// Path untuk `node` di `dir` yang belum dipakai file lain, unduhan lain, atau `used`.
+fn free_path(
+    db: &VaultDb,
+    dir: &Path,
+    node: &NodeRecord,
+    used: &mut HashSet<String>,
+) -> Result<PathBuf, DbError> {
+    let name = display_name(&node.name);
+    let (stem, ext) = split_node_name(&name, node.kind);
+    let mut candidate = name.clone();
+    let mut idx = 2u32;
+    loop {
+        let path = dir.join(&candidate);
+        let taken = path.symlink_metadata().is_ok()
+            || used.contains(&candidate.to_lowercase())
+            || db.is_download_target(&path.to_string_lossy())?;
+        if !taken {
+            used.insert(candidate.to_lowercase());
+            return Ok(path);
+        }
+        candidate = format!("{stem} ({idx}){ext}");
+        idx += 1;
+    }
+}
+
+fn collect_downloads(
+    db: &VaultDb,
+    node: &NodeRecord,
+    dest: PathBuf,
+    now: i64,
+    jobs: &mut Vec<TransferJobRecord>,
+) -> Result<(), StorageError> {
+    if node.kind == NodeKind::File {
+        jobs.push(new_download_job(&node.id, &dest, node.size_bytes, now));
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dest)?;
+    for child in resolve_directory_entries(db.list_children(Some(&node.id))?) {
+        let child_dest = dest.join(&child.virtual_name);
+        collect_downloads(db, &child.node, child_dest, now, jobs)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

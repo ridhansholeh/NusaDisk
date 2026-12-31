@@ -1,3 +1,5 @@
+use nusadisk_core::db::NodeRecord;
+
 use super::*;
 
 #[test]

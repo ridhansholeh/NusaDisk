@@ -81,8 +81,8 @@ pub enum EngineCommand {
     },
     /// Minta seluruh folder aktif untuk dialog "Pindahkan ke…".
     ListAllFolders,
-    /// Soft-delete node ke sampah (beserta seluruh subtree aktif).
-    DeleteNode { node_id: String },
+    /// Soft-delete beberapa node ke sampah (beserta seluruh subtree aktif).
+    DeleteNodes { node_ids: Vec<String> },
     /// Pulihkan node (beserta subtree yang memiliki timestamp sama) dari sampah.
     RestoreNode { node_id: String },
     /// Hapus permanen sekumpulan node (aktif atau sampah) + antrekan hapus blob Telegram.
@@ -98,6 +98,11 @@ pub enum EngineCommand {
     },
     /// Masukkan 1 file vault ke antrean download & verifikasi BLAKE3.
     EnqueueDownload { node_id: String, dest_path: PathBuf },
+    /// Mengunduh beberapa item, termasuk folder beserta isinya, ke dalam `dest_dir`.
+    EnqueueDownloads {
+        node_ids: Vec<String>,
+        dest_dir: PathBuf,
+    },
     /// Jeda job transfer aktif.
     PauseTransfer { job_id: String },
     /// Lanjutkan job transfer yang dijeda.
@@ -247,9 +252,9 @@ impl fmt::Debug for EngineCommand {
                 .field("target_parent_id", target_parent_id)
                 .finish(),
             Self::ListAllFolders => f.write_str("ListAllFolders"),
-            Self::DeleteNode { node_id } => f
-                .debug_struct("DeleteNode")
-                .field("node_id", node_id)
+            Self::DeleteNodes { node_ids } => f
+                .debug_struct("DeleteNodes")
+                .field("count", &node_ids.len())
                 .finish(),
             Self::RestoreNode { node_id } => f
                 .debug_struct("RestoreNode")
@@ -273,6 +278,11 @@ impl fmt::Debug for EngineCommand {
                 .debug_struct("EnqueueDownload")
                 .field("node_id", node_id)
                 .field("dest_path", dest_path)
+                .finish(),
+            Self::EnqueueDownloads { node_ids, dest_dir } => f
+                .debug_struct("EnqueueDownloads")
+                .field("count", &node_ids.len())
+                .field("dest_dir", dest_dir)
                 .finish(),
             Self::PauseTransfer { job_id } => f
                 .debug_struct("PauseTransfer")

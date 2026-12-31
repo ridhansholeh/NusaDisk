@@ -93,10 +93,30 @@ impl ExplorerPanel {
         } else {
             header
                 .gap_2()
-                .child(div().flex_1().min_w_0().truncate().child(format!(
-                    "{count} {}",
-                    tr(cx, TextKey::ExplorerSelectedCount)
-                )))
+                .child(
+                    div()
+                        .debug_selector(|| "bulk-count".to_owned())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!(
+                            "{count} {}",
+                            tr(cx, TextKey::ExplorerSelectedCount)
+                        )),
+                )
+                .child(
+                    Button::new("bulk-download")
+                        .debug_selector(|| "bulk-download".to_owned())
+                        .xsmall()
+                        .outline()
+                        .disabled(!self.telegram_connected)
+                        .when(self.telegram_connected, |b| b.cursor_pointer())
+                        .icon(LucideIcon::Download)
+                        .label(tr(cx, TextKey::ActionDownload))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_download(this.selected_nodes(), window, cx);
+                        })),
+                )
                 .child(
                     Button::new("bulk-move")
                         .debug_selector(|| "bulk-move".to_owned())
@@ -110,7 +130,20 @@ impl ExplorerPanel {
                         })),
                 )
                 .child(
+                    Button::new("bulk-delete")
+                        .debug_selector(|| "bulk-delete".to_owned())
+                        .xsmall()
+                        .outline()
+                        .cursor_pointer()
+                        .icon(LucideIcon::Trash)
+                        .label(tr(cx, TextKey::ActionDelete))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_delete_dialog(this.selected_nodes(), window, cx);
+                        })),
+                )
+                .child(
                     Button::new("bulk-clear")
+                        .debug_selector(|| "bulk-clear".to_owned())
                         .xsmall()
                         .ghost()
                         .cursor_pointer()
@@ -266,20 +299,18 @@ impl ExplorerPanel {
                                         })),
                                 )
                             })
-                            .when(!is_folder, |this| {
-                                this.child(
-                                    Button::new(dl_id)
-                                        .xsmall()
-                                        .ghost()
-                                        .disabled(!self.telegram_connected)
-                                        .when(self.telegram_connected, |b| b.cursor_pointer())
-                                        .icon(LucideIcon::Download)
-                                        .tooltip(tr(cx, TextKey::ActionDownload))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.pick_download(node_dl.clone(), window, cx);
-                                        })),
-                                )
-                            })
+                            .child(
+                                Button::new(dl_id)
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!self.telegram_connected)
+                                    .when(self.telegram_connected, |b| b.cursor_pointer())
+                                    .icon(LucideIcon::Download)
+                                    .tooltip(tr(cx, TextKey::ActionDownload))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_download(vec![node_dl.clone()], window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new(rn_id)
                                     .xsmall()
@@ -322,7 +353,7 @@ impl ExplorerPanel {
                                     .icon(LucideIcon::Trash)
                                     .tooltip(tr(cx, TextKey::ActionDelete))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_delete_dialog(node_del.clone(), window, cx);
+                                        this.open_delete_dialog(vec![node_del.clone()], window, cx);
                                     })),
                             ),
                     )

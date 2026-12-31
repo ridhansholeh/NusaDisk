@@ -204,9 +204,9 @@ impl FileViewer {
                         .disabled(!connected)
                         .on_click(cx.listener(|this, _, window, cx| {
                             let node = this.node.clone();
-                            let _ = this
-                                .panel
-                                .update(cx, |panel, cx| panel.pick_download(node, window, cx));
+                            let _ = this.panel.update(cx, |panel, cx| {
+                                panel.pick_download(vec![node], window, cx)
+                            });
                         })),
                     )
                     .when(mounted, |bar| {

@@ -67,12 +67,14 @@ struct DropTarget {
     name: SharedString,
 }
 
-/// Hasil pemindahan terakhir yang perlu diketahui pengguna.
+/// Hasil tindakan terakhir yang perlu diketahui pengguna.
 enum MoveNotice {
     /// Nama baru item yang namanya sudah terpakai di folder itu.
     Renamed(Vec<String>),
     IntoDescendant,
     Failed(String),
+    /// Tindakan selain pemindahan, misalnya unduhan, ditolak mesin.
+    ActionFailed(String),
 }
 
 /// Panel utama Explorer & Galeri yang dimiliki sebagai `Entity<ExplorerPanel>`.
@@ -346,6 +348,11 @@ impl ExplorerPanel {
         cx.notify();
     }
 
+    pub fn on_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.move_notice = Some(MoveNotice::ActionFailed(message));
+        cx.notify();
+    }
+
     pub fn on_all_folders_listed(&mut self, folders: Vec<NodeRecord>, cx: &mut Context<Self>) {
         if let Some(picker) = self.move_picker.take().and_then(|p| p.upgrade()) {
             picker.update(cx, |picker, cx| picker.set_folders(folders, cx));
@@ -445,8 +452,17 @@ impl ExplorerPanel {
             })
     }
 
-    /// Menu klik kanan untuk satu item vault. Hanya pemindahan yang berlaku untuk
-    /// seluruh pilihan; aksi lain untuk item yang diklik.
+    /// Seluruh pilihan bila `node` terpilih, selain itu hanya `node`.
+    fn acting_on(&self, node: NodeRecord) -> Vec<NodeRecord> {
+        if self.selected_ids.contains(&node.id) {
+            self.selected_nodes()
+        } else {
+            vec![node]
+        }
+    }
+
+    /// Menu klik kanan untuk satu item vault. Unduh, pindah, dan hapus berlaku
+    /// untuk seluruh pilihan; aksi lain untuk item yang diklik.
     fn node_menu(
         panel: WeakEntity<Self>,
         node: NodeRecord,
@@ -476,24 +492,21 @@ impl ExplorerPanel {
                     |this, node, _, _| this.open_in_drive(&node),
                 ))
             })
-            .when(is_file, |menu| {
-                let download = item(
+            .item(
+                item(
                     TextKey::ActionDownload,
                     LucideIcon::Download,
-                    |this, node, window, cx| this.pick_download(node, window, cx),
-                );
-                menu.item(download.disabled(!this.telegram_connected))
-            })
+                    |this, node, window, cx| {
+                        this.pick_download(this.acting_on(node), window, cx);
+                    },
+                )
+                .disabled(!this.telegram_connected),
+            )
             .item(item(
                 TextKey::ActionMoveTo,
                 LucideIcon::FolderInput,
                 |this, node, window, cx| {
-                    let nodes = if this.selected_ids.contains(&node.id) {
-                        this.selected_nodes()
-                    } else {
-                        vec![node]
-                    };
-                    this.open_move_dialog(nodes, window, cx);
+                    this.open_move_dialog(this.acting_on(node), window, cx);
                 },
             ))
             .item(item(
@@ -511,7 +524,9 @@ impl ExplorerPanel {
                 item(
                     TextKey::ActionDelete,
                     LucideIcon::Trash,
-                    |this, node, window, cx| this.open_delete_dialog(node, window, cx),
+                    |this, node, window, cx| {
+                        this.open_delete_dialog(this.acting_on(node), window, cx);
+                    },
                 )
                 .danger(),
             )
@@ -597,9 +612,14 @@ impl ExplorerPanel {
                 id,
                 format!("{} {message}", tr(cx, TextKey::ExplorerMoveError)),
             ),
+            MoveNotice::ActionFailed(message) => Alert::error(
+                id,
+                format!("{} {message}", tr(cx, TextKey::ExplorerActionError)),
+            ),
         };
         Some(
             div()
+                .debug_selector(|| "notice".to_owned())
                 .px_4()
                 .pt_2()
                 .child(alert.on_close(cx.listener(|this, _, _, cx| {

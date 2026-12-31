@@ -6,6 +6,8 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 
 ### Ditambahkan
 - **Sync Beberapa Perangkat**: Satu vault kini bisa dipakai dan diubah di beberapa komputer dengan akun Telegram yang sama, tanpa server tambahan. Nyalakan di Pengaturan → Keamanan, lalu gabungkan komputer lain dari menu yang sama atau pulihkan vault dari channel-nya. Bila file yang sama diedit di dua komputer, yang terakhir dipakai dan versi satunya masuk ke Sampah. Selama sync aktif, data file yang dihapus permanen baru dihapus dari Telegram setelah 24 jam. **Perbarui NusaDisk di semua komputer sebelum menyalakannya**: versi lama tidak mengenal sync dan bisa menghapus data yang masih dipakai. Sync tidak bisa dimatikan lagi untuk vault itu.
+- **Unduh Folder dan Banyak Item Sekaligus**: Folder kini bisa diunduh beserta seluruh isinya lewat tombol atau menu klik kanan, dan beberapa item terpilih bisa diunduh ke satu folder. File yang sudah ada di folder tujuan tidak pernah ditimpa; unduhannya diberi akhiran seperti `foto (2).jpg`.
+- **Hapus Banyak Item Sekaligus**: Semua item terpilih bisa dipindahkan ke Sampah atau dihapus permanen dengan satu konfirmasi.
 - **Kolom Tanggal Diubah**: Tampilan Tabel dan dialog Detail kini menampilkan kapan file terakhir diubah, seperti di Windows Explorer.
 
 ### Diubah
@@ -13,6 +15,8 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 
 ### Diperbaiki
 - **Tanggal Asli File Tidak Lagi Hilang**: File yang diunggah lewat aplikasi kini menyimpan tanggal ubah aslinya, bukan tanggal unggah, dan tanggal itu dipasang lagi saat file diunduh. Mengganti nama, memindahkan, menghapus, atau memulihkan item juga tidak lagi mengubah tanggalnya. File yang sudah diunggah dengan versi sebelumnya tetap bertanggal unggah.
+- **Unduhan Bernama Sama tetapi Beda Ekstensi**: Mengunduh `foto.jpg` dan `foto.png` ke folder yang sama pada waktu bersamaan kini aman. Sebelumnya keduanya memakai satu file sementara, sehingga hasilnya bisa rusak atau gagal.
+- **Kegagalan Kini Terlihat**: Tindakan yang gagal saat vault terbuka, misalnya mengunduh ke folder yang tidak bisa ditulisi, kini menampilkan pesan di atas daftar file. Sebelumnya tidak ada pemberitahuan.
 - **Tidak Ada Lagi Nama Kembar dalam Satu Folder**: Folder baru, ganti nama, dan unggahan dengan nama yang sudah terpakai kini diberi akhiran seperti `foto (2).jpg`. Nama kembar yang sudah ada dirapikan sekali saat vault dibuka. Sebelumnya, folder yang berisi nama kembar tidak bisa dihapus.
 - **Unggah Folder yang Namanya Sama dengan Sebuah File**: Isinya kini masuk ke folder baru dengan akhiran nama. Sebelumnya, isinya tidak terlihat di aplikasi.
 - **Gambar Video ProRes Kini Tampil di Windows**: Sebelumnya, di sebagian komputer, video ProRes (`.mov`) hanya mengeluarkan suara tanpa gambar.

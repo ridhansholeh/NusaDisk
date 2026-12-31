@@ -1126,3 +1126,35 @@ fn organizing_a_file_keeps_its_modified_date() {
     db.restore_node(&photo.id).unwrap();
     assert_eq!(date(&db), 7);
 }
+
+#[test]
+fn several_nodes_are_trashed_together_even_with_their_own_parent() {
+    let mut db = VaultDb::open_in_memory().unwrap();
+    let folder = db.create_folder(None, "folder", 1).unwrap().id;
+    let file = |parent: Option<&str>, name: &str| {
+        db.create_file_node(parent, name, 1, None, &[1; 32], 1)
+            .unwrap()
+            .id
+    };
+    let inner = file(Some(&folder), "isi.jpg");
+    let last = file(Some(&folder), "akhir.jpg");
+    let other = file(None, "lain.jpg");
+
+    // Hasil pencarian: folder di antara dua file miliknya.
+    let picked = [inner.clone(), folder.clone(), last, other];
+    db.soft_delete_nodes(&picked, 5).unwrap();
+    assert_eq!(db.count_active_nodes().unwrap(), 0);
+    let mut names: Vec<_> = db
+        .list_trashed_nodes(None)
+        .unwrap()
+        .into_iter()
+        .map(|item| (item.node.name, item.descendant_count))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [("folder".to_owned(), 2), ("lain.jpg".to_owned(), 0)]
+    );
+    db.restore_node(&folder).unwrap();
+    assert!(db.get_node(&inner).unwrap().is_some());
+}

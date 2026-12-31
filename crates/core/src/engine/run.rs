@@ -14,7 +14,7 @@ use crate::telegram::{
     AuthChallenge, BlobTransport, QrPollOutcome, TelegramError, clear_session_file,
 };
 use crate::thumbnail::decrypt_thumbnail;
-use crate::transfer::{expand_upload_paths, new_download_job, new_upload_job};
+use crate::transfer::{expand_upload_paths, new_download_job, new_upload_job, prepare_downloads};
 use crate::updater::{
     AUTO_CHECK_COOLDOWN_SECS, UpdateState, detect_install_mode, effective_signing_pubkey,
 };
@@ -1060,11 +1060,11 @@ pub(super) async fn run_engine_loop(
                 };
                 let _ = emit(&event_tx, event).await;
             }
-            EngineCommand::DeleteNode { node_id } => {
-                let Some(db) = ctx.db.as_ref() else {
+            EngineCommand::DeleteNodes { node_ids } => {
+                let Some(db) = ctx.db.as_mut() else {
                     continue;
                 };
-                match db.soft_delete_node(&node_id, unix_now()) {
+                match db.soft_delete_nodes(&node_ids, unix_now()) {
                     Ok(()) => {
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
@@ -1247,6 +1247,29 @@ pub(super) async fn run_engine_loop(
                     )
                     .await;
                     continue;
+                }
+                ctx.emit_transfer_queue(&event_tx).await;
+                ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)
+                    .await;
+            }
+            EngineCommand::EnqueueDownloads { node_ids, dest_dir } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                let queued =
+                    if ctx.root_key.is_none() || ctx.channel.is_none() || ctx.transport.is_none() {
+                        Err("vault must be unlocked and connected to Telegram".to_owned())
+                    } else {
+                        prepare_downloads(db, &node_ids, &dest_dir, unix_now())
+                            .map_err(|err| err.to_string())
+                            .and_then(|jobs| {
+                                jobs.iter()
+                                    .try_for_each(|job| db.insert_transfer_job(job))
+                                    .map_err(|err| err.to_string())
+                            })
+                    };
+                if let Err(message) = queued {
+                    let _ = emit(&event_tx, EngineEvent::VaultError { message }).await;
                 }
                 ctx.emit_transfer_queue(&event_tx).await;
                 ctx.start_transfer_worker_if_idle(&internal_tx, &event_tx)

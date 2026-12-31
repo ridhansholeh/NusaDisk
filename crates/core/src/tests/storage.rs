@@ -371,3 +371,13 @@ async fn the_original_date_survives_upload_and_download() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn files_that_differ_only_in_extension_have_their_own_part_file() {
+    let part = |name| download::part_path(Path::new(name));
+    assert_ne!(part("foto.jpg"), part("foto.png"));
+    assert_eq!(
+        part("dir/foto.jpg"),
+        Path::new("dir/foto.jpg.nusadisk.part")
+    );
+}

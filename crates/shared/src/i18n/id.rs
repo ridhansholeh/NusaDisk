@@ -450,6 +450,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
             "Folder tidak bisa dipindahkan ke dirinya sendiri atau ke subfoldernya"
         }
         TextKey::ExplorerMoveError => "Gagal memindahkan:",
+        TextKey::ExplorerActionError => "Tindakan gagal:",
         TextKey::ExplorerSelectedCount => "item dipilih",
         TextKey::ActionSelectAll => "Pilih semua",
         TextKey::ActionClearSelection => "Batal pilih",

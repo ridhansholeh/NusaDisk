@@ -17,7 +17,8 @@ use thiserror::Error;
 
 use crate::crypto::{BLOB_ID_LEN, NONCE_PREFIX_LEN};
 
-use nodes::{insert_blob_row, insert_extent_rows, row_to_extent, row_to_node, split_node_name};
+pub(crate) use nodes::split_node_name;
+use nodes::{insert_blob_row, insert_extent_rows, row_to_extent, row_to_node};
 pub use staged::StagedContent;
 use staged::link_version;
 pub use sync::SyncApplied;

@@ -171,12 +171,8 @@ impl ExplorerPanel {
                                             })),
                                         )
                                     })
-                                    .when(!is_folder, |this| {
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "gdl-{}",
-                                                node.id
-                                            )))
+                                    .child(
+                                        Button::new(SharedString::from(format!("gdl-{}", node.id)))
                                             .xsmall()
                                             .ghost()
                                             .disabled(!self.telegram_connected)
@@ -184,10 +180,13 @@ impl ExplorerPanel {
                                             .icon(LucideIcon::Download)
                                             .tooltip(tr(cx, TextKey::ActionDownload))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.pick_download(node_dl.clone(), window, cx);
+                                                this.pick_download(
+                                                    vec![node_dl.clone()],
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
-                                        )
-                                    })
+                                    )
                                     .child(
                                         Button::new(SharedString::from(format!("gmv-{}", node.id)))
                                             .debug_selector(|| format!("move-{}", node.id))
@@ -217,7 +216,7 @@ impl ExplorerPanel {
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.open_delete_dialog(
-                                                    node_del.clone(),
+                                                    vec![node_del.clone()],
                                                     window,
                                                     cx,
                                                 );
