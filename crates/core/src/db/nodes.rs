@@ -48,11 +48,26 @@ impl VaultDb {
         blake3_hash: &[u8; 32],
         now: i64,
     ) -> Result<NodeRecord, DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let node = self.insert_file(parent_id, name, size_bytes, mime_type, blake3_hash, now)?;
+        tx.commit()?;
+        Ok(node)
+    }
+
+    /// Bagian [`Self::create_file_node`] yang berjalan di transaksi pemanggil.
+    pub(super) fn insert_file(
+        &self,
+        parent_id: Option<&str>,
+        name: &str,
+        size_bytes: u64,
+        mime_type: Option<&str>,
+        blake3_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<NodeRecord, DbError> {
         let id = Uuid::now_v7().to_string();
         let size_i64 = to_i64(size_bytes, "nodes.size_bytes")?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let name = self.resolve_unique_name(parent_id, name, NodeKind::File, None)?;
-        tx.execute(
+        self.conn.execute(
             "INSERT INTO nodes (id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, NULL)",
             params![
@@ -66,7 +81,6 @@ impl VaultDb {
                 now
             ],
         )?;
-        tx.commit()?;
         Ok(NodeRecord {
             id,
             parent_id: parent_id.map(str::to_owned),

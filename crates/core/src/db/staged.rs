@@ -176,7 +176,7 @@ impl VaultDb {
         )
     }
 
-    fn exists(&self, sql: &str, id: &str) -> Result<bool, DbError> {
+    pub(super) fn exists(&self, sql: &str, id: &str) -> Result<bool, DbError> {
         Ok(self.conn.prepare_cached(sql)?.exists([id])?)
     }
 
@@ -427,9 +427,7 @@ impl VaultDb {
         )?;
         match rest {
             StagedContent::Segments => {}
-            StagedContent::Extent(extent) => {
-                insert_extent_rows(&tx, node_id, std::slice::from_ref(extent))?;
-            }
+            StagedContent::Extents(extents) => insert_extent_rows(&tx, node_id, extents)?,
             StagedContent::SameAs(source_id) => {
                 tx.execute(
                     "INSERT INTO file_extents (node_id, extent_index, blob_id, blob_offset, length)
@@ -547,7 +545,7 @@ impl VaultDb {
 pub enum StagedContent<'a> {
     /// Semua sudah tercatat sebagai segmen.
     Segments,
-    Extent(&'a FileExtentRecord),
+    Extents(&'a [FileExtentRecord]),
     /// Isinya sama persis dengan file ini.
     SameAs(&'a str),
 }
@@ -593,7 +591,7 @@ fn drop_staged_segments(tx: &Transaction<'_>, node_id: &str, now: i64) -> Result
 }
 
 /// Memindahkan isi yang akan diganti ke node versi tersendiri di Sampah.
-fn keep_old_version(
+pub(super) fn keep_old_version(
     tx: &Transaction<'_>,
     node_id: &str,
     modified_at: i64,
@@ -654,7 +652,7 @@ pub(super) fn link_version(
 }
 
 /// Menghapus permanen versi lama `node_id` di luar [`MAX_FILE_VERSIONS`] terbaru.
-fn trim_versions(tx: &Transaction<'_>, node_id: &str, now: i64) -> Result<(), DbError> {
+pub(super) fn trim_versions(tx: &Transaction<'_>, node_id: &str, now: i64) -> Result<(), DbError> {
     let extra = tx
         .prepare(
             "SELECT n.id FROM file_versions v INNER JOIN nodes n ON n.id = v.node_id

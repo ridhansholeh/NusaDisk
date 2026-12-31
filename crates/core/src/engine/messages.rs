@@ -5,8 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::backup::BackupRejection;
 use crate::crypto::BLOB_ID_LEN;
-use crate::db::{NodeRecord, TransferDirection, TrashedNodeRecord};
+use crate::db::{BackupFolder, NodeRecord, TransferDirection, TrashedNodeRecord};
 use crate::sync::{SyncActivation, SyncStatus};
 use crate::telegram::AuthChallenge;
 use crate::transfer::TransferJobView;
@@ -119,6 +120,12 @@ pub enum EngineCommand {
     ClearFinishedTransfers,
     /// Cadangkan snapshot indeks SQLite terenkripsi (`NUSADISK_INDEX_v1`) sekarang.
     BackupIndexNow,
+    /// Cadangkan folder komputer ini ke vault secara otomatis.
+    AddBackupFolder { path: PathBuf },
+    /// Berhenti mencadangkan folder; file di vault tetap ada.
+    RemoveBackupFolder { folder_id: String },
+    /// Periksa semua folder yang dicadangkan sekarang.
+    ScanBackupFolders,
     /// Aktifkan sync beberapa perangkat, atau bergabung bila sudah aktif di channel.
     EnableSync,
     /// Periksa apakah channel Telegram memiliki snapshot indeks `NUSADISK_INDEX_v1`.
@@ -315,6 +322,15 @@ impl fmt::Debug for EngineCommand {
                 .finish(),
             Self::ClearFinishedTransfers => f.write_str("ClearFinishedTransfers"),
             Self::BackupIndexNow => f.write_str("BackupIndexNow"),
+            Self::AddBackupFolder { path } => f
+                .debug_struct("AddBackupFolder")
+                .field("path", path)
+                .finish(),
+            Self::RemoveBackupFolder { folder_id } => f
+                .debug_struct("RemoveBackupFolder")
+                .field("folder_id", folder_id)
+                .finish(),
+            Self::ScanBackupFolders => f.write_str("ScanBackupFolders"),
             Self::EnableSync => f.write_str("EnableSync"),
             Self::CheckChannelSnapshot { channel } => f
                 .debug_struct("CheckChannelSnapshot")
@@ -497,6 +513,13 @@ pub enum EngineEvent {
         message_id: Option<i64>,
         in_progress: bool,
     },
+    /// Keadaan folder yang dicadangkan otomatis.
+    BackupFoldersUpdated {
+        folders: Vec<BackupFolder>,
+        scanning: bool,
+    },
+    /// Folder yang dipilih tidak bisa dicadangkan.
+    BackupFolderRejected(BackupRejection),
     SyncStatusChanged(SyncStatus),
     /// Sync baru saja aktif di perangkat ini.
     SyncActivated(SyncActivation),
@@ -644,6 +667,14 @@ impl fmt::Debug for EngineEvent {
                 .field("message_id", message_id)
                 .field("in_progress", in_progress)
                 .finish(),
+            Self::BackupFoldersUpdated { folders, scanning } => f
+                .debug_struct("BackupFoldersUpdated")
+                .field("count", &folders.len())
+                .field("scanning", scanning)
+                .finish(),
+            Self::BackupFolderRejected(reason) => {
+                f.debug_tuple("BackupFolderRejected").field(reason).finish()
+            }
             Self::SyncStatusChanged(status) => {
                 f.debug_tuple("SyncStatusChanged").field(status).finish()
             }

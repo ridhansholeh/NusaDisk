@@ -116,6 +116,8 @@ pub(super) async fn run_engine_loop(
         delete_drain_in_progress: false,
         delete_drain_pending: false,
         delete_retry_task: None,
+        folder_scan_running: false,
+        folder_scan_again: false,
         sync_timer: None,
         sync_running: false,
         sync_ready: false,
@@ -147,6 +149,8 @@ pub(super) async fn run_engine_loop(
     }
     ctx.emit_sync_status(&event_tx).await;
     ctx.emit_transfer_queue(&event_tx).await;
+    ctx.emit_backup_folders(&event_tx).await;
+    folder_backup::spawn_scan_timer(internal_tx.clone());
     let _ = emit(
         &event_tx,
         EngineEvent::BotWorkersUpdated(ctx.build_bot_worker_views()),
@@ -227,6 +231,8 @@ pub(super) async fn run_engine_loop(
                             if uploaded_any {
                                 ctx.schedule_debounced_backup(&internal_tx);
                             }
+                            ctx.queue_folder_backup(&internal_tx, &event_tx).await;
+                            ctx.emit_backup_folders(&event_tx).await;
                             if let Some(db) = ctx.db.as_ref()
                                 && db
                                     .list_transfer_jobs(100)
@@ -341,6 +347,12 @@ pub(super) async fn run_engine_loop(
                             ctx.delete_retry_task = None;
                             ctx.spawn_telegram_delete_drain_if_ready(&internal_tx);
                         }
+                        InternalEvent::FolderScanDue => {
+                            ctx.start_folder_scan(&internal_tx, &event_tx).await;
+                        }
+                        InternalEvent::FolderScanFinished => {
+                            ctx.finish_folder_scan(&internal_tx, &event_tx).await;
+                        }
                         InternalEvent::SyncTick => {
                             ctx.sync_timer = None;
                             if ctx.sync_enabled() {
@@ -377,6 +389,7 @@ pub(super) async fn run_engine_loop(
                                     emit(&event_tx, EngineEvent::Status(ctx.status.clone())).await;
                                 ctx.sync_ready = false;
                                 ctx.sync_status = SyncStatus::default();
+                                ctx.emit_backup_folders(&event_tx).await;
                                 ctx.emit_sync_status(&event_tx).await;
                                 ctx.resume_channel_work(&internal_tx);
                             }
@@ -1351,28 +1364,24 @@ pub(super) async fn run_engine_loop(
                     ctx.emit_transfer_queue(&event_tx).await;
                     continue;
                 }
-                ctx.transfer_control.cancel(&job_id);
-                if let Some(db) = ctx.db.as_ref()
-                    && let Ok(Some(job)) = db.get_transfer_job(&job_id)
-                    && !matches!(job.status, TransferStatus::Completed)
-                {
-                    let _ = db.update_transfer_job(
-                        &job_id,
-                        TransferStatus::Cancelled,
-                        job.bytes_done,
-                        job.bytes_total,
-                        None,
-                        None,
-                        unix_now(),
-                    );
-                }
+                ctx.cancel_transfer(&job_id);
                 ctx.emit_transfer_queue(&event_tx).await;
+                ctx.emit_backup_folders(&event_tx).await;
             }
             EngineCommand::ClearFinishedTransfers => {
                 if let Some(db) = ctx.db.as_ref() {
                     let _ = db.clear_finished_transfer_jobs();
                 }
                 ctx.emit_transfer_queue(&event_tx).await;
+            }
+            EngineCommand::AddBackupFolder { path } => {
+                ctx.add_backup_folder(&path, &internal_tx, &event_tx).await;
+            }
+            EngineCommand::RemoveBackupFolder { folder_id } => {
+                ctx.remove_backup_folder(&folder_id, &event_tx).await;
+            }
+            EngineCommand::ScanBackupFolders => {
+                ctx.start_folder_scan(&internal_tx, &event_tx).await;
             }
             EngineCommand::BackupIndexNow => {
                 ctx.spawn_backup_now(false, &internal_tx, &event_tx).await;
@@ -1903,7 +1912,7 @@ pub(super) async fn run_engine_loop(
             }
             EngineCommand::PauseAllTransfers => {
                 if let Some(db) = ctx.db.as_ref()
-                    && let Ok(records) = db.list_transfer_jobs(200)
+                    && let Ok(records) = db.list_transfer_jobs(i64::MAX as usize)
                 {
                     let now = unix_now();
                     for job in records {
@@ -1930,7 +1939,7 @@ pub(super) async fn run_engine_loop(
             }
             EngineCommand::ResumeAllTransfers => {
                 if let Some(db) = ctx.db.as_ref()
-                    && let Ok(records) = db.list_transfer_jobs(200)
+                    && let Ok(records) = db.list_transfer_jobs(i64::MAX as usize)
                 {
                     let now = unix_now();
                     for job in records {

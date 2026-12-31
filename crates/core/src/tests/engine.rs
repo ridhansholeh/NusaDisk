@@ -425,3 +425,44 @@ fn only_a_lost_device_key_ends_the_telegram_session() {
         );
     }
 }
+
+#[test]
+fn backup_folders_are_remembered_and_can_be_removed() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-engine-backup-{}", uuid::Uuid::now_v7()));
+    let docs = dir.join("Dokumen");
+    std::fs::create_dir_all(&docs).unwrap();
+    let start = || EngineHandle::start_with_options(dir.join("data"), KdfParams::default());
+    let folders = |engine: &EngineHandle| {
+        recv_matching(&engine.events(), |event| match event {
+            EngineEvent::BackupFoldersUpdated { folders, .. } => Some(folders),
+            _ => None,
+        })
+    };
+
+    let engine = start().unwrap();
+    assert!(folders(&engine).is_empty());
+    let path = docs.clone();
+    engine
+        .send(EngineCommand::AddBackupFolder { path })
+        .unwrap();
+    assert_eq!(folders(&engine)[0].path, docs.to_str().unwrap());
+    let path = docs.join("hilang");
+    engine
+        .send(EngineCommand::AddBackupFolder { path })
+        .unwrap();
+    let reason = recv_matching(&engine.events(), |event| match event {
+        EngineEvent::BackupFolderRejected(reason) => Some(reason),
+        _ => None,
+    });
+    assert_eq!(reason, crate::backup::BackupRejection::NotAFolder);
+    drop(engine);
+
+    let engine = start().unwrap();
+    let folder_id = folders(&engine).remove(0).id;
+    engine
+        .send(EngineCommand::RemoveBackupFolder { folder_id })
+        .unwrap();
+    assert!(folders(&engine).is_empty());
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

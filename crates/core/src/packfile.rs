@@ -11,10 +11,11 @@ use crate::crypto::{
     BLOB_ID_LEN, CIPHERTEXT_BLOCK_SIZE, NONCE_PREFIX_LEN, PLAINTEXT_BLOCK_SIZE, RootKey,
     block_count_for_plaintext, derive_blob_dek, encrypt_block,
 };
-use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, StagedContent, VaultDb};
+use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, StagedContent, UploadedFile, VaultDb};
 use crate::staging::{StagedFile, Staging, fetch_base, finish_staged};
 use crate::storage::{
-    ReadSeek, StorageError, ciphertext_size_for_plaintext, keep_file_date, modified_secs,
+    ReadSeek, StorageError, ciphertext_size_for_plaintext, ensure_unchanged, keep_file_date,
+    modified_ns,
 };
 use crate::telegram::{BlobTransport, CiphertextPartSource, TelegramChannelInfo, TelegramError};
 use crate::thumbnail::maybe_generate_and_store_thumbnail;
@@ -34,13 +35,15 @@ pub struct PackfileInput {
     pub parent_id: Option<String>,
     pub file_name: String,
     pub mime_type: Option<String>,
+    /// Unggahan asalnya, bila ada.
+    pub job_id: Option<String>,
 }
 
 impl PackfileInput {
-    fn modified_at(&self) -> std::io::Result<Option<i64>> {
+    fn modified_ns(&self) -> std::io::Result<Option<i64>> {
         Ok(match &self.staged {
             Some(_) => None,
-            None => modified_secs(&std::fs::metadata(&self.local_path)?),
+            None => modified_ns(&std::fs::metadata(&self.local_path)?),
         })
     }
 
@@ -59,14 +62,32 @@ pub struct PackfileUploadOutcome {
     pub deduplicated_count: usize,
     pub blobs_uploaded: usize,
     pub packed_file_count: usize,
+    /// Nomor urut di `inputs` dan sebab file itu tidak terunggah.
+    pub failed: Vec<(usize, String)>,
 }
 
 struct PreparedEntry {
+    /// Nomor urut di `inputs`.
+    index: usize,
     input: PackfileInput,
     blake3_hash: [u8; 32],
     plain_size: u64,
     /// Waktu ubah file aslinya; kosong untuk file dari drive virtual.
-    modified_at: Option<i64>,
+    modified_ns: Option<i64>,
+}
+
+impl PreparedEntry {
+    fn uploaded(&self) -> UploadedFile<'_> {
+        UploadedFile {
+            parent_id: self.input.parent_id.as_deref(),
+            name: &self.input.file_name,
+            size: self.plain_size,
+            mime_type: self.input.mime_type.as_deref(),
+            blake3_hash: &self.blake3_hash,
+            modified_ns: self.modified_ns,
+            job_id: self.input.job_id.as_deref(),
+        }
+    }
 }
 
 /// Sumber ciphertext `NDKB` v1 streaming lintas banyak file kecil (packfile)
@@ -289,22 +310,31 @@ pub async fn upload_packfile_batch_streaming(
     }
     let inputs_owned = inputs.to_vec();
     let abort_hash = Arc::clone(&should_abort);
-    let hashed = tokio::task::spawn_blocking(move || {
+    let (hashed, mut failed) = tokio::task::spawn_blocking(move || {
         let mut prepared = Vec::with_capacity(inputs_owned.len());
-        for input in inputs_owned {
+        let mut failed = Vec::new();
+        for (index, input) in inputs_owned.into_iter().enumerate() {
             if abort_hash() {
                 return Err(StorageError::Telegram(TelegramError::Cancelled));
             }
-            let modified_at = input.modified_at()?;
-            let (blake3_hash, plain_size) = hash_input(&input)?;
-            prepared.push(PreparedEntry {
-                input,
-                blake3_hash,
-                plain_size,
-                modified_at,
-            });
+            let read = input
+                .modified_ns()
+                .map_err(StorageError::from)
+                .and_then(|modified_ns| Ok((modified_ns, hash_input(&input)?)));
+            match read {
+                Ok((modified_ns, (blake3_hash, plain_size))) => prepared.push(PreparedEntry {
+                    index,
+                    input,
+                    blake3_hash,
+                    plain_size,
+                    modified_ns,
+                }),
+                Err(err) if input.staged.is_some() => return Err(err),
+                // Satu file yang terkunci atau hilang tidak menggagalkan yang lain.
+                Err(err) => failed.push((index, err.to_string())),
+            }
         }
-        Ok::<_, StorageError>(prepared)
+        Ok::<_, StorageError>((prepared, failed))
     })
     .await
     .map_err(|err| StorageError::Io(std::io::Error::other(err.to_string())))??;
@@ -330,13 +360,16 @@ pub async fn upload_packfile_batch_streaming(
                 bytes_done = bytes_done.saturating_add(entry.plain_size);
                 on_progress(bytes_done);
             } else if let Some(existing) = existing {
-                let mut node = db.deduplicate_file(
-                    entry.input.parent_id.as_deref(),
-                    &entry.input.file_name,
-                    &existing.id,
-                    now,
-                )?;
-                keep_file_date(&db, &mut node, entry.modified_at)?;
+                bytes_done = bytes_done.saturating_add(entry.plain_size);
+                on_progress(bytes_done);
+                let content = StagedContent::SameAs(&existing.id);
+                let node = match db.store_upload(&entry.uploaded(), content, now) {
+                    Ok(node) => node,
+                    Err(err) => {
+                        failed.push((entry.index, err.to_string()));
+                        continue;
+                    }
+                };
                 maybe_generate_and_store_thumbnail(
                     &db,
                     root_key,
@@ -347,8 +380,6 @@ pub async fn upload_packfile_batch_streaming(
                 );
                 nodes.push(node);
                 deduplicated_count += 1;
-                bytes_done = bytes_done.saturating_add(entry.plain_size);
-                on_progress(bytes_done);
             } else {
                 to_pack.push(entry);
             }
@@ -435,7 +466,7 @@ pub async fn upload_packfile_batch_streaming(
                     blob_offset,
                     length,
                 };
-                let content = StagedContent::Extent(&extent);
+                let content = StagedContent::Extents(std::slice::from_ref(&extent));
                 let hash = &entry.blake3_hash;
                 if finish_staged(&mut db, staging, root_key, file, hash, content, now)? {
                     nodes.extend(db.get_node(file.node_id())?);
@@ -445,23 +476,25 @@ pub async fn upload_packfile_batch_streaming(
                 on_progress(bytes_done);
                 continue;
             }
-            let mut node = db.create_file_node(
-                entry.input.parent_id.as_deref(),
-                &entry.input.file_name,
-                length,
-                entry.input.mime_type.as_deref(),
-                &entry.blake3_hash,
-                now,
-            )?;
-            keep_file_date(&db, &mut node, entry.modified_at)?;
+            bytes_done = bytes_done.saturating_add(length);
+            on_progress(bytes_done);
             let extent = FileExtentRecord {
-                node_id: node.id.clone(),
+                node_id: String::new(),
                 extent_index: 0,
                 blob_id,
                 blob_offset,
                 length,
             };
-            db.insert_file_extents(&node.id, &[extent])?;
+            let content = StagedContent::Extents(std::slice::from_ref(&extent));
+            let stored = ensure_unchanged(&entry.input.local_path, &entry.blake3_hash)
+                .and_then(|()| Ok(db.store_upload(&entry.uploaded(), content, now)?));
+            let node = match stored {
+                Ok(node) => node,
+                Err(err) => {
+                    failed.push((entry.index, err.to_string()));
+                    continue;
+                }
+            };
             maybe_generate_and_store_thumbnail(
                 &db,
                 root_key,
@@ -472,8 +505,6 @@ pub async fn upload_packfile_batch_streaming(
             );
             nodes.push(node);
             packed_file_count += 1;
-            bytes_done = bytes_done.saturating_add(length);
-            on_progress(bytes_done);
         }
         // Bisa kosong bila semua isinya sudah diubah lagi atau dihapus.
         db.drop_unused_blobs(&[blob_id], now)?;
@@ -484,6 +515,7 @@ pub async fn upload_packfile_batch_streaming(
         deduplicated_count,
         blobs_uploaded,
         packed_file_count,
+        failed,
     })
 }
 
@@ -513,8 +545,9 @@ where
     let mut to_pack: Vec<PreparedEntry> = Vec::new();
     let mut bytes_done = 0u64;
 
-    for input in inputs {
-        let modified_at = input.modified_at()?;
+    for (index, input) in inputs.iter().enumerate() {
+        let modified_ns = input.modified_ns()?;
+        let modified_at = modified_ns.map(|ns| ns / 1_000_000_000);
         let (blake3_hash, plain_size) = hash_input(input)?;
         if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
             let mut node = db.deduplicate_file(
@@ -539,10 +572,11 @@ where
             continue;
         }
         to_pack.push(PreparedEntry {
+            index,
             input: input.clone(),
             blake3_hash,
             plain_size,
-            modified_at,
+            modified_ns,
         });
     }
 
@@ -600,7 +634,8 @@ where
                 &entry.blake3_hash,
                 now,
             )?;
-            keep_file_date(db, &mut node, entry.modified_at)?;
+            let modified_at = entry.modified_ns.map(|ns| ns / 1_000_000_000);
+            keep_file_date(db, &mut node, modified_at)?;
             let extent = FileExtentRecord {
                 node_id: node.id.clone(),
                 extent_index: 0,
@@ -629,6 +664,7 @@ where
         deduplicated_count,
         blobs_uploaded,
         packed_file_count,
+        failed: Vec::new(),
     })
 }
 

@@ -313,6 +313,43 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::SettingsTabGeneral => "Umum",
         TextKey::SettingsTabDrive => "Drive & Cache",
         TextKey::SettingsTabBots => "Bot Pool",
+        TextKey::SettingsTabBackup => "Backup",
+        TextKey::BackupTitle => "Folder yang dicadangkan",
+        TextKey::BackupIntro => {
+            "Pilih folder di komputer ini. NusaDisk memeriksanya setiap 15 menit selama vault terbuka dan mengunggah file yang baru atau berubah ke folder Backup di vault."
+        }
+        TextKey::BackupRules => {
+            "File yang berubah menggantikan salinannya di vault, dan hingga 5 isi lamanya tersimpan di Riwayat Versi. File yang dihapus di komputer tetap ada di vault."
+        }
+        TextKey::BackupEmpty => "Belum ada folder yang dicadangkan.",
+        TextKey::ActionAddBackupFolder => "Tambah Folder",
+        TextKey::ActionBackUpNow => "Periksa Sekarang",
+        TextKey::ActionStopBackup => "Berhenti",
+        TextKey::BackupStopConfirm => {
+            "Berhenti mencadangkan folder ini? File yang sudah ada di vault tidak dihapus."
+        }
+        TextKey::BackupChecking => "Memeriksa…",
+        TextKey::BackupNotCheckedYet => {
+            "Belum diperiksa. Pemeriksaan dimulai saat vault terbuka dan Telegram tersambung."
+        }
+        TextKey::BackupLastChecked => "Diperiksa",
+        TextKey::BackupFilesStored => "file tercadang",
+        TextKey::BackupFilesWaiting => "menunggu diunggah",
+        TextKey::BackupFilesFailed => "gagal dan akan dicoba lagi. Sebabnya ada di panel Transfer.",
+        TextKey::BackupFilesSkipped => {
+            "item dilewati karena tidak bisa dibaca atau hanya ada di cloud, misalnya OneDrive."
+        }
+        TextKey::BackupPaused => "Dijeda, karena ada unggahannya yang dijeda di panel Transfer.",
+        TextKey::BackupFolderMissing => {
+            "Folder tidak ditemukan. Pencadangan berlanjut saat foldernya ada lagi."
+        }
+        TextKey::BackupRejectedNotAFolder => "Folder itu tidak bisa dibaca.",
+        TextKey::BackupRejectedOverlaps => {
+            "Folder itu sudah tercakup, atau berisi folder yang sudah dicadangkan."
+        }
+        TextKey::BackupRejectedDrive => {
+            "Drive NusaDisk tidak bisa dicadangkan ke vault-nya sendiri."
+        }
         TextKey::SettingsTabSecurity => "Keamanan",
         TextKey::SettingsTabAbout => "Tentang",
         TextKey::SettingsGroupAppearance => "Tampilan",
