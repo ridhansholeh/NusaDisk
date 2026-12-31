@@ -17,6 +17,7 @@ mod drop_zone;
 mod gallery;
 mod table;
 mod trash;
+mod versions;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -47,6 +48,7 @@ use nusadisk_shared::{ExplorerFilter, TextKey, format_bytes, tr, with_placeholde
 
 use move_picker::{DragPreview, DraggedNodes, MovePicker};
 pub use player::{MediaSource, OpenMediaFuture, OpenMediaSink};
+use versions::VersionList;
 use viewer::FileViewer;
 pub use viewer::{ReadFileFuture, ReadFileSink};
 
@@ -103,6 +105,8 @@ pub struct ExplorerPanel {
     move_notice: Option<MoveNotice>,
     /// Dialog "Pindahkan ke…" yang menunggu daftar folder.
     move_picker: Option<WeakEntity<MovePicker>>,
+    /// Dialog "Riwayat Versi" yang menunggu daftar versi.
+    version_list: Option<WeakEntity<VersionList>>,
     viewer: Option<WeakEntity<FileViewer>>,
     send_command: CommandSink,
     on_open_in_drive: Option<OpenInDriveSink>,
@@ -148,6 +152,7 @@ impl ExplorerPanel {
             self_drive_warning: false,
             move_notice: None,
             move_picker: None,
+            version_list: None,
             viewer: None,
             send_command,
             on_open_in_drive: None,
@@ -359,6 +364,19 @@ impl ExplorerPanel {
         }
     }
 
+    pub fn on_versions_listed(
+        &mut self,
+        node_id: &str,
+        versions: Vec<NodeRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(list) = self.version_list.as_ref().and_then(|l| l.upgrade())
+            && list.read(cx).node.id == node_id
+        {
+            list.update(cx, |list, cx| list.set_versions(versions, cx));
+        }
+    }
+
     fn move_nodes(
         &mut self,
         nodes: &[NodeRecord],
@@ -514,6 +532,13 @@ impl ExplorerPanel {
                 LucideIcon::Pencil,
                 |this, node, window, cx| this.open_rename_dialog(node, window, cx),
             ))
+            .when(is_file, |menu| {
+                menu.item(item(
+                    TextKey::ActionVersions,
+                    LucideIcon::Files,
+                    |this, node, window, cx| this.open_versions_dialog(node, window, cx),
+                ))
+            })
             .item(item(
                 TextKey::ActionDetails,
                 LucideIcon::Info,

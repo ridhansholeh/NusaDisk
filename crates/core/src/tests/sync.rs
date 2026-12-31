@@ -363,6 +363,28 @@ async fn the_content_that_loses_an_edit_conflict_goes_to_the_trash() {
 }
 
 #[tokio::test]
+async fn a_restored_version_reaches_the_other_device() {
+    let (mut cloud, mut devices) = Cloud::synced(2).await;
+    let file = cloud.add(&mut devices[0], None, "a.txt", "awal").await;
+    cloud.settle(&mut devices).await;
+    cloud.edit(&mut devices[0], &file, "baru").await;
+    cloud.settle(&mut devices).await;
+
+    let version = devices[1].db.list_versions(&file).unwrap()[0].id.clone();
+    let now = cloud.now;
+    devices[1].db.restore_version(&file, &version, now).unwrap();
+    cloud.settle(&mut devices).await;
+    assert!(devices[0].holds(&file, "awal"));
+    let versions = devices[0].db.list_versions(&file).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert!(devices[0].holds(&versions[0].id, "baru"));
+    // Blob yang dipakai bersama tidak ikut dihapus setelah masa tunggu.
+    cloud.tick(BLOB_GRACE_SECS + 10);
+    cloud.settle(&mut devices).await;
+    assert_eq!(devices[0].db.count_pending_telegram_deletes().unwrap(), 0);
+}
+
+#[tokio::test]
 async fn different_kinds_of_change_are_combined() {
     let (mut cloud, mut devices) = Cloud::synced(2).await;
     let folder = devices[0]
@@ -784,7 +806,7 @@ async fn random_step(cloud: &mut Cloud, device: &mut Device, rng: &mut Rng, purg
     let name = format!("{}.txt", ["a", "b", "c", "A"][rng.below(4)]);
     let now = cloud.now;
     // Operasi yang ditolak (nama sudah dipakai, folder ke dalam dirinya sendiri) wajar.
-    match rng.below(if purge { 10 } else { 9 }) {
+    match rng.below(if purge { 11 } else { 10 }) {
         0 | 1 => {
             let parent = pick(rng, &folder);
             let taken = device.db.find_child_by_name(parent.as_deref(), &name);
@@ -829,6 +851,18 @@ async fn random_step(cloud: &mut Cloud, device: &mut Device, rng: &mut Rng, purg
         8 => {
             if let Some(id) = pick(rng, &|state| state.deleted_at.is_some()) {
                 let _ = device.db.restore_node(&id);
+            }
+        }
+        9 => {
+            if let Some(id) = pick(rng, &file)
+                && let Some(version) = device.db.list_versions(&id).unwrap().first()
+            {
+                // Isi sekarang bisa menjadi versi baru, jadi dihitung sebagai edit.
+                let edits = cloud.edits.entry(id.clone()).or_default();
+                *edits += 1;
+                if purge || *edits <= 2 {
+                    device.db.restore_version(&id, &version.id, now).unwrap();
+                }
             }
         }
         _ => {

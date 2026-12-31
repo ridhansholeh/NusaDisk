@@ -250,12 +250,12 @@ impl VaultDb {
         to_u64(count, "blob_ref_count")
     }
 
-    /// Mengembalikan hash BLAKE3 milik sebuah node file aktif.
+    /// Mengembalikan hash BLAKE3 milik sebuah node file, termasuk versi lama di Sampah.
     pub fn find_node_blake3_hash(&self, node_id: &str) -> Result<Option<[u8; 32]>, DbError> {
         let bytes_opt: Option<Option<Vec<u8>>> = self
             .conn
             .query_row(
-                "SELECT blake3_hash FROM nodes WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT blake3_hash FROM nodes WHERE id = ?1",
                 params![node_id],
                 |row| row.get(0),
             )

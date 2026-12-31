@@ -189,6 +189,14 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::ActionDownload => "Download",
         TextKey::ActionRename => "Rename",
         TextKey::ActionDetails => "Details",
+        TextKey::ActionVersions => "Version History",
+        TextKey::VersionsCurrent => "Current version",
+        TextKey::VersionsEmpty => {
+            "No older versions yet. NusaDisk keeps the last 5 whenever the contents of a file change."
+        }
+        TextKey::VersionsNote => {
+            "Restoring an older version does not discard the current contents: they are kept as a version too."
+        }
         TextKey::ActionDelete => "Delete",
         TextKey::DialogNewFolderTitle => "Create New Folder",
         TextKey::DialogNewFolderPlaceholder => "Folder name…",

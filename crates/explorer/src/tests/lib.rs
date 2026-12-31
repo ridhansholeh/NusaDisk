@@ -866,7 +866,8 @@ fn right_click_menu_acts_on_the_clicked_item(cx: &mut gpui_kit::TestAppContext) 
         });
         cx.run_until_parked();
 
-        // File: Pratinjau, Unduh, Pindahkan ke…, Ganti Nama, Detail, Hapus.
+        // File: Pratinjau, Unduh, Pindahkan ke…, Ganti Nama, Riwayat Versi, Detail,
+        // Hapus.
         choose_menu(cx, "drag-berkas", 1);
         assert!(cx.debug_bounds("file-viewer").is_some());
         cx.simulate_keystrokes("escape");
@@ -898,7 +899,8 @@ fn right_click_menu_acts_on_the_clicked_item(cx: &mut gpui_kit::TestAppContext) 
 
         // Hapus juga berlaku untuk seluruh pilihan.
         for (clicked, expected) in [("drag-lain", "berkas,lain"), ("drag-sub", "sub")] {
-            choose_menu(cx, clicked, 6);
+            let nth = if clicked == "drag-sub" { 6 } else { 7 };
+            choose_menu(cx, clicked, nth);
             click(cx, "delete-confirm");
             assert!(matches!(
                 &commands(cx)[..],
@@ -1150,6 +1152,32 @@ fn the_smallest_window_fits_dates_names_and_bulk_actions(cx: &mut gpui_kit::Test
         let last = cx.debug_bounds("bulk-clear").expect("batal pilih");
         assert!(last.right() <= px(664.0), "{locale:?}: {last:?}");
     }
+}
+
+#[gpui_kit::test]
+fn an_old_version_is_restored_from_the_menu(cx: &mut gpui_kit::TestAppContext) {
+    let (panel, sent, cx) = test_panel(cx);
+    choose_menu(cx, "drag-berkas", 5);
+    assert!(matches!(
+        &sent.borrow_mut().drain(..).collect::<Vec<_>>()[..],
+        [EngineCommand::ListVersions { node_id }] if node_id == "berkas"
+    ));
+    let answer = |node_id: &str, cx: &mut gpui_kit::VisualTestContext| {
+        let versions = vec![test_node("lama", NodeKind::File)];
+        panel.update(cx, |p, cx| p.on_versions_listed(node_id, versions, cx));
+        settle(cx);
+    };
+    // Jawaban untuk file lain diabaikan.
+    answer("lain", cx);
+    assert!(cx.debug_bounds("restore-lama").is_none());
+    answer("berkas", cx);
+    click(cx, "restore-lama");
+    assert!(!has_dialog(cx));
+    assert!(matches!(
+        &sent.borrow_mut().drain(..).collect::<Vec<_>>()[..],
+        [EngineCommand::RestoreVersion { node_id, version_id }]
+            if node_id == "berkas" && version_id == "lama"
+    ));
 }
 
 #[gpui_kit::test]
