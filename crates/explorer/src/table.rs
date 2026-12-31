@@ -1,8 +1,16 @@
 //! Tampilan tabel.
 
-use gpui_kit::ClickEvent;
+use gpui_kit::{ClickEvent, Pixels};
+use nusadisk_shared::{current_locale, format_unix_timestamp};
 
 use super::*;
+
+// Lebar kolom di judul dan baris. Kolom nama memakai sisanya, yang di jendela
+// terkecil tinggal sekitar 150 px.
+const MODIFIED_WIDTH: Pixels = px(128.0);
+const SIZE_WIDTH: Pixels = px(84.0);
+const TYPE_WIDTH: Pixels = px(64.0);
+const ACTIONS_WIDTH: Pixels = px(178.0);
 
 impl ExplorerPanel {
     /// Baris tetap di atas daftar: aksi massal selama ada item terpilih, selain
@@ -57,11 +65,29 @@ impl ExplorerPanel {
                         .min_w_0()
                         .child(tr(cx, TextKey::ExplorerColName)),
                 )
-                .child(div().w(px(110.0)).child(tr(cx, TextKey::ExplorerColSize)))
-                .child(div().w(px(100.0)).child(tr(cx, TextKey::ExplorerColType)))
                 .child(
                     div()
-                        .w(px(178.0))
+                        .debug_selector(|| "col-modified".to_owned())
+                        .w(MODIFIED_WIDTH)
+                        .flex_none()
+                        .child(tr(cx, TextKey::ExplorerColModified)),
+                )
+                .child(
+                    div()
+                        .w(SIZE_WIDTH)
+                        .flex_none()
+                        .child(tr(cx, TextKey::ExplorerColSize)),
+                )
+                .child(
+                    div()
+                        .w(TYPE_WIDTH)
+                        .flex_none()
+                        .child(tr(cx, TextKey::ExplorerColType)),
+                )
+                .child(
+                    div()
+                        .w(ACTIONS_WIDTH)
+                        .flex_none()
                         .child(tr(cx, TextKey::ExplorerColActions)),
                 )
         } else {
@@ -97,6 +123,7 @@ impl ExplorerPanel {
 
     pub(super) fn render_table_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected: Rc<[NodeRecord]> = self.selected_nodes().into();
+        let locale = current_locale(cx);
         let mut list = v_flex().w_full().min_h_0();
 
         for node in &self.nodes {
@@ -194,7 +221,17 @@ impl ExplorerPanel {
                             )
                             .child(
                                 div()
-                                    .w(px(110.0))
+                                    .debug_selector(|| format!("modified-{}", node.id))
+                                    .w(MODIFIED_WIDTH)
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format_unix_timestamp(node.modified_at, locale)),
+                            )
+                            .child(
+                                div()
+                                    .w(SIZE_WIDTH)
+                                    .flex_none()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
@@ -202,7 +239,8 @@ impl ExplorerPanel {
                             )
                             .child(
                                 div()
-                                    .w(px(100.0))
+                                    .w(TYPE_WIDTH)
+                                    .flex_none()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(type_text),
@@ -210,7 +248,8 @@ impl ExplorerPanel {
                     )
                     .child(
                         h_flex()
-                            .w(px(178.0))
+                            .w(ACTIONS_WIDTH)
+                            .flex_none()
                             .gap_1()
                             .when(!is_folder && self.mounted_drive.is_some(), |this| {
                                 let node_drv = node.clone();

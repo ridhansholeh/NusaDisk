@@ -276,3 +276,98 @@ async fn resumable_upload_skips_completed_parts_and_decrypts_identically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn the_original_date_survives_upload_and_download() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-date-test-{}", Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let (transport, root_key, channel) = (
+        MockBlobTransport::new(),
+        RootKey::generate(),
+        test_channel(),
+    );
+    let db_path = dir.join("vault.db");
+    let mut db = VaultDb::open(&db_path).unwrap();
+    let taken = 1_100_000_000;
+    let now = 1_700_000_000;
+    let source = |name: &str, data: &[u8]| {
+        let path = dir.join(name);
+        fs::write(&path, data).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(taken))
+            .unwrap();
+        path
+    };
+    let no_abort = || Arc::new(|| false) as Arc<dyn Fn() -> bool + Send + Sync>;
+
+    let mut nodes = Vec::new();
+    // Isi "b" muncul dua kali, jadi salinannya lewat jalur deduplikasi.
+    for (name, data) in [("a.jpg", b"a"), ("b.jpg", b"b"), ("b2.jpg", b"b")] {
+        let path = source(name, data);
+        let outcome = if name == "a.jpg" {
+            upload_file_encrypted(
+                &mut db,
+                &transport,
+                &root_key,
+                &channel,
+                &path,
+                None,
+                1 << 20,
+                now,
+            )
+            .await
+        } else {
+            upload_file_encrypted_with_progress(
+                &db_path,
+                &transport,
+                &root_key,
+                &channel,
+                &path,
+                None,
+                1 << 20,
+                now,
+                None,
+                Arc::new(|_| {}),
+                Arc::new(|_, _| {}),
+                no_abort(),
+            )
+            .await
+        };
+        nodes.push(outcome.unwrap().node);
+    }
+    for node in &nodes {
+        assert_eq!(
+            (node.created_at, node.modified_at),
+            (now, taken as i64),
+            "{}",
+            node.name
+        );
+        assert_eq!(db.get_node(&node.id).unwrap().as_ref(), Some(node));
+    }
+
+    let modified = |path: &Path| {
+        let time = fs::metadata(path).unwrap().modified().unwrap();
+        time.duration_since(UNIX_EPOCH).unwrap().as_secs()
+    };
+    let id = &nodes[0].id;
+    let (one, two) = (dir.join("satu.jpg"), dir.join("dua.jpg"));
+    download_file_decrypted(&db, &transport, &root_key, &channel, id, &one)
+        .await
+        .unwrap();
+    download_file_decrypted_with_progress(
+        &db_path,
+        &transport,
+        &root_key,
+        &channel,
+        id,
+        &two,
+        Arc::new(|_| {}),
+        no_abort(),
+    )
+    .await
+    .unwrap();
+    assert_eq!([modified(&one), modified(&two)], [taken; 2]);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -69,7 +69,7 @@ struct DropTarget {
 
 /// Hasil pemindahan terakhir yang perlu diketahui pengguna.
 enum MoveNotice {
-    /// Nama baru item yang bentrok di folder tujuan.
+    /// Nama baru item yang namanya sudah terpakai di folder itu.
     Renamed(Vec<String>),
     IntoDescendant,
     Failed(String),

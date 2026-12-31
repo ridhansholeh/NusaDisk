@@ -132,7 +132,7 @@ fn phase2_rename_ancestors_filter_thumbnails_and_transfer_jobs() {
         )
         .unwrap();
 
-    let renamed = db.rename_node(&img_node.id, "sunset.jpg", 14).unwrap();
+    let renamed = db.rename_node(&img_node.id, "sunset.jpg").unwrap();
     assert_eq!(renamed.name, "sunset.jpg");
     assert!(
         db.find_child_by_name(Some(&sub_dir.id), "SUNSET.JPG")
@@ -507,7 +507,7 @@ fn restore_node_restores_matching_subtree_handles_missing_parent_and_name_collis
     // Buat folder aktif dengan nama sama di root untuk memicu resolusi bentrok nama.
     db.create_folder(None, "Proyek", 170).unwrap();
 
-    let restored = db.restore_node(&folder.id, 200).unwrap();
+    let restored = db.restore_node(&folder.id).unwrap();
     assert_eq!(restored.parent_id, None);
     assert_eq!(restored.name, "Proyek (pulih)");
     assert!(db.get_node(&restore_with_dir.id).unwrap().is_some());
@@ -529,7 +529,7 @@ fn restore_node_restores_matching_subtree_handles_missing_parent_and_name_collis
     let _active_same = db
         .create_file_node(None, "laporan.pdf", 30, None, &[8u8; 32], 212)
         .unwrap();
-    let dup_restored = db.restore_node(&dup1.id, 213).unwrap();
+    let dup_restored = db.restore_node(&dup1.id).unwrap();
     assert_eq!(dup_restored.name, "laporan (pulih).pdf");
 }
 
@@ -598,7 +598,6 @@ fn folder_emptied_one_by_one_is_restored_whole() {
     };
     let long_gone = file(&db, &album.id, "lama.jpg", 1);
     let top = file(&db, &album.id, "atas.jpg", 2);
-    let twin = file(&db, &album.id, "atas.jpg", 3);
     let deep = file(&db, &sub.id, "dalam.jpg", 4);
     db.soft_delete_node(&long_gone.id, 50).unwrap();
 
@@ -608,10 +607,10 @@ fn folder_emptied_one_by_one_is_restored_whole() {
     trashed.insert(deep.id.clone());
     db.soft_delete_folder_with(&sub.id, &trashed, 101).unwrap();
     trashed.insert(sub.id.clone());
-    for (id, at) in [(&top.id, 102), (&twin.id, 103)] {
-        db.soft_delete_node(id, at).unwrap();
-        trashed.insert(id.clone());
-    }
+    db.soft_delete_node(&top.id, 102).unwrap();
+    let twin = file(&db, &album.id, "atas.jpg", 3);
+    db.soft_delete_node(&twin.id, 103).unwrap();
+    trashed.extend([top.id, twin.id]);
     db.soft_delete_folder_with(&album.id, &trashed, 104)
         .unwrap();
 
@@ -621,7 +620,7 @@ fn folder_emptied_one_by_one_is_restored_whole() {
     let whole = items.iter().find(|t| t.node.id == album.id).unwrap();
     assert_eq!(whole.descendant_count, 3);
 
-    db.restore_node(&album.id, 200).unwrap();
+    db.restore_node(&album.id).unwrap();
     for id in [&sub.id, &deep.id] {
         assert!(db.get_node(id).unwrap().is_some());
     }
@@ -639,25 +638,23 @@ fn move_nodes_reparents_files_and_whole_subtrees() {
         .unwrap();
 
     // Folder beserta isinya, dengan ID ganda dalam satu permintaan.
-    let out = db
-        .move_nodes(&ids(&[&inner, &inner]), Some(&b.id), 50)
-        .unwrap();
+    let out = db.move_nodes(&ids(&[&inner, &inner]), Some(&b.id)).unwrap();
     assert_eq!((out.moved_count, out.skipped_same_parent), (1, 0));
     assert!(out.renamed.is_empty());
     let moved = db.get_node(&inner.id).unwrap().unwrap();
     assert_eq!(moved.parent_id.as_deref(), Some(b.id.as_str()));
-    assert_eq!(moved.modified_at, 50);
+    assert_eq!(moved.modified_at, 1);
     assert_eq!(db.get_node(&deep.id).unwrap().unwrap(), deep);
     assert!(db.list_children(Some(&a.id)).unwrap().is_empty());
 
     // File ke root dan kembali; pindah ke tempat yang sama tidak mengubah apa pun.
-    db.move_nodes(&ids(&[&deep]), None, 60).unwrap();
+    db.move_nodes(&ids(&[&deep]), None).unwrap();
     let at_root = db.get_node(&deep.id).unwrap().unwrap();
     assert_eq!(at_root.parent_id, None);
-    let same = db.move_nodes(&ids(&[&deep]), None, 70).unwrap();
+    let same = db.move_nodes(&ids(&[&deep]), None).unwrap();
     assert_eq!((same.moved_count, same.skipped_same_parent), (0, 1));
     assert_eq!(db.get_node(&deep.id).unwrap().unwrap(), at_root);
-    db.move_nodes(&ids(&[&deep]), Some(&a.id), 80).unwrap();
+    db.move_nodes(&ids(&[&deep]), Some(&a.id)).unwrap();
     assert_eq!(db.list_children(Some(&a.id)).unwrap().len(), 1);
 }
 
@@ -679,21 +676,21 @@ fn move_nodes_rejects_cycles_and_bad_targets_without_partial_changes() {
     for target in [&top, &leaf] {
         // `file` sah dan diproses lebih dulu, tetapi harus ikut dibatalkan.
         let err = db
-            .move_nodes(&ids(&[&file, &top]), Some(&target.id), 9)
+            .move_nodes(&ids(&[&file, &top]), Some(&target.id))
             .unwrap_err();
         assert!(matches!(err, DbError::MoveIntoDescendant(id) if id == top.id));
         assert_eq!(db.get_node(&file.id).unwrap().unwrap(), file);
         assert_eq!(db.get_node(&top.id).unwrap().unwrap(), top);
     }
 
-    let err = db.move_nodes(&ids(&[&top]), Some(&file.id), 9).unwrap_err();
+    let err = db.move_nodes(&ids(&[&top]), Some(&file.id)).unwrap_err();
     assert!(matches!(err, DbError::TargetNotAFolder(_)));
 
     let trashed = db.create_folder(None, "Sampah", 1).unwrap();
     db.soft_delete_node(&trashed.id, 5).unwrap();
     for (moving, target) in [(&file, &trashed), (&trashed, &top)] {
         let err = db
-            .move_nodes(&ids(&[moving]), Some(&target.id), 9)
+            .move_nodes(&ids(&[moving]), Some(&target.id))
             .unwrap_err();
         assert!(matches!(err, DbError::NodeNotFound(id) if id == trashed.id));
     }
@@ -710,7 +707,7 @@ fn move_nodes_renames_on_case_insensitive_conflicts() {
             NodeKind::File => db.create_file_node(Some(&src.id), name, 1, None, &[1u8; 32], 1),
         }
         .unwrap();
-        let out = db.move_nodes(&ids(&[&node]), Some(&target.id), 2).unwrap();
+        let out = db.move_nodes(&ids(&[&node]), Some(&target.id)).unwrap();
         let new_name = db.get_node(&node.id).unwrap().unwrap().name;
         let expected: Vec<String> = if new_name == name {
             Vec::new()
@@ -738,9 +735,7 @@ fn move_nodes_renames_on_case_insensitive_conflicts() {
     let fb = db
         .create_file_node(Some(&b.id), "a.txt", 1, None, &[2u8; 32], 1)
         .unwrap();
-    let out = db
-        .move_nodes(&ids(&[&fa, &fb]), Some(&target.id), 3)
-        .unwrap();
+    let out = db.move_nodes(&ids(&[&fa, &fb]), Some(&target.id)).unwrap();
     assert_eq!(out.moved_count, 2);
     assert_eq!(out.renamed, ["a (2).txt"]);
     assert_eq!(db.get_node(&fa.id).unwrap().unwrap().name, "a.txt");
@@ -1027,4 +1022,107 @@ fn database_copy_in_the_shared_temp_folder_is_private() {
     let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
     std::fs::remove_file(&dest).unwrap();
     assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn a_taken_name_gets_a_suffix_instead_of_a_twin() {
+    let mut db = VaultDb::open_in_memory().expect("open memory db");
+    let album = db.create_folder(None, "Album", 1).unwrap();
+    let twin = db.create_folder(None, "album", 1).unwrap();
+    assert_eq!(twin.name, "album (2)");
+
+    let parent = Some(album.id.as_str());
+    let file = |db: &VaultDb, name: &str, hash: u8| {
+        db.create_file_node(parent, name, 1, None, &[hash; 32], 1)
+            .unwrap()
+    };
+    let first = file(&db, "foto.jpg", 1);
+    let second = file(&db, "foto.jpg", 2);
+    let third = db
+        .deduplicate_file(parent, "Foto.jpg", &first.id, 1)
+        .unwrap();
+    assert_eq!(second.name, "foto (2).jpg");
+    assert_eq!(third.name, "Foto (3).jpg");
+    // Yang dikembalikan sama dengan yang tersimpan.
+    for node in [&twin, &second, &third] {
+        assert_eq!(db.get_node(&node.id).unwrap().as_ref(), Some(node));
+    }
+
+    let renamed = db.rename_node(&second.id, "FOTO.jpg").unwrap();
+    assert_eq!(renamed.name, "FOTO (2).jpg");
+    // Nama sendiri tidak dianggap bentrok.
+    assert_eq!(
+        db.rename_node(&first.id, "FOTO.jpg").unwrap().name,
+        "FOTO.jpg"
+    );
+
+    db.soft_delete_node(&album.id, 9).unwrap();
+    assert!(db.list_children(parent).unwrap().is_empty());
+}
+
+#[test]
+fn twins_from_an_older_version_are_renamed_once_when_the_vault_opens() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-twins-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vault.db");
+    let db = VaultDb::open(&path).unwrap();
+    let album = db.create_folder(None, "Album", 1).unwrap();
+    let insert = |id: &str, parent: Option<&str>, name: &str, deleted_at: Option<i64>| {
+        db.conn
+            .execute(
+                "INSERT INTO nodes (id, parent_id, name, kind, created_at, modified_at, deleted_at)
+                 VALUES (?1, ?2, ?3, 'file', 5, 5, ?4)",
+                params![id, parent, name, deleted_at],
+            )
+            .unwrap();
+    };
+    let inside = Some(album.id.as_str());
+    insert("a", inside, "foto.jpg", None);
+    insert("b", inside, "foto.jpg", None);
+    insert("c", inside, "FOTO.jpg", None);
+    insert("d", inside, "foto.jpg", Some(7));
+    insert("e", None, "x", None);
+    insert("f", None, "x", None);
+    db.set_meta(SCHEMA_VERSION_KEY, &1u32.to_le_bytes())
+        .unwrap();
+    drop(db);
+
+    let db = VaultDb::open(&path).unwrap();
+    let name = |id: &str| db.get_node_any(id).unwrap().unwrap().name;
+    // Yang paling lama mempertahankan namanya; isi Sampah tidak disentuh.
+    assert_eq!(
+        ["a", "b", "c", "d", "e", "f"].map(name),
+        [
+            "foto.jpg",
+            "foto (2).jpg",
+            "FOTO (3).jpg",
+            "foto.jpg",
+            "x",
+            "x (2)"
+        ]
+    );
+    assert_eq!(db.get_node("b").unwrap().unwrap().modified_at, 5);
+    db.soft_delete_node(&album.id, 9).unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn organizing_a_file_keeps_its_modified_date() {
+    let mut db = VaultDb::open_in_memory().expect("open memory db");
+    let album = db.create_folder(None, "Album", 1).unwrap();
+    let photo = db
+        .create_file_node(None, "foto.jpg", 1, None, &[1; 32], 7)
+        .unwrap();
+    let date = |db: &VaultDb| db.get_node_any(&photo.id).unwrap().unwrap().modified_at;
+
+    db.rename_node(&photo.id, "pantai.jpg").unwrap();
+    assert_eq!(date(&db), 7);
+    db.move_nodes(std::slice::from_ref(&photo.id), Some(&album.id))
+        .unwrap();
+    assert_eq!(date(&db), 7);
+    db.soft_delete_node(&photo.id, 50).unwrap();
+    assert_eq!(date(&db), 7);
+    db.restore_node(&photo.id).unwrap();
+    assert_eq!(date(&db), 7);
 }

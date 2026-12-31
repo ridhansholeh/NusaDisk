@@ -23,8 +23,8 @@ use staged::link_version;
 pub use sync::SyncApplied;
 use trash::{drop_orphan_blobs, execute_purge_tx};
 
-/// Versi skema SQLite saat ini.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Versi skema SQLite saat ini. Sejak versi 2, nama item aktif unik di tiap folder.
+pub const SCHEMA_VERSION: u32 = 2;
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 const SCHEMA_SQL: &str = r#"
@@ -457,6 +457,10 @@ impl VaultDb {
         self.conn.execute_batch(SCHEMA_SQL)?;
         self.conn.execute_batch(sync::SYNC_SCHEMA_SQL)?;
         self.add_edit_columns()?;
+        let version = self.get_meta(SCHEMA_VERSION_KEY)?;
+        if version.is_some_and(|raw| raw == 1u32.to_le_bytes()) {
+            self.rename_twins()?;
+        }
         self.set_meta(SCHEMA_VERSION_KEY, &SCHEMA_VERSION.to_le_bytes())?;
         Ok(())
     }

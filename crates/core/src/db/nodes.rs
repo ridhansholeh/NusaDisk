@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::*;
 
 impl VaultDb {
-    /// Membuat folder baru dengan ID UUIDv7 stabil.
+    /// Membuat folder baru dengan ID UUIDv7 stabil. Nama yang terpakai diberi akhiran.
     pub fn create_folder(
         &self,
         parent_id: Option<&str>,
@@ -16,15 +16,18 @@ impl VaultDb {
         now: i64,
     ) -> Result<NodeRecord, DbError> {
         let id = Uuid::now_v7().to_string();
-        self.conn.execute(
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let name = self.resolve_unique_name(parent_id, name, NodeKind::Folder, None)?;
+        tx.execute(
             "INSERT INTO nodes (id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at)
              VALUES (?1, ?2, ?3, ?4, 0, NULL, NULL, ?5, ?5, NULL)",
             params![id, parent_id, name, NodeKind::Folder.as_str(), now],
         )?;
+        tx.commit()?;
         Ok(NodeRecord {
             id,
             parent_id: parent_id.map(str::to_owned),
-            name: name.to_owned(),
+            name,
             kind: NodeKind::Folder,
             size_bytes: 0,
             mime_type: None,
@@ -35,7 +38,7 @@ impl VaultDb {
         })
     }
 
-    /// Membuat entri file baru dengan ID UUIDv7 stabil.
+    /// Membuat entri file baru dengan ID UUIDv7 stabil. Nama yang terpakai diberi akhiran.
     pub fn create_file_node(
         &self,
         parent_id: Option<&str>,
@@ -47,7 +50,9 @@ impl VaultDb {
     ) -> Result<NodeRecord, DbError> {
         let id = Uuid::now_v7().to_string();
         let size_i64 = to_i64(size_bytes, "nodes.size_bytes")?;
-        self.conn.execute(
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let name = self.resolve_unique_name(parent_id, name, NodeKind::File, None)?;
+        tx.execute(
             "INSERT INTO nodes (id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, NULL)",
             params![
@@ -61,10 +66,11 @@ impl VaultDb {
                 now
             ],
         )?;
+        tx.commit()?;
         Ok(NodeRecord {
             id,
             parent_id: parent_id.map(str::to_owned),
-            name: name.to_owned(),
+            name,
             kind: NodeKind::File,
             size_bytes,
             mime_type: mime_type.map(str::to_owned),
@@ -167,7 +173,8 @@ impl VaultDb {
     }
 
     /// Membuat entri file baru yang berbagi `file_extents` dengan
-    /// `source_node_id` dalam satu transaksi tanpa mengunggah ulang blob.
+    /// `source_node_id` dalam satu transaksi tanpa mengunggah ulang blob. Nama yang
+    /// terpakai diberi akhiran.
     pub fn deduplicate_file(
         &mut self,
         parent_id: Option<&str>,
@@ -175,7 +182,7 @@ impl VaultDb {
         source_node_id: &str,
         now: i64,
     ) -> Result<NodeRecord, DbError> {
-        let tx = self.conn.transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let source = tx
             .query_row(
                 "SELECT id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at
@@ -191,6 +198,7 @@ impl VaultDb {
         }
 
         let new_id = Uuid::now_v7().to_string();
+        let name = self.resolve_unique_name(parent_id, name, NodeKind::File, None)?;
         tx.execute(
             "INSERT INTO nodes (id, parent_id, name, kind, size_bytes, mime_type, blake3_hash, created_at, modified_at, deleted_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, NULL)",
@@ -217,7 +225,7 @@ impl VaultDb {
         Ok(NodeRecord {
             id: new_id,
             parent_id: parent_id.map(str::to_owned),
-            name: name.to_owned(),
+            name,
             kind: NodeKind::File,
             size_bytes: source.size_bytes,
             mime_type: source.mime_type,
@@ -329,36 +337,35 @@ impl VaultDb {
         }
     }
 
-    /// Mengganti nama node aktif.
-    pub fn rename_node(
-        &self,
-        node_id: &str,
-        new_name: &str,
-        now: i64,
-    ) -> Result<NodeRecord, DbError> {
+    /// Mengganti nama node aktif. Nama yang terpakai diberi akhiran, dan waktu ubah
+    /// node tidak berganti.
+    pub fn rename_node(&self, node_id: &str, new_name: &str) -> Result<NodeRecord, DbError> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return Err(DbError::InvalidData("nodes.name"));
         }
-        let affected = self.conn.execute(
-            "UPDATE nodes SET name = ?1, modified_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
-            params![trimmed, now, node_id],
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut node = self
+            .get_node(node_id)?
+            .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))?;
+        node.name =
+            self.resolve_unique_name(node.parent_id.as_deref(), trimmed, node.kind, Some(node_id))?;
+        tx.execute(
+            "UPDATE nodes SET name = ?1 WHERE id = ?2",
+            params![node.name, node_id],
         )?;
-        if affected == 0 {
-            return Err(DbError::NodeNotFound(node_id.to_owned()));
-        }
-        self.get_node(node_id)?
-            .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))
+        tx.commit()?;
+        Ok(node)
     }
 
     /// Memindahkan sekumpulan node aktif ke `target_parent_id` (`None` = root)
     /// secara atomik. Nama yang bentrok diberi akhiran ` (2)`, ` (3)`, dan
-    /// seterusnya; node yang sudah berada di tujuan dilewati tanpa perubahan.
+    /// seterusnya; node yang sudah berada di tujuan dilewati tanpa perubahan. Waktu
+    /// ubah node tidak berganti.
     pub fn move_nodes(
         &mut self,
         node_ids: &[String],
         target_parent_id: Option<&str>,
-        now: i64,
     ) -> Result<MoveOutcome, DbError> {
         // `Immediate`: kunci tulis diambil sebelum membaca, supaya penulis lain
         // (antrean transfer) tidak menggagalkan transaksi di tengah jalan.
@@ -381,10 +388,10 @@ impl VaultDb {
                 outcome.skipped_same_parent += 1;
                 continue;
             }
-            let name = self.resolve_unique_name(target_parent_id, &node.name, node.kind)?;
+            let name = self.resolve_unique_name(target_parent_id, &node.name, node.kind, None)?;
             tx.execute(
-                "UPDATE nodes SET parent_id = ?1, name = ?2, modified_at = ?3 WHERE id = ?4",
-                params![target_parent_id, name, now, node_id],
+                "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3",
+                params![target_parent_id, name, node_id],
             )?;
             outcome.moved_count += 1;
             if name != node.name {
@@ -480,16 +487,22 @@ impl VaultDb {
     }
 
     /// Nama bebas pertama di `parent_id`: `foto.jpg`, `foto (2).jpg`, `foto (3).jpg`, …
+    /// Nama milik `own_id` sendiri tidak dianggap terpakai.
     fn resolve_unique_name(
         &self,
         parent_id: Option<&str>,
         name: &str,
         kind: NodeKind,
+        own_id: Option<&str>,
     ) -> Result<String, DbError> {
+        let mut taken = self.conn.prepare_cached(
+            "SELECT 1 FROM nodes WHERE parent_id IS ?1 AND name = ?2 COLLATE NOCASE
+             AND deleted_at IS NULL AND id IS NOT ?3",
+        )?;
         let (stem, ext) = split_node_name(name, kind);
         let mut candidate = name.to_owned();
         let mut idx = 2u32;
-        while self.find_child_by_name(parent_id, &candidate)?.is_some() {
+        while taken.exists(params![parent_id, candidate, own_id])? {
             candidate = format!("{stem} ({idx}){ext}");
             idx += 1;
         }

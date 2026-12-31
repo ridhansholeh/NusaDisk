@@ -640,7 +640,7 @@ async fn edits_keep_the_old_version_and_upload_only_what_changed() {
         (&version.name, version.size_bytes, version.modified_at),
         (&before.name, before.size_bytes, before.modified_at)
     );
-    vault.db.restore_node(&version.id, 300).unwrap();
+    vault.db.restore_node(&version.id).unwrap();
     assert!(vault.download(&version.id).await == old);
 
     // Menghapus versi lama tidak menyentuh blob yang masih dipakai versi baru.
@@ -784,7 +784,7 @@ async fn only_the_newest_old_versions_are_kept() {
     assert_eq!((versions.len(), vault.deletes()), (5, 2));
     let mut kept = Vec::new();
     for version in &versions {
-        let node = vault.db.restore_node(&version.id, 300).unwrap();
+        let node = vault.db.restore_node(&version.id).unwrap();
         kept.push(String::from_utf8(vault.download(&node.id).await).unwrap());
     }
     kept.sort();

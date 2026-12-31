@@ -87,6 +87,24 @@ impl VaultDb {
         Ok(db)
     }
 
+    /// Memberi akhiran pada nama kembar buatan versi lama; yang tertua tetap.
+    /// Folder berisi nama kembar tidak bisa dihapus.
+    pub(super) fn rename_twins(&self) -> Result<(), DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let twins = tx
+            .prepare(
+                "SELECT n.id FROM nodes n WHERE n.deleted_at IS NULL AND EXISTS (
+                     SELECT 1 FROM nodes o
+                     WHERE o.parent_id IS n.parent_id AND o.name = n.name COLLATE NOCASE
+                       AND o.deleted_at IS NULL AND o.id < n.id)",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<BTreeSet<String>, _>>()?;
+        repair_tree(&tx, "nodes", &twins, &BTreeMap::new(), &mut |_| Ok(()))?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn sync_enabled(&self) -> Result<bool, DbError> {
         is_enabled(&self.conn)
     }

@@ -32,6 +32,23 @@ fn transfer_control_and_recursive_folder_expansion() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_folder_is_not_uploaded_into_a_file_with_its_name() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-expand-test-{}", Uuid::now_v7()));
+    let album = dir.join("album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::write(album.join("a.jpg"), b"a").unwrap();
+    let db = VaultDb::open_in_memory().unwrap();
+    db.create_file_node(None, "album", 1, None, &[1; 32], 1)
+        .unwrap();
+
+    let items = expand_upload_paths(&db, &[album], None, 100).unwrap();
+    let parent = items[0].parent_id.as_deref().unwrap();
+    assert_eq!(db.get_node(parent).unwrap().unwrap().name, "album (2)");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn mock_flood_wait_retry_succeeds() {
     let dir = std::env::temp_dir().join(format!("nusadisk-flood-test-{}", Uuid::now_v7()));

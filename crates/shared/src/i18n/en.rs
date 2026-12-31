@@ -183,6 +183,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         }
         TextKey::ExplorerColName => "Name",
         TextKey::ExplorerColSize => "Size",
+        TextKey::ExplorerColModified => "Date Modified",
         TextKey::ExplorerColType => "Type",
         TextKey::ExplorerColActions => "Actions",
         TextKey::ActionDownload => "Download",
@@ -439,7 +440,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::DialogMoveNoMatch => "No matching folders",
         TextKey::DialogMoveCurrentLocation => "Current location",
         TextKey::ExplorerMoveRenamed => {
-            "That name was already taken in the destination folder. Moved with a new name:"
+            "That name was already taken in that folder. Saved with a new name:"
         }
         TextKey::ExplorerMoveErrorCycle => {
             "A folder cannot be moved into itself or its own subfolder"

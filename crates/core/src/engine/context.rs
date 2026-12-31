@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tracing::info;
 
-use crate::db::TransferStatus;
+use crate::db::{NodeRecord, TransferStatus};
 use crate::recovery::{
     BACKUP_DEBOUNCE_SECS, META_PENDING_PIN_MSG_ID, RecoveryError,
     backup_index_snapshot_with_retention, load_last_snapshot_meta, snapshot_caption_prefix,
@@ -348,6 +348,24 @@ impl EngineContext {
             tokio::time::sleep(Duration::from_secs(BACKUP_DEBOUNCE_SECS)).await;
             let _ = tx.send(InternalEvent::BackupDebounceElapsed).await;
         }));
+    }
+
+    /// Menyegarkan daftar setelah folder dibuat atau item diganti namanya, dan memberi
+    /// tahu bila `node` mendapat nama lain karena `wanted` sudah terpakai.
+    pub(super) async fn after_naming(
+        &mut self,
+        node: NodeRecord,
+        wanted: &str,
+        internal_tx: &Sender<InternalEvent>,
+        event_tx: &Sender<EngineEvent>,
+    ) {
+        if node.name != wanted {
+            let renamed = vec![node.name];
+            let _ = emit(event_tx, EngineEvent::NodesMoved { renamed }).await;
+        }
+        let (p, c, s) = self.last_filter.clone();
+        self.emit_explorer_snapshot(p, c, s, event_tx).await;
+        self.schedule_debounced_backup(internal_tx);
     }
 
     pub(super) async fn emit_explorer_snapshot(

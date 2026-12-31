@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::{DbError, TransferDirection, TransferJobRecord, TransferStatus, VaultDb};
+use crate::db::{DbError, NodeKind, TransferDirection, TransferJobRecord, TransferStatus, VaultDb};
 
 /// Ringkasan satu job transfer yang dikirim ke UI `TransferPanel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +127,10 @@ fn ensure_folder_id(
     name: &str,
     now: i64,
 ) -> Result<String, DbError> {
-    if let Some(existing) = db.find_child_by_name(parent_id, name)? {
+    // File dengan nama ini tidak bisa menampung isi folder.
+    if let Some(existing) = db.find_child_by_name(parent_id, name)?
+        && existing.kind == NodeKind::Folder
+    {
         return Ok(existing.id);
     }
     Ok(db.create_folder(parent_id, name, now)?.id)

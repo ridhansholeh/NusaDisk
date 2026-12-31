@@ -330,6 +330,25 @@ impl<R: Read> Read for NdkbEncryptingReader<R> {
     }
 }
 
+/// Waktu ubah file lokal dalam detik Unix, bila ada dan tidak sebelum 1970.
+pub(crate) fn modified_secs(meta: &fs::Metadata) -> Option<i64> {
+    let since_epoch = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since_epoch.as_secs()).ok()
+}
+
+/// Mengganti waktu ubah file yang baru dicatat dengan waktu ubah file aslinya.
+pub(crate) fn keep_file_date(
+    db: &VaultDb,
+    node: &mut NodeRecord,
+    modified_at: Option<i64>,
+) -> Result<(), DbError> {
+    if let Some(at) = modified_at {
+        db.set_node_times(&node.id, None, Some(at))?;
+        node.modified_at = at;
+    }
+    Ok(())
+}
+
 /// Mengenkripsi dan mengunggah `local_path` secara **streaming hemat RAM**
 /// dengan callback progress live, checkpoint resume part-level O(1), dan
 /// dukungan pembatalan/jeda, tanpa memegang koneksi SQLite melintasi `.await`.
@@ -356,12 +375,8 @@ pub async fn upload_file_encrypted_with_progress(
 
     let meta = fs::metadata(local_path)?;
     let actual_size = meta.len();
-    let actual_mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+    let modified_at = modified_secs(&meta);
+    let actual_mtime = modified_at.unwrap_or(0);
 
     let mut resume_state = initial_resume
         .as_deref()
@@ -391,7 +406,8 @@ pub async fn upload_file_encrypted_with_progress(
     {
         let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
         if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
-            let dedup_node = db.deduplicate_file(parent_id, &file_name, &existing.id, now)?;
+            let mut dedup_node = db.deduplicate_file(parent_id, &file_name, &existing.id, now)?;
+            keep_file_date(&db, &mut dedup_node, modified_at)?;
             on_progress(total_size);
             return Ok(UploadOutcome {
                 node: dedup_node,
@@ -652,7 +668,7 @@ pub async fn upload_file_encrypted_with_progress(
         .to_owned();
 
     let mut db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
-    let node = db.create_file_node(
+    let mut node = db.create_file_node(
         parent_id,
         &file_name,
         total_size,
@@ -660,6 +676,7 @@ pub async fn upload_file_encrypted_with_progress(
         &blake3_hash,
         now,
     )?;
+    keep_file_date(&db, &mut node, modified_at)?;
 
     let mut extents = Vec::with_capacity(pending_blobs.len());
     for (blob, mut ext) in pending_blobs {
@@ -755,11 +772,13 @@ pub async fn upload_file_encrypted(
         .unwrap_or("unnamed.bin")
         .to_owned();
 
+    let modified_at = modified_secs(&fs::metadata(local_path)?);
     // Pass 1: hitung hash BLAKE3 streaming dan total ukuran file.
     let (blake3_hash, total_size) = hash_file_blake3(local_path)?;
 
     if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
-        let dedup_node = db.deduplicate_file(parent_id, &file_name, &existing.id, now)?;
+        let mut dedup_node = db.deduplicate_file(parent_id, &file_name, &existing.id, now)?;
+        keep_file_date(db, &mut dedup_node, modified_at)?;
         return Ok(UploadOutcome {
             node: dedup_node,
             blake3_hash,
@@ -801,7 +820,7 @@ pub async fn upload_file_encrypted(
         .essence_str()
         .to_owned();
 
-    let node = db.create_file_node(
+    let mut node = db.create_file_node(
         parent_id,
         &file_name,
         total_size,
@@ -809,6 +828,7 @@ pub async fn upload_file_encrypted(
         &blake3_hash,
         now,
     )?;
+    keep_file_date(db, &mut node, modified_at)?;
 
     let mut extents = Vec::with_capacity(pending_blobs.len());
     for (blob, mut ext) in pending_blobs {

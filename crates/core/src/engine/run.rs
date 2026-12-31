@@ -987,10 +987,9 @@ pub(super) async fn run_engine_loop(
                     continue;
                 }
                 match db.create_folder(parent_id.as_deref(), trimmed, unix_now()) {
-                    Ok(_) => {
-                        let (p, c, s) = ctx.last_filter.clone();
-                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.schedule_debounced_backup(&internal_tx);
+                    Ok(node) => {
+                        ctx.after_naming(node, trimmed, &internal_tx, &event_tx)
+                            .await;
                     }
                     Err(err) => {
                         let _ = emit(
@@ -1007,11 +1006,10 @@ pub(super) async fn run_engine_loop(
                 let Some(db) = ctx.db.as_ref() else {
                     continue;
                 };
-                match db.rename_node(&node_id, &new_name, unix_now()) {
-                    Ok(_) => {
-                        let (p, c, s) = ctx.last_filter.clone();
-                        ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
-                        ctx.schedule_debounced_backup(&internal_tx);
+                match db.rename_node(&node_id, &new_name) {
+                    Ok(node) => {
+                        ctx.after_naming(node, new_name.trim(), &internal_tx, &event_tx)
+                            .await;
                     }
                     Err(err) => {
                         let _ = emit(
@@ -1031,8 +1029,7 @@ pub(super) async fn run_engine_loop(
                 let Some(db) = ctx.db.as_mut() else {
                     continue;
                 };
-                let event = match db.move_nodes(&node_ids, target_parent_id.as_deref(), unix_now())
-                {
+                let event = match db.move_nodes(&node_ids, target_parent_id.as_deref()) {
                     Ok(outcome) => {
                         if outcome.moved_count > 0 {
                             ctx.schedule_debounced_backup(&internal_tx);
@@ -1088,7 +1085,7 @@ pub(super) async fn run_engine_loop(
                 let Some(db) = ctx.db.as_mut() else {
                     continue;
                 };
-                match db.restore_node(&node_id, unix_now()) {
+                match db.restore_node(&node_id) {
                     Ok(_) => {
                         let (p, c, s) = ctx.last_filter.clone();
                         ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
