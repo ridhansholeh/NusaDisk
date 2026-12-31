@@ -93,6 +93,18 @@ impl VaultDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// `true` bila unduhan yang belum selesai akan menulis ke `local_path`.
+    pub fn is_download_target(&self, local_path: &str) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM transfer_jobs
+                 WHERE direction = 'download' AND local_path = ?1 COLLATE NOCASE
+                   AND status NOT IN ('completed', 'cancelled')",
+            )?
+            .exists(params![local_path])?)
+    }
+
     /// Mengembalikan job `running` / `waiting_flood` yang terputus ke `queued`.
     pub fn reset_interrupted_jobs_to_queued(&self, now: i64) -> Result<usize, DbError> {
         let count = self.conn.execute(

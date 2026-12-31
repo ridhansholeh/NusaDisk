@@ -35,7 +35,7 @@ pub async fn download_file_decrypted_with_progress(
         (hash, node_modified_at(&db, node_id)?, pairs)
     };
 
-    let tmp_path = dest_path.with_extension("nusadisk.part");
+    let tmp_path = part_path(dest_path);
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -113,7 +113,7 @@ pub async fn download_file_decrypted(
     let expected_hash = find_node_hash(db, node_id)?;
     let modified_at = node_modified_at(db, node_id)?;
     let extents = db.get_file_extents(node_id)?;
-    let tmp_path = dest_path.with_extension("nusadisk.part");
+    let tmp_path = part_path(dest_path);
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -262,6 +262,14 @@ pub async fn read_file_range(
 ) -> Result<Vec<u8>, StorageError> {
     let map = load_file_map(db, node_id)?;
     read_map_range(&map, transport, root_key, channel, offset, len).await
+}
+
+/// File sementara di samping `dest_path`. Ekstensi aslinya dipertahankan, karena
+/// `foto.jpg` dan `foto.png` bisa diunduh bersamaan.
+pub(super) fn part_path(dest_path: &Path) -> PathBuf {
+    let mut name = dest_path.as_os_str().to_owned();
+    name.push(".nusadisk.part");
+    name.into()
 }
 
 fn node_modified_at(db: &VaultDb, node_id: &str) -> Result<Option<i64>, StorageError> {

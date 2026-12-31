@@ -196,7 +196,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
         TextKey::DialogDetailsTitle => "Encryption & File Details",
         TextKey::DialogDeleteConfirmTitle => "Delete this item?",
         TextKey::DialogDeleteConfirmBody => {
-            "The item will be moved to Trash and can be restored anytime. Encrypted blobs in Telegram remain intact until permanently deleted."
+            "Items moved to Trash can be restored anytime. Encrypted blobs in Telegram remain intact until permanently deleted."
         }
         TextKey::ActionMoveToTrash => "Move to Trash",
         TextKey::ActionRestore => "Restore",
@@ -206,7 +206,7 @@ pub(super) fn translate_en(key: TextKey) -> &'static str {
             "Delete permanently (also delete from Telegram, cannot be undone)"
         }
         TextKey::DialogDeletePermanentWarning => {
-            "The item will be permanently removed from the local index and old snapshots will be purged. Telegram messages are deleted when no other file or packfile references them; if offline, deletion is queued automatically. With sync on, data in Telegram is deleted after 24 hours."
+            "This permanently removes data from the local index and purges old snapshots. Telegram messages are deleted when no other file or packfile references them; if offline, deletion is queued automatically. With sync on, data in Telegram is deleted after 24 hours."
         }
         TextKey::DialogPurgeConfirmTitle => "Permanently delete this item?",
         TextKey::DialogEmptyTrashTitle => "Empty entire Trash?",

@@ -46,21 +46,38 @@ impl ExplorerPanel {
         .detach();
     }
 
-    pub(super) fn pick_download(&self, node: NodeRecord, window: &Window, cx: &mut Context<Self>) {
+    /// Satu file: pengguna memilih nama dan lokasinya. Folder atau beberapa item:
+    /// pengguna memilih folder tujuannya.
+    pub(super) fn pick_download(
+        &self,
+        nodes: Vec<NodeRecord>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let send = self.send_command.clone();
-        let node_id = node.id;
-        let name = node.name;
         let (tx, rx) = async_channel::bounded(1);
-        let dialog = rfd::FileDialog::new()
-            .set_parent(window)
-            .set_file_name(&name);
+        let dialog = rfd::FileDialog::new().set_parent(window);
         std::thread::spawn(move || {
-            let dest = dialog.save_file();
-            let _ = tx.send_blocking(dest);
+            let command = match &nodes[..] {
+                [file] if file.kind == NodeKind::File => dialog
+                    .set_file_name(&file.name)
+                    .save_file()
+                    .map(|dest_path| EngineCommand::EnqueueDownload {
+                        node_id: file.id.clone(),
+                        dest_path,
+                    }),
+                _ => dialog
+                    .pick_folder()
+                    .map(|dest_dir| EngineCommand::EnqueueDownloads {
+                        node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+                        dest_dir,
+                    }),
+            };
+            let _ = tx.send_blocking(command);
         });
         cx.spawn(async move |_this, _cx| {
-            if let Ok(Some(dest_path)) = rx.recv().await {
-                (send)(EngineCommand::EnqueueDownload { node_id, dest_path });
+            if let Ok(Some(command)) = rx.recv().await {
+                (send)(command);
             }
         })
         .detach();
@@ -271,24 +288,32 @@ impl ExplorerPanel {
 
     pub(super) fn open_delete_dialog(
         &self,
-        node: NodeRecord,
+        nodes: Vec<NodeRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let send = self.send_command.clone();
-        let title = format!("{} “{}”?", tr(cx, TextKey::ActionDelete), node.name);
+        let subject = match &nodes[..] {
+            [node] => format!("“{}”", node.name),
+            _ => format!(
+                "{} {}",
+                nodes.len(),
+                tr(cx, TextKey::ExplorerViewSummaryItems)
+            ),
+        };
+        let title = format!("{} {subject}?", tr(cx, TextKey::ActionDelete));
         let trash_body = tr(cx, TextKey::DialogDeleteConfirmBody);
         let perm_checkbox_label = tr(cx, TextKey::DialogDeletePermanentCheckbox);
         let perm_warning = tr(cx, TextKey::DialogDeletePermanentWarning);
         let move_to_trash_label = tr(cx, TextKey::ActionMoveToTrash);
         let perm_delete_label = tr(cx, TextKey::ActionDeletePermanently);
         let cancel_label = tr(cx, TextKey::ActionCancel);
-        let node_id = node.id.clone();
+        let node_ids: Vec<String> = nodes.into_iter().map(|n| n.id).collect();
         let permanent_state = cx.new(|_| false);
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let send = send.clone();
-            let node_id = node_id.clone();
+            let node_ids = node_ids.clone();
             let perm_state_toggle = permanent_state.clone();
             let is_permanent = *permanent_state.read(cx);
             let confirm_label = if is_permanent {
@@ -339,20 +364,18 @@ impl ExplorerPanel {
                         )
                         .child(
                             Button::new("dlg-del-confirm")
+                                .debug_selector(|| "delete-confirm".to_owned())
                                 .when(is_permanent, |b| b.danger())
                                 .when(!is_permanent, |b| b.primary())
                                 .cursor_pointer()
                                 .label(confirm_label)
                                 .on_click(move |_, window, cx| {
-                                    if is_permanent {
-                                        (send)(EngineCommand::PurgeNodes {
-                                            node_ids: vec![node_id.clone()],
-                                        });
+                                    let node_ids = node_ids.clone();
+                                    (send)(if is_permanent {
+                                        EngineCommand::PurgeNodes { node_ids }
                                     } else {
-                                        (send)(EngineCommand::DeleteNode {
-                                            node_id: node_id.clone(),
-                                        });
-                                    }
+                                        EngineCommand::DeleteNodes { node_ids }
+                                    });
                                     window.close_dialog(cx);
                                 }),
                         ),

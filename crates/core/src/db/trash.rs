@@ -90,6 +90,20 @@ impl VaultDb {
         Ok(())
     }
 
+    /// [`Self::soft_delete_node`] untuk beberapa node sekaligus: semua atau tidak
+    /// sama sekali. Node yang sudah terhapus, misalnya bersama foldernya, dilewati.
+    pub fn soft_delete_nodes(&mut self, node_ids: &[String], now: i64) -> Result<(), DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for node_id in node_ids {
+            match self.soft_delete_node(node_id, now) {
+                Err(DbError::NodeNotFound(_)) => {}
+                other => other?,
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Memindahkan folder ke Sampah bersama anak-anaknya yang baru saja dihapus
     /// satu per satu (`trashed`). Windows menghapus isi folder lebih dulu; tanpa
     /// penyatuan ini, memulihkan folder menghasilkan folder kosong.

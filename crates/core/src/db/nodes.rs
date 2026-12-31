@@ -705,7 +705,7 @@ fn matches_category(node: &NodeRecord, category: &str) -> bool {
 
 /// Memecah nama menjadi `(stem, ekstensi termasuk titik)`; folder dan dotfile
 /// tidak punya ekstensi.
-pub(super) fn split_node_name(name: &str, kind: NodeKind) -> (&str, &str) {
+pub(crate) fn split_node_name(name: &str, kind: NodeKind) -> (&str, &str) {
     match name.rfind('.') {
         Some(pos) if pos > 0 && kind == NodeKind::File => name.split_at(pos),
         _ => (name, ""),

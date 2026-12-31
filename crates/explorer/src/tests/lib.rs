@@ -380,6 +380,20 @@ fn several_items_can_be_selected_and_moved_together(cx: &mut gpui_kit::TestAppCo
     let moves: Vec<_> = sent.borrow_mut().drain(..).map(expect_move).collect();
     assert_eq!(moves, [("sub,f2".to_owned(), None)]);
 
+    // Begitu juga tombol hapus, setelah konfirmasi.
+    settle(cx);
+    let bulk = cx.debug_bounds("bulk-delete").unwrap().center();
+    cx.simulate_click(bulk, none);
+    settle(cx);
+    assert!(sent.borrow().is_empty());
+    let confirm = cx.debug_bounds("delete-confirm").unwrap().center();
+    cx.simulate_click(confirm, none);
+    settle(cx);
+    assert!(matches!(
+        &sent.borrow_mut().drain(..).collect::<Vec<_>>()[..],
+        [EngineCommand::DeleteNodes { node_ids }] if node_ids.join(",") == "sub,f2"
+    ));
+
     // Pindah folder, ganti kategori, dan pencarian membersihkan pilihan.
     let resets: [fn(&mut ExplorerPanel, &mut Context<ExplorerPanel>); 2] = [
         |p, cx| p.navigate_to(None, cx),
@@ -869,8 +883,7 @@ fn right_click_menu_acts_on_the_clicked_item(cx: &mut gpui_kit::TestAppContext) 
             cx.simulate_click(position, ctrl);
         }
         for (clicked, expected) in [("drag-lain", "berkas,lain"), ("drag-sub", "sub")] {
-            let nth = if clicked == "drag-sub" { 2 } else { 3 };
-            choose_menu(cx, clicked, nth);
+            choose_menu(cx, clicked, 3);
             panel.update(cx, |p, cx| p.on_all_folders_listed(Vec::new(), cx));
             settle(cx);
             click(cx, "move-target-root");
@@ -881,6 +894,16 @@ fn right_click_menu_acts_on_the_clicked_item(cx: &mut gpui_kit::TestAppContext) 
                 .map(expect_move)
                 .collect();
             assert_eq!(moves, [(expected.to_owned(), None)]);
+        }
+
+        // Hapus juga berlaku untuk seluruh pilihan.
+        for (clicked, expected) in [("drag-lain", "berkas,lain"), ("drag-sub", "sub")] {
+            choose_menu(cx, clicked, 6);
+            click(cx, "delete-confirm");
+            assert!(matches!(
+                &commands(cx)[..],
+                [EngineCommand::DeleteNodes { node_ids }] if node_ids.join(",") == expected
+            ));
         }
 
         // "Buka di Drive" hanya ada saat drive terpasang.
@@ -1102,8 +1125,8 @@ fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::T
 }
 
 #[gpui_kit::test]
-fn the_modified_date_lines_up_and_leaves_room_for_names(cx: &mut gpui_kit::TestAppContext) {
-    let (_panel, _sent, cx) = test_panel(cx);
+fn the_smallest_window_fits_dates_names_and_bulk_actions(cx: &mut gpui_kit::TestAppContext) {
+    let (panel, _sent, cx) = test_panel(cx);
     // Lebar panel saat jendela 900 px (ukuran terkecil) dan sidebar terbuka.
     cx.simulate_resize(gpui_kit::size(px(664.0), px(600.0)));
     cx.run_until_parked();
@@ -1114,6 +1137,19 @@ fn the_modified_date_lines_up_and_leaves_room_for_names(cx: &mut gpui_kit::TestA
         assert_eq!((date.left(), date.right()), (header.left(), header.right()));
     }
     assert!(header.left() - name.left() >= px(140.0));
+
+    panel.update(cx, |p, cx| p.select_all(cx));
+    for locale in [nusadisk_shared::Locale::Id, nusadisk_shared::Locale::En] {
+        cx.update(|window, cx| {
+            nusadisk_shared::set_locale(locale, cx);
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let count = cx.debug_bounds("bulk-count").expect("jumlah terpilih");
+        assert!(count.size.width >= px(100.0), "{locale:?}: {count:?}");
+        let last = cx.debug_bounds("bulk-clear").expect("batal pilih");
+        assert!(last.right() <= px(664.0), "{locale:?}: {last:?}");
+    }
 }
 
 #[test]
