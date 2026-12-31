@@ -470,6 +470,77 @@ impl VaultDb {
         tx.commit()?;
         Ok(())
     }
+
+    /// Versi lama `node_id` yang isinya berbeda dari isi sekarang, terbaru lebih dulu.
+    pub fn list_versions(&self, node_id: &str) -> Result<Vec<NodeRecord>, DbError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT n.id, n.parent_id, n.name, n.kind, n.size_bytes, n.mime_type, n.blake3_hash, n.created_at, n.modified_at, n.deleted_at
+             FROM file_versions v
+             INNER JOIN nodes n ON n.id = v.node_id
+             INNER JOIN nodes c ON c.id = v.version_of
+             WHERE v.version_of = ?1 AND n.deleted_at IS NOT NULL
+               AND n.blake3_hash IS NOT NULL AND n.blake3_hash IS NOT c.blake3_hash
+               AND NOT EXISTS (SELECT 1 FROM staged_files s WHERE s.node_id = n.id)
+             ORDER BY n.deleted_at DESC, n.id DESC",
+        )?;
+        let versions = stmt.query_map([node_id], row_to_node)?;
+        versions.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Mengembalikan isi dan waktu ubah `node_id` ke salah satu versi lamanya. Isi
+    /// sekarang disimpan sebagai versi, jadi pemulihan bisa dibatalkan. Versi yang
+    /// dipulihkan tetap di Sampah dan memakai blob yang sama.
+    pub fn restore_version(
+        &mut self,
+        node_id: &str,
+        version_id: &str,
+        now: i64,
+    ) -> Result<(), DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if self.is_staged(node_id)? {
+            return Err(DbError::FileBusy(node_id.to_owned()));
+        }
+        let current = self
+            .get_node(node_id)?
+            .ok_or_else(|| DbError::NodeNotFound(node_id.to_owned()))?;
+        let versions = self.list_versions(node_id)?;
+        let version = versions
+            .iter()
+            .find(|version| version.id == version_id)
+            .ok_or_else(|| DbError::NodeNotFound(version_id.to_owned()))?;
+        // Bolak-balik di antara dua versi tidak boleh mendesak versi lain keluar.
+        let already_kept = tx
+            .prepare(
+                "SELECT 1 FROM file_versions v INNER JOIN nodes n ON n.id = v.node_id
+                 WHERE v.version_of = ?1 AND n.deleted_at IS NOT NULL AND n.blake3_hash = ?2",
+            )?
+            .exists(params![node_id, current.blake3_hash])?;
+        if !already_kept {
+            keep_old_version(&tx, node_id, current.modified_at, now)?;
+        }
+        tx.execute("DELETE FROM file_extents WHERE node_id = ?1", [node_id])?;
+        tx.execute(
+            "INSERT INTO file_extents (node_id, extent_index, blob_id, blob_offset, length)
+             SELECT ?1, extent_index, blob_id, blob_offset, length
+             FROM file_extents WHERE node_id = ?2",
+            [node_id, version_id],
+        )?;
+        tx.execute(
+            "UPDATE nodes SET size_bytes = ?2, mime_type = ?3, blake3_hash = ?4, modified_at = ?5
+             WHERE id = ?1",
+            params![
+                node_id,
+                to_i64(version.size_bytes, "nodes.size_bytes")?,
+                version.mime_type,
+                version.blake3_hash,
+                version.modified_at,
+            ],
+        )?;
+        tx.execute("DELETE FROM thumbnails WHERE node_id = ?1", [node_id])?;
+        trim_versions(&tx, node_id, now)?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Isi file yang diselesaikan di luar segmen yang sudah tercatat.

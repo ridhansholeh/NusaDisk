@@ -1081,6 +1081,35 @@ pub(super) async fn run_engine_loop(
                     }
                 }
             }
+            EngineCommand::ListVersions { node_id } => {
+                let Some(db) = ctx.db.as_ref() else {
+                    continue;
+                };
+                let event = match db.list_versions(&node_id) {
+                    Ok(versions) => EngineEvent::VersionsListed { node_id, versions },
+                    Err(err) => EngineEvent::VaultError {
+                        message: err.to_string(),
+                    },
+                };
+                let _ = emit(&event_tx, event).await;
+            }
+            EngineCommand::RestoreVersion {
+                node_id,
+                version_id,
+            } => {
+                let Some(db) = ctx.db.as_mut() else {
+                    continue;
+                };
+                match db.restore_version(&node_id, &version_id, unix_now()) {
+                    Ok(()) => ctx.schedule_debounced_backup(&internal_tx),
+                    Err(err) => {
+                        let message = err.to_string();
+                        let _ = emit(&event_tx, EngineEvent::VaultError { message }).await;
+                    }
+                }
+                let (p, c, s) = ctx.last_filter.clone();
+                ctx.emit_explorer_snapshot(p, c, s, &event_tx).await;
+            }
             EngineCommand::RestoreNode { node_id } => {
                 let Some(db) = ctx.db.as_mut() else {
                     continue;
@@ -1233,7 +1262,7 @@ pub(super) async fn run_engine_loop(
                     continue;
                 }
                 let size_bytes = db
-                    .get_node(&node_id)
+                    .get_node_any(&node_id)
                     .ok()
                     .flatten()
                     .map_or(0, |n| n.size_bytes);

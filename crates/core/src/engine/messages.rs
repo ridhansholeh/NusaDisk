@@ -83,6 +83,10 @@ pub enum EngineCommand {
     ListAllFolders,
     /// Soft-delete beberapa node ke sampah (beserta seluruh subtree aktif).
     DeleteNodes { node_ids: Vec<String> },
+    /// Minta versi lama sebuah file untuk dialog "Riwayat Versi".
+    ListVersions { node_id: String },
+    /// Kembalikan isi file ke salah satu versi lamanya.
+    RestoreVersion { node_id: String, version_id: String },
     /// Pulihkan node (beserta subtree yang memiliki timestamp sama) dari sampah.
     RestoreNode { node_id: String },
     /// Hapus permanen sekumpulan node (aktif atau sampah) + antrekan hapus blob Telegram.
@@ -255,6 +259,18 @@ impl fmt::Debug for EngineCommand {
             Self::DeleteNodes { node_ids } => f
                 .debug_struct("DeleteNodes")
                 .field("count", &node_ids.len())
+                .finish(),
+            Self::ListVersions { node_id } => f
+                .debug_struct("ListVersions")
+                .field("node_id", node_id)
+                .finish(),
+            Self::RestoreVersion {
+                node_id,
+                version_id,
+            } => f
+                .debug_struct("RestoreVersion")
+                .field("node_id", node_id)
+                .field("version_id", version_id)
                 .finish(),
             Self::RestoreNode { node_id } => f
                 .debug_struct("RestoreNode")
@@ -458,6 +474,11 @@ pub enum EngineEvent {
     AllFoldersListed {
         folders: Vec<NodeRecord>,
     },
+    /// Versi lama milik `node_id`, terbaru lebih dulu.
+    VersionsListed {
+        node_id: String,
+        versions: Vec<NodeRecord>,
+    },
     /// Blob orphan yang telah dihapus permanen dari indeks (untuk eviction cache VFS).
     BlobsPurged {
         blob_ids: Vec<[u8; BLOB_ID_LEN]>,
@@ -595,6 +616,11 @@ impl fmt::Debug for EngineEvent {
             Self::AllFoldersListed { folders } => f
                 .debug_struct("AllFoldersListed")
                 .field("count", &folders.len())
+                .finish(),
+            Self::VersionsListed { node_id, versions } => f
+                .debug_struct("VersionsListed")
+                .field("node_id", node_id)
+                .field("count", &versions.len())
                 .finish(),
             Self::BlobsPurged { blob_ids } => f
                 .debug_struct("BlobsPurged")

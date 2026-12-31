@@ -273,7 +273,7 @@ pub(super) fn part_path(dest_path: &Path) -> PathBuf {
 }
 
 fn node_modified_at(db: &VaultDb, node_id: &str) -> Result<Option<i64>, StorageError> {
-    Ok(db.get_node(node_id)?.map(|node| node.modified_at))
+    Ok(db.get_node_any(node_id)?.map(|node| node.modified_at))
 }
 
 /// Memasang waktu ubah asli. Tidak semua sistem file mendukungnya, dan isi file yang

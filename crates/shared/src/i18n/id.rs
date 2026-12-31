@@ -189,6 +189,14 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::ActionDownload => "Unduh",
         TextKey::ActionRename => "Ganti Nama",
         TextKey::ActionDetails => "Detail",
+        TextKey::ActionVersions => "Riwayat Versi",
+        TextKey::VersionsCurrent => "Versi sekarang",
+        TextKey::VersionsEmpty => {
+            "Belum ada versi lama. NusaDisk menyimpan 5 versi terakhir setiap kali isi file berubah."
+        }
+        TextKey::VersionsNote => {
+            "Memulihkan versi lama tidak membuang isi sekarang: isi itu ikut disimpan sebagai versi."
+        }
         TextKey::ActionDelete => "Hapus",
         TextKey::DialogNewFolderTitle => "Buat Folder Baru",
         TextKey::DialogNewFolderPlaceholder => "Nama folder…",

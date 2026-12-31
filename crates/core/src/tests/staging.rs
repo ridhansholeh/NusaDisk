@@ -813,6 +813,60 @@ async fn only_the_newest_old_versions_are_kept() {
 }
 
 #[tokio::test]
+async fn an_old_version_can_be_restored_and_undone() {
+    let mut vault = Vault::new();
+    let id = vault.uploaded("catatan.txt", b"versi 0").await;
+    for number in 1..=5 {
+        vault.save(&id, format!("versi {number}").as_bytes()).await;
+    }
+    let other = vault.uploaded("lain.txt", b"lain").await;
+    let mut listed = Vec::new();
+    for version in vault.db.list_versions(&id).unwrap() {
+        // Versi lama bisa diunduh langsung dari riwayat.
+        listed.push(String::from_utf8(vault.download(&version.id).await).unwrap());
+    }
+    assert_eq!(
+        listed,
+        ["versi 4", "versi 3", "versi 2", "versi 1", "versi 0"]
+    );
+
+    let old = vault.db.list_versions(&id).unwrap()[1].clone();
+    vault.db.restore_version(&id, &old.id, 300).unwrap();
+    assert_eq!(vault.download(&id).await, b"versi 3");
+    let node = vault.db.get_node(&id).unwrap().unwrap();
+    assert_eq!(
+        (node.name.as_str(), node.size_bytes, node.modified_at),
+        ("catatan.txt", 7, old.modified_at)
+    );
+    // Yang dipulihkan tidak tampil dua kali, dan isi sebelumnya menjadi versi.
+    let versions = vault.db.list_versions(&id).unwrap();
+    assert_eq!(vault.download(&versions[0].id).await, b"versi 5");
+    assert_eq!(versions.len(), 4);
+
+    // Bolak-balik tidak menghabiskan jatah versi.
+    let deletes = vault.deletes();
+    for _ in 0..4 {
+        let newest = vault.db.list_versions(&id).unwrap()[0].id.clone();
+        vault.db.restore_version(&id, &newest, 400).unwrap();
+    }
+    assert_eq!(vault.db.list_versions(&id).unwrap().len(), 4);
+    assert_eq!(vault.deletes(), deletes);
+
+    // Bukan versi file itu, atau file sedang diubah.
+    assert!(vault.db.restore_version(&other, &old.id, 500).is_err());
+    let before = vault.download(&id).await;
+    let file = vault.open(&id);
+    file.begin_change(&mut vault.db, 500).unwrap();
+    vault.write(&file, b"baru", 0).await;
+    let target = vault.db.list_versions(&id).unwrap()[0].id.clone();
+    assert!(matches!(
+        vault.db.restore_version(&id, &target, 500),
+        Err(DbError::FileBusy(_))
+    ));
+    assert_eq!(vault.download(&id).await, before);
+}
+
+#[tokio::test]
 async fn small_edits_go_through_a_shared_blob_too() {
     let mut vault = Vault::new();
     let (one, two) = (

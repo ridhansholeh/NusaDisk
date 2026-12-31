@@ -670,6 +670,11 @@ impl NusaDiskShell {
                 self.explorer
                     .update(cx, |panel, cx| panel.on_all_folders_listed(folders, cx));
             }
+            EngineEvent::VersionsListed { node_id, versions } => {
+                self.explorer.update(cx, |panel, cx| {
+                    panel.on_versions_listed(&node_id, versions, cx);
+                });
+            }
             EngineEvent::BlobsPurged { blob_ids } => {
                 if let Ok(vfs) = self.vfs.lock() {
                     vfs.evict_blobs(&blob_ids);

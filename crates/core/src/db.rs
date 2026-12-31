@@ -170,6 +170,8 @@ pub enum DbError {
     MoveIntoDescendant(String),
     #[error("name already used in the target folder: {0}")]
     NameTaken(String),
+    #[error("file still has changes that are not uploaded: {0}")]
+    FileBusy(String),
     #[error("corrupt column value in {0}")]
     InvalidData(&'static str),
     #[error("integer conversion overflow: {0}")]

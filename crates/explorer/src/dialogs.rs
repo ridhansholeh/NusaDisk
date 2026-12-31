@@ -228,6 +228,31 @@ impl ExplorerPanel {
         picker.update(cx, |picker, cx| picker.focus_search(window, cx));
     }
 
+    pub(super) fn open_versions_dialog(
+        &mut self,
+        node: NodeRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("{} “{}”", tr(cx, TextKey::ActionVersions), node.name);
+        let close_label = tr(cx, TextKey::ActionClose);
+        let panel = cx.entity().downgrade();
+        let node_id = node.id.clone();
+        let list = cx.new(|_| VersionList::new(panel, node));
+        self.version_list = Some(list.downgrade());
+        (self.send_command)(EngineCommand::ListVersions { node_id });
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title(title.clone()).child(list.clone()).footer(
+                DialogFooter::new().child(
+                    Button::new("dlg-ver-close")
+                        .cursor_pointer()
+                        .label(close_label)
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+        });
+    }
+
     pub(super) fn open_details_dialog(
         &self,
         node: NodeRecord,

@@ -8,6 +8,7 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 - **Sync Beberapa Perangkat**: Satu vault kini bisa dipakai dan diubah di beberapa komputer dengan akun Telegram yang sama, tanpa server tambahan. Nyalakan di Pengaturan → Keamanan, lalu gabungkan komputer lain dari menu yang sama atau pulihkan vault dari channel-nya. Bila file yang sama diedit di dua komputer, yang terakhir dipakai dan versi satunya masuk ke Sampah. Selama sync aktif, data file yang dihapus permanen baru dihapus dari Telegram setelah 24 jam. **Perbarui NusaDisk di semua komputer sebelum menyalakannya**: versi lama tidak mengenal sync dan bisa menghapus data yang masih dipakai. Sync tidak bisa dimatikan lagi untuk vault itu.
 - **Unduh Folder dan Banyak Item Sekaligus**: Folder kini bisa diunduh beserta seluruh isinya lewat tombol atau menu klik kanan, dan beberapa item terpilih bisa diunduh ke satu folder. File yang sudah ada di folder tujuan tidak pernah ditimpa; unduhannya diberi akhiran seperti `foto (2).jpg`.
 - **Hapus Banyak Item Sekaligus**: Semua item terpilih bisa dipindahkan ke Sampah atau dihapus permanen dengan satu konfirmasi.
+- **Riwayat Versi**: Klik kanan sebuah file untuk melihat sampai 5 versi lamanya, mengunduhnya, atau memulihkannya. Isi sekarang ikut disimpan sebagai versi, jadi pemulihan bisa dibatalkan.
 - **Kolom Tanggal Diubah**: Tampilan Tabel dan dialog Detail kini menampilkan kapan file terakhir diubah, seperti di Windows Explorer.
 
 ### Diubah
