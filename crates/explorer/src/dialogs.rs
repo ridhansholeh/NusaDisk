@@ -1,6 +1,7 @@
 //! Pemilih file bawaan sistem dan dialog Explorer.
 
 use gpui_kit::component::dialog::DialogFooter;
+use nusadisk_shared::{current_locale, format_unix_timestamp};
 
 use super::*;
 
@@ -239,6 +240,8 @@ impl ExplorerPanel {
         } else {
             format_bytes(node.size_bytes)
         };
+        let modified_label = tr(cx, TextKey::ExplorerColModified);
+        let modified_text = format_unix_timestamp(node.modified_at, current_locale(cx));
         let node_name = node.name.clone();
 
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -249,6 +252,7 @@ impl ExplorerPanel {
                         .gap_2()
                         .py_2()
                         .child(detail_row(name_label, node_name.clone(), cx))
+                        .child(detail_row(modified_label, modified_text.clone(), cx))
                         .child(detail_row(size_label, size_text.clone(), cx))
                         .child(detail_row(type_label, mime.clone(), cx))
                         .child(detail_row("Enkripsi", enc_badge.to_owned(), cx))

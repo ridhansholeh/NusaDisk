@@ -328,10 +328,7 @@ async fn ordinary_changes_reach_the_other_device() {
     assert!(devices[1].holds(&file, "pantai"));
     assert_eq!(devices[1].db.get_thumbnail(&file).unwrap(), Some(thumb));
 
-    devices[1]
-        .db
-        .rename_node(&file, "ubud.txt", START + 9)
-        .unwrap();
+    devices[1].db.rename_node(&file, "ubud.txt").unwrap();
     cloud.settle(&mut devices).await;
     assert_eq!(devices[0].names(Some(&folder)), ["ubud.txt"]);
     assert!(devices[0].db.get_thumbnail(&file).unwrap().is_some());
@@ -339,7 +336,7 @@ async fn ordinary_changes_reach_the_other_device() {
     devices[0].db.soft_delete_node(&folder, START + 20).unwrap();
     cloud.settle(&mut devices).await;
     assert!(devices[1].names(None).is_empty());
-    devices[1].db.restore_node(&folder, START + 30).unwrap();
+    devices[1].db.restore_node(&folder).unwrap();
     cloud.settle(&mut devices).await;
     assert_eq!(devices[0].names(Some(&folder)), ["ubud.txt"]);
 
@@ -427,11 +424,11 @@ async fn equal_names_and_folder_loops_are_resolved() {
 
     devices[0]
         .db
-        .move_nodes(std::slice::from_ref(&a), Some(&b), START + 5)
+        .move_nodes(std::slice::from_ref(&a), Some(&b))
         .unwrap();
     devices[1]
         .db
-        .move_nodes(std::slice::from_ref(&b), Some(&a), START + 5)
+        .move_nodes(std::slice::from_ref(&b), Some(&a))
         .unwrap();
     cloud.add(&mut devices[0], None, "x.txt", "satu").await;
     cloud.add(&mut devices[1], None, "X.txt", "dua").await;
@@ -483,7 +480,7 @@ async fn an_interrupted_send_is_not_applied_twice() {
         .upload_snapshot_document(&cloud.channel, "log", LOG_CAPTION_PREFIX, &raw)
         .await
         .unwrap();
-    devices[0].db.rename_node(&folder, "B", START + 5).unwrap();
+    devices[0].db.rename_node(&folder, "B").unwrap();
     cloud.settle(&mut devices).await;
     assert_eq!(devices[1].names(None), ["B"]);
     assert_eq!(cloud.list(LOG_CAPTION_PREFIX).await.len(), 2);
@@ -802,13 +799,13 @@ async fn random_step(cloud: &mut Cloud, device: &mut Device, rng: &mut Rng, purg
         }
         3 => {
             if let Some(id) = pick(rng, &active) {
-                let _ = device.db.rename_node(&id, &name, now);
+                let _ = device.db.rename_node(&id, &name);
             }
         }
         4 => {
             if let Some(id) = pick(rng, &active) {
                 let parent = pick(rng, &folder);
-                let _ = device.db.move_nodes(&[id], parent.as_deref(), now);
+                let _ = device.db.move_nodes(&[id], parent.as_deref());
             }
         }
         5 | 6 => {
@@ -831,7 +828,7 @@ async fn random_step(cloud: &mut Cloud, device: &mut Device, rng: &mut Rng, purg
         }
         8 => {
             if let Some(id) = pick(rng, &|state| state.deleted_at.is_some()) {
-                let _ = device.db.restore_node(&id, now);
+                let _ = device.db.restore_node(&id);
             }
         }
         _ => {

@@ -1101,6 +1101,21 @@ fn file_drop_enqueues_once_into_the_target_under_the_cursor(cx: &mut gpui_kit::T
     assert_eq!(drop_on(cx, "explorer-panel").1, Vec::new());
 }
 
+#[gpui_kit::test]
+fn the_modified_date_lines_up_and_leaves_room_for_names(cx: &mut gpui_kit::TestAppContext) {
+    let (_panel, _sent, cx) = test_panel(cx);
+    // Lebar panel saat jendela 900 px (ukuran terkecil) dan sidebar terbuka.
+    cx.simulate_resize(gpui_kit::size(px(664.0), px(600.0)));
+    cx.run_until_parked();
+    let header = cx.debug_bounds("col-modified").expect("judul kolom");
+    let name = cx.debug_bounds("drag-berkas").expect("nama");
+    let dates = ["modified-sub", "modified-berkas"].map(|id| cx.debug_bounds(id).expect(id));
+    for date in dates {
+        assert_eq!((date.left(), date.right()), (header.left(), header.right()));
+    }
+    assert!(header.left() - name.left() >= px(140.0));
+}
+
 #[test]
 fn explorer_filters_have_unique_element_ids() {
     let ids: std::collections::HashSet<&str> =

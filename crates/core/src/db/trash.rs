@@ -83,7 +83,7 @@ impl VaultDb {
                  WHERE n.deleted_at IS NULL
              )
              UPDATE nodes
-             SET deleted_at = ?1, modified_at = ?1
+             SET deleted_at = ?1
              WHERE id IN (SELECT id FROM subtree)",
             params![ts, node_id],
         )?;
@@ -249,7 +249,7 @@ impl VaultDb {
     /// Memulihkan node yang di-soft-delete beserta seluruh turunannya yang
     /// memiliki timestamp `deleted_at` sama. Jika folder induk tidak aktif,
     /// item dipulihkan ke root `Vault`; bentrok nama diselesaikan otomatis.
-    pub fn restore_node(&mut self, node_id: &str, now: i64) -> Result<NodeRecord, DbError> {
+    pub fn restore_node(&mut self, node_id: &str) -> Result<NodeRecord, DbError> {
         let Some(node) = self.get_node_any(node_id)? else {
             return Err(DbError::NodeNotFound(node_id.to_owned()));
         };
@@ -275,13 +275,13 @@ impl VaultDb {
                  WHERE n.deleted_at = ?2
              )
              UPDATE nodes
-             SET deleted_at = NULL, modified_at = ?3
+             SET deleted_at = NULL
              WHERE id IN (SELECT id FROM subtree)",
-            params![node_id, orig_deleted_at, now],
+            params![node_id, orig_deleted_at],
         )?;
         tx.execute(
-            "UPDATE nodes SET parent_id = ?1, name = ?2, modified_at = ?3 WHERE id = ?4",
-            params![target_parent.as_deref(), restored_name, now, node_id],
+            "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3",
+            params![target_parent.as_deref(), restored_name, node_id],
         )?;
         // Versi yang dipulihkan menjadi file biasa dan tidak lagi ikut dibatasi.
         tx.execute(

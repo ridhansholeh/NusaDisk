@@ -331,7 +331,7 @@ fn mounted_drive_manages_folders_and_names() {
     let whole = trash.iter().find(|t| t.node.id == folder.id).unwrap();
     // Entri kedua adalah file yang tadi ditimpa.
     assert_eq!((trash.len(), whole.descendant_count), (2, 2));
-    rig.vault().restore_node(&folder.id, 1).unwrap();
+    rig.vault().restore_node(&folder.id).unwrap();
     assert!(db.get_node(&two).unwrap().is_some());
     let used = 5 * 1024 * MIB;
     db.create_file_node(Some(&folder.id), "besar.bin", used, None, &[9; 32], 1)

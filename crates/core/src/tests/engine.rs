@@ -165,6 +165,14 @@ fn vault_onboarding_lock_unlock_lifecycle_and_debug_redaction() {
             })
             .unwrap();
     }
+    // Nama yang terpakai diberi akhiran dan diberitahukan, juga saat ganti nama.
+    let next_renamed = || {
+        recv_matching(&events, |ev| match ev {
+            EngineEvent::NodesMoved { renamed } if !renamed.is_empty() => Some(renamed),
+            _ => None,
+        })
+    };
+    assert_eq!(next_renamed(), ["foto (2)"]);
     engine.send(EngineCommand::ListAllFolders).unwrap();
     let folders = recv_matching(&events, |ev| match ev {
         EngineEvent::AllFoldersListed { folders } => Some(folders),
@@ -174,7 +182,17 @@ fn vault_onboarding_lock_unlock_lifecycle_and_debug_redaction() {
         let found = folders.iter().find(|f| f.name == name);
         found.expect(name).id.clone()
     };
-    let (album, foto, foto_lower) = (folder_id("Album"), folder_id("Foto"), folder_id("foto"));
+    let (album, foto, foto_lower) = (folder_id("Album"), folder_id("Foto"), folder_id("foto (2)"));
+    let rename_lower = |new_name: &str| {
+        engine
+            .send(EngineCommand::RenameNode {
+                node_id: foto_lower.clone(),
+                new_name: new_name.to_owned(),
+            })
+            .unwrap();
+    };
+    rename_lower("ALBUM");
+    assert_eq!(next_renamed(), ["ALBUM (2)"]);
     let move_into_album = |node_id: &String| {
         engine
             .send(EngineCommand::MoveNodes {
@@ -189,12 +207,9 @@ fn vault_onboarding_lock_unlock_lifecycle_and_debug_redaction() {
         _ => None,
     });
     assert!(left.iter().all(|n| n.id != foto));
+    rename_lower("foto");
     move_into_album(&foto_lower);
-    let renamed = recv_matching(&events, |ev| match ev {
-        EngineEvent::NodesMoved { renamed } if !renamed.is_empty() => Some(renamed),
-        _ => None,
-    });
-    assert_eq!(renamed, ["foto (2)"]);
+    assert_eq!(next_renamed(), ["foto (2)"]);
     move_into_album(&album);
     let into_descendant = recv_matching(&events, |ev| match ev {
         EngineEvent::MoveNodesFailed {

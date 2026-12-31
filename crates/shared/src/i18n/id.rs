@@ -183,6 +183,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         }
         TextKey::ExplorerColName => "Nama",
         TextKey::ExplorerColSize => "Ukuran",
+        TextKey::ExplorerColModified => "Tanggal Diubah",
         TextKey::ExplorerColType => "Tipe",
         TextKey::ExplorerColActions => "Aksi",
         TextKey::ActionDownload => "Unduh",
@@ -443,7 +444,7 @@ pub(super) fn translate_id(key: TextKey) -> &'static str {
         TextKey::DialogMoveNoMatch => "Tidak ada folder yang cocok",
         TextKey::DialogMoveCurrentLocation => "Lokasi saat ini",
         TextKey::ExplorerMoveRenamed => {
-            "Nama yang sama sudah ada di folder tujuan. Dipindahkan dengan nama baru:"
+            "Nama yang sama sudah ada di folder itu. Disimpan dengan nama baru:"
         }
         TextKey::ExplorerMoveErrorCycle => {
             "Folder tidak bisa dipindahkan ke dirinya sendiri atau ke subfoldernya"

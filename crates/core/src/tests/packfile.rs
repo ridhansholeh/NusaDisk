@@ -193,3 +193,78 @@ async fn packfile_part_source_matches_manual_encryption_and_streams() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn small_files_keep_their_original_date() {
+    let dir = std::env::temp_dir().join(format!("nusadisk-packdate-test-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let taken = 1_100_000_000;
+
+    let input = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, name).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(taken))
+            .unwrap();
+        PackfileInput {
+            local_path: path,
+            staged: None,
+            parent_id: None,
+            file_name: name.to_owned(),
+            mime_type: None,
+        }
+    };
+    let inputs = [input("a.txt"), input("b.txt")];
+    let db_path = dir.join("vault.db");
+    let mut db = VaultDb::open(&db_path).unwrap();
+    let (transport, root_key) = (MockBlobTransport::new(), RootKey::generate());
+    let channel = TelegramChannelInfo {
+        channel_id: 99,
+        access_hash: 1,
+        title: "Pack Vault".to_owned(),
+    };
+    let staging = Staging::new(dir.join("staging"));
+
+    // Tiap jalur dijalankan dua kali: diunggah, lalu dideduplikasi.
+    let mut nodes = Vec::new();
+    for round in 0..2 {
+        let done = upload_packfile_batch(
+            &mut db,
+            &transport,
+            &root_key,
+            &channel,
+            &inputs[..1],
+            DEFAULT_PACKFILE_TARGET_BYTES,
+            1_700_000_000,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.deduplicated_count, round);
+        nodes.extend(done.nodes);
+        let done = upload_packfile_batch_streaming(
+            &db_path,
+            &staging,
+            &transport,
+            &root_key,
+            &channel,
+            &inputs[1..],
+            DEFAULT_PACKFILE_TARGET_BYTES,
+            1_700_000_000,
+            Arc::new(|_| {}),
+            Arc::new(|| false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.deduplicated_count, round);
+        nodes.extend(done.nodes);
+    }
+    let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "b.txt", "a (2).txt", "b (2).txt"]);
+    for node in &nodes {
+        assert_eq!(node.modified_at, taken as i64, "{}", node.name);
+        assert_eq!(db.get_node(&node.id).unwrap().as_ref(), Some(node));
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

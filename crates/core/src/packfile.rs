@@ -13,7 +13,9 @@ use crate::crypto::{
 };
 use crate::db::{BlobRecord, FileExtentRecord, NodeRecord, StagedContent, VaultDb};
 use crate::staging::{StagedFile, Staging, fetch_base, finish_staged};
-use crate::storage::{ReadSeek, StorageError, ciphertext_size_for_plaintext};
+use crate::storage::{
+    ReadSeek, StorageError, ciphertext_size_for_plaintext, keep_file_date, modified_secs,
+};
 use crate::telegram::{BlobTransport, CiphertextPartSource, TelegramChannelInfo, TelegramError};
 use crate::thumbnail::maybe_generate_and_store_thumbnail;
 
@@ -35,6 +37,13 @@ pub struct PackfileInput {
 }
 
 impl PackfileInput {
+    fn modified_at(&self) -> std::io::Result<Option<i64>> {
+        Ok(match &self.staged {
+            Some(_) => None,
+            None => modified_secs(&std::fs::metadata(&self.local_path)?),
+        })
+    }
+
     fn open(&self) -> std::io::Result<Box<dyn ReadSeek>> {
         Ok(match &self.staged {
             Some(file) => Box::new(file.reader()),
@@ -56,6 +65,8 @@ struct PreparedEntry {
     input: PackfileInput,
     blake3_hash: [u8; 32],
     plain_size: u64,
+    /// Waktu ubah file aslinya; kosong untuk file dari drive virtual.
+    modified_at: Option<i64>,
 }
 
 /// Sumber ciphertext `NDKB` v1 streaming lintas banyak file kecil (packfile)
@@ -284,11 +295,13 @@ pub async fn upload_packfile_batch_streaming(
             if abort_hash() {
                 return Err(StorageError::Telegram(TelegramError::Cancelled));
             }
+            let modified_at = input.modified_at()?;
             let (blake3_hash, plain_size) = hash_input(&input)?;
             prepared.push(PreparedEntry {
                 input,
                 blake3_hash,
                 plain_size,
+                modified_at,
             });
         }
         Ok::<_, StorageError>(prepared)
@@ -317,12 +330,13 @@ pub async fn upload_packfile_batch_streaming(
                 bytes_done = bytes_done.saturating_add(entry.plain_size);
                 on_progress(bytes_done);
             } else if let Some(existing) = existing {
-                let node = db.deduplicate_file(
+                let mut node = db.deduplicate_file(
                     entry.input.parent_id.as_deref(),
                     &entry.input.file_name,
                     &existing.id,
                     now,
                 )?;
+                keep_file_date(&db, &mut node, entry.modified_at)?;
                 maybe_generate_and_store_thumbnail(
                     &db,
                     root_key,
@@ -431,7 +445,7 @@ pub async fn upload_packfile_batch_streaming(
                 on_progress(bytes_done);
                 continue;
             }
-            let node = db.create_file_node(
+            let mut node = db.create_file_node(
                 entry.input.parent_id.as_deref(),
                 &entry.input.file_name,
                 length,
@@ -439,6 +453,7 @@ pub async fn upload_packfile_batch_streaming(
                 &entry.blake3_hash,
                 now,
             )?;
+            keep_file_date(&db, &mut node, entry.modified_at)?;
             let extent = FileExtentRecord {
                 node_id: node.id.clone(),
                 extent_index: 0,
@@ -499,14 +514,16 @@ where
     let mut bytes_done = 0u64;
 
     for input in inputs {
+        let modified_at = input.modified_at()?;
         let (blake3_hash, plain_size) = hash_input(input)?;
         if let Some(existing) = db.find_active_file_by_hash(&blake3_hash)? {
-            let node = db.deduplicate_file(
+            let mut node = db.deduplicate_file(
                 input.parent_id.as_deref(),
                 &input.file_name,
                 &existing.id,
                 now,
             )?;
+            keep_file_date(db, &mut node, modified_at)?;
             maybe_generate_and_store_thumbnail(
                 db,
                 root_key,
@@ -525,6 +542,7 @@ where
             input: input.clone(),
             blake3_hash,
             plain_size,
+            modified_at,
         });
     }
 
@@ -574,7 +592,7 @@ where
         blobs_uploaded += 1;
 
         for (entry, (blob_offset, length)) in to_pack[start_idx..end_idx].iter().zip(offsets) {
-            let node = db.create_file_node(
+            let mut node = db.create_file_node(
                 entry.input.parent_id.as_deref(),
                 &entry.input.file_name,
                 length,
@@ -582,6 +600,7 @@ where
                 &entry.blake3_hash,
                 now,
             )?;
+            keep_file_date(db, &mut node, entry.modified_at)?;
             let extent = FileExtentRecord {
                 node_id: node.id.clone(),
                 extent_index: 0,

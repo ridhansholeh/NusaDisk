@@ -5,11 +5,15 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ## [Unreleased]
 
 ### Ditambahkan
+- **Kolom Tanggal Diubah**: Tampilan Tabel dan dialog Detail kini menampilkan kapan file terakhir diubah, seperti di Windows Explorer.
 
 ### Diubah
 - **Paket Windows Jauh Lebih Kecil**: Installer turun dari 58 MB menjadi sekitar 23 MB, versi Portable dari 81 MB menjadi sekitar 29 MB, dan ruang yang dipakai setelah dipasang dari 191 MB menjadi sekitar 73 MB. `ffmpeg.exe` bawaan kini hanya berisi bagian yang dipakai untuk thumbnail dan pemutar.
 
 ### Diperbaiki
+- **Tanggal Asli File Tidak Lagi Hilang**: File yang diunggah lewat aplikasi kini menyimpan tanggal ubah aslinya, bukan tanggal unggah, dan tanggal itu dipasang lagi saat file diunduh. Mengganti nama, memindahkan, menghapus, atau memulihkan item juga tidak lagi mengubah tanggalnya. File yang sudah diunggah dengan versi sebelumnya tetap bertanggal unggah.
+- **Tidak Ada Lagi Nama Kembar dalam Satu Folder**: Folder baru, ganti nama, dan unggahan dengan nama yang sudah terpakai kini diberi akhiran seperti `foto (2).jpg`. Nama kembar yang sudah ada dirapikan sekali saat vault dibuka. Sebelumnya, folder yang berisi nama kembar tidak bisa dihapus.
+- **Unggah Folder yang Namanya Sama dengan Sebuah File**: Isinya kini masuk ke folder baru dengan akhiran nama. Sebelumnya, isinya tidak terlihat di aplikasi.
 - **Gambar Video ProRes Kini Tampil di Windows**: Sebelumnya, di sebagian komputer, video ProRes (`.mov`) hanya mengeluarkan suara tanpa gambar.
 - **RAM Jauh Lebih Hemat di Tray (Windows)**: Saat jendela ditutup ke tray, NusaDisk kini membuang thumbnail dan cache baca drive dari RAM, lalu mengembalikan RAM yang tidak dipakai ke Windows. Thumbnail dimuat lagi saat jendela dibuka.
 - **Galeri Tidak Lagi Menumpuk RAM**: Thumbnail dari folder yang sudah ditinggalkan kini dibuang. Sebelumnya, semuanya tersimpan sampai aplikasi ditutup.

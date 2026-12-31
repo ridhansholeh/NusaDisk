@@ -1,5 +1,7 @@
 //! Unduh file utuh dan baca sebagian isinya.
 
+use std::time::Duration;
+
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 
 use crate::crypto::{BlockLocation, decrypt_block, locate_plaintext_offset};
@@ -19,7 +21,7 @@ pub async fn download_file_decrypted_with_progress(
     on_progress: Arc<dyn Fn(u64) + Send + Sync>,
     should_abort: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<[u8; 32], StorageError> {
-    let (expected_hash, extent_blobs) = {
+    let (expected_hash, modified_at, extent_blobs) = {
         let db = VaultDb::open_existing(db_path).or_else(|_| VaultDb::open(db_path))?;
         let hash = find_node_hash(&db, node_id)?;
         let extents = db.get_file_extents(node_id)?;
@@ -30,7 +32,7 @@ pub async fn download_file_decrypted_with_progress(
                 .ok_or(StorageError::BlobNotFound)?;
             pairs.push((ext, blob));
         }
-        (hash, pairs)
+        (hash, node_modified_at(&db, node_id)?, pairs)
     };
 
     let tmp_path = dest_path.with_extension("nusadisk.part");
@@ -85,6 +87,7 @@ pub async fn download_file_decrypted_with_progress(
     }
 
     out_file.flush()?;
+    restore_file_date(&out_file, modified_at);
     drop(out_file);
 
     let actual_hash = *hasher.finalize().as_bytes();
@@ -108,6 +111,7 @@ pub async fn download_file_decrypted(
     dest_path: &Path,
 ) -> Result<[u8; 32], StorageError> {
     let expected_hash = find_node_hash(db, node_id)?;
+    let modified_at = node_modified_at(db, node_id)?;
     let extents = db.get_file_extents(node_id)?;
     let tmp_path = dest_path.with_extension("nusadisk.part");
     if let Some(parent) = dest_path.parent() {
@@ -156,6 +160,7 @@ pub async fn download_file_decrypted(
     }
 
     out_file.flush()?;
+    restore_file_date(&out_file, modified_at);
     drop(out_file);
 
     let actual_hash = *hasher.finalize().as_bytes();
@@ -257,6 +262,21 @@ pub async fn read_file_range(
 ) -> Result<Vec<u8>, StorageError> {
     let map = load_file_map(db, node_id)?;
     read_map_range(&map, transport, root_key, channel, offset, len).await
+}
+
+fn node_modified_at(db: &VaultDb, node_id: &str) -> Result<Option<i64>, StorageError> {
+    Ok(db.get_node(node_id)?.map(|node| node.modified_at))
+}
+
+/// Memasang waktu ubah asli. Tidak semua sistem file mendukungnya, dan isi file yang
+/// sudah terunduh tetap sah tanpanya.
+fn restore_file_date(file: &File, modified_at: Option<i64>) {
+    let time = modified_at
+        .and_then(|secs| u64::try_from(secs).ok())
+        .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+    if let Some(time) = time {
+        let _ = file.set_modified(time);
+    }
 }
 
 fn find_node_hash(db: &VaultDb, node_id: &str) -> Result<[u8; 32], StorageError> {
