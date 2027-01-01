@@ -393,6 +393,10 @@ impl SyncChannel<'_> {
                 .transport
                 .download_full_blob(self.channel, message.id)
                 .await?;
+            if caption_number(caption, "bytes").is_some_and(|size| size != raw.len() as i64) {
+                // Unduhan terpotong. Bila dilewati, isi perangkat ini akan berbeda.
+                return Err(SyncError::Corrupt);
+            }
             match decode_log(&raw, self.key) {
                 Ok(log) => applied.merge(db.apply_sync_log(&log, message.id, message.date)?),
                 // Semua perangkat melewatinya. Bila catatan sendiri yang rusak, isinya
