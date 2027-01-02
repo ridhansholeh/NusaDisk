@@ -5,6 +5,16 @@ Seluruh perubahan penting pada **NusaDisk** didokumentasikan di file ini.
 ## [Unreleased]
 
 ### Ditambahkan
+
+### Diubah
+
+### Diperbaiki
+
+### Keamanan
+
+## [0.3.0] — 2027-01-02
+
+### Ditambahkan
 - **Sync Beberapa Perangkat**: Satu vault kini bisa dipakai dan diubah di beberapa komputer dengan akun Telegram yang sama, tanpa server tambahan. Nyalakan di Pengaturan → Keamanan, lalu gabungkan komputer lain dari menu yang sama atau pulihkan vault dari channel-nya. Bila file yang sama diedit di dua komputer, yang terakhir dipakai dan versi satunya masuk ke Sampah. Selama sync aktif, data file yang dihapus permanen baru dihapus dari Telegram setelah 24 jam. **Perbarui NusaDisk di semua komputer sebelum menyalakannya**: versi lama tidak mengenal sync dan bisa menghapus data yang masih dipakai. Sync tidak bisa dimatikan lagi untuk vault itu.
 - **Backup Folder Otomatis**: Pilih folder di komputer lewat Pengaturan → Backup. Selama vault terbuka, NusaDisk memeriksanya setiap 15 menit dan mengunggah file yang baru atau berubah ke folder `Backup` di vault, terpisah per komputer. File yang berubah menggantikan salinannya di vault dan isi lamanya masuk ke Riwayat Versi; file yang dihapus di komputer tetap ada di vault. File besar yang terus berubah, misalnya disk VM, diunggah paling cepat setiap beberapa jam supaya tidak menghabiskan kuota. Folder kosong dan file yang hanya ada di cloud, misalnya OneDrive, tidak ikut dicadangkan. Pilihan foldernya hanya tersimpan di komputer itu.
 - **Unduh Folder dan Banyak Item Sekaligus**: Folder kini bisa diunduh beserta seluruh isinya lewat tombol atau menu klik kanan, dan beberapa item terpilih bisa diunduh ke satu folder. File yang sudah ada di folder tujuan tidak pernah ditimpa; unduhannya diberi akhiran seperti `foto (2).jpg`.
